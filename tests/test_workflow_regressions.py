@@ -235,8 +235,29 @@ with TestClient(server.app, base_url="http://127.0.0.1") as client:
     assert client.get(f"/api/projects/{timeline['id']}").json()["project"]["updated"] == aligned["updated"]
     print("PASS: timeline intersections, relative timestamps, stale cue removal and atomic rejection")
 
-    # Audio beyond the final cue is retained by project matching.
     matched = create(client, {"title": "Audio duration"})
+    preview_cues = [{**cue, "text": cue["text"] * 8} for cue in cue_rows]
+    request = {"asr_result": {"duration_us": 6_000_000}, "cues": preview_cues}
+    plan = client.post("/api/whisper/align-preview", json={
+        **request, "project_id": matched["id"],
+    }).raise_for_status().json()
+    assert plan["create_new"] and len(plan["plan"]) == 2
+    limited = client.post("/api/whisper/align-preview", json={
+        **request, "project_id": matched["id"], "max_shots": 1,
+    }).raise_for_status().json()
+    assert limited["create_new"] and len(limited["plan"]) == 1
+    assert limited["plan"][0]["start_us"] == 0 and limited["plan"][0]["end_us"] == 6_000_000
+    existing = client.post("/api/whisper/align-preview", json={
+        **request, "project_id": timeline["id"], "max_shots": 1,
+    }).raise_for_status().json()
+    assert not existing["create_new"] and len(existing["plan"]) == len(aligned["shots"])
+    assert existing["plan"][0]["start_us"] == 0 and existing["plan"][-1]["end_us"] == 6_000_000
+    assert client.get(f"/api/projects/{matched['id']}").json()["project"]["updated"] == matched["updated"]
+    assert client.get(f"/api/projects/{timeline['id']}").json()["project"]["updated"] == aligned["updated"]
+    print("PASS: legacy alignment preview preserves existing shots and applies limits only to new shots")
+
+    # Audio beyond the final cue is retained by project matching.
+
     with wave.open(str(sample_wav), "rb") as wav:
         true_duration = round(wav.getnframes() * 1e6 / wav.getframerate())
     with sample_wav.open("rb") as audio:

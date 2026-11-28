@@ -3181,6 +3181,12 @@ async def api_whisper_calibrate(payload: dict[str, Any] = Body(...)) -> dict[str
     return _task_submission(rec)
 
 
+def _plan_recording_alignment(asr_result: dict, cues: list[dict], shots: list[Shot], *, max_shots: int = 20) -> list[dict]:
+    if shots:
+        return plan_shot_alignment(asr_result, cues, shots)
+    return build_shots_from_cues(asr_result, cues, max_shots=max_shots)
+
+
 @app.post("/api/whisper/align-preview")
 def api_whisper_align_preview(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
     project_id = str(payload.get("project_id") or "").strip()
@@ -3189,10 +3195,7 @@ def api_whisper_align_preview(payload: dict[str, Any] = Body(...)) -> dict[str, 
     max_shots = int(payload.get("max_shots") or 20)
     proj = _load_project_or_404(project_id)
     create_new = not bool(proj.shots)
-    if create_new:
-        plan = build_shots_from_cues(asr_result, cues, max_shots=max_shots)
-    else:
-        plan = plan_shot_alignment(asr_result, cues, proj.shots)
+    plan = _plan_recording_alignment(asr_result, cues, proj.shots, max_shots=max_shots)
     return {"create_new": create_new, "plan": plan}
 
 
@@ -4460,10 +4463,7 @@ async def api_project_audio_align_upload(
         token.check()
         update("正在计算分镜时间轴对齐方案…", stage=4, percent=94, phase="match")
         create_new = not bool(proj.shots)
-        if create_new:
-            plan = build_shots_from_cues(asr_result, cues, max_shots=int(max_shots or 20))
-        else:
-            plan = plan_shot_alignment(asr_result, cues, proj.shots)
+        plan = _plan_recording_alignment(asr_result, cues, proj.shots, max_shots=max_shots or 20)
         if not plan or any(not 0 <= row["start_us"] < row["end_us"] <= source_duration for row in plan):
             raise ValueError("录音时长与分镜数量不匹配，无法生成有效的切分区间")
         enriched_plan = _enrich_alignment_plan(plan)
@@ -4762,10 +4762,7 @@ async def api_tools_subtitle_match_project(
                 cue["end_us"] = min(cue["end_us"], actual_us)
             asr_stub["duration_us"] = actual_us
             update("正在按镜头定位字幕时间", phase="match")
-            if not proj.shots:
-                plan = build_shots_from_cues(asr_stub, norm_cues, max_shots=20)
-            else:
-                plan = plan_shot_alignment(asr_stub, norm_cues, proj.shots)
+            plan = _plan_recording_alignment(asr_stub, norm_cues, proj.shots)
             await asyncio.to_thread(
                 apply_alignment_plan_to_project,
                 proj,
