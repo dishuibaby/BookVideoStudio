@@ -24,9 +24,16 @@ import core_bridge as bridge
 import httpx
 from project_copy import import_project_copy
 from project_validation import ProjectDataError, project_issues
-from studio_cover import CoverImageAPI, cover_request_prompt, overlay_project_titles, prepend_cover_frame
+from studio_cover import (
+    CoverImageAPI,
+    CoverStyle,
+    cover_request_prompt,
+    cover_style_options,
+    overlay_project_titles,
+    prepend_cover_frame,
+    resolve_cover_style,
+)
 from core_bridge import (
-    COVER_STYLES,
     get_image_profile,
     get_profile,
     get_profile_by_id,
@@ -455,12 +462,11 @@ def _format_cover_title_lines(text: str) -> str:
 def _build_cover_prompt(
     project: Project,
     scene_desc: str,
-    style_key: str,
+    style: CoverStyle,
     title_raw: str,
     subtitle_raw: str,
     tag_raw: str = "",
 ) -> str:
-    style_info = next((item for item in COVER_STYLES if item[0] == style_key), COVER_STYLES[0])
     proj_style = project_style(project, prompts, store)
     proj_style_name = proj_style.get("name", "默认画风")
     title_fmt = _format_cover_title_lines(title_raw)
@@ -469,7 +475,7 @@ def _build_cover_prompt(
 
     parts = [f"短视频高点击封面海报设计。画面主体内容（以实际文案为准）：{scene_desc.strip()}。"]
     parts.append(
-        f"视觉画风请融合当前项目画风「{proj_style_name}」进行统一渲染，排版布局参考「{style_info[1]}」：{style_info[2]}。"
+        f"视觉画风请融合当前项目画风「{proj_style_name}」进行统一渲染，排版布局参考「{style.name}」：{style.description}。"
     )
     text_specs: list[str] = []
     if title_fmt:
@@ -615,12 +621,11 @@ def api_meta() -> dict[str, Any]:
     categories = [{"key": k, "name": v[0]} for k, v in CATEGORIES.items()]
     custom_styles = store.setting("custom_styles", []) or []
     styles = list(custom_styles) + list(prompts.styles)
-    cover_styles = [{"key": k, "name": n, "description": d} for k, n, d in COVER_STYLES]
     whisper_models = [{"label": label, "value": val} for label, val in WHISPER_MODEL_PRESETS]
     return {
         "categories": categories,
         "styles": styles,
-        "cover_styles": cover_styles,
+        "cover_styles": cover_style_options(),
         "common_ratios": ["9:16", "3:4", "16:9", "4:3"],
         "resolutions": ["1K", "2K"],
         "whisper_models": whisper_models,
@@ -1172,19 +1177,6 @@ def _load_jianying_presets() -> list[dict[str, Any]]:
 def _get_project_llm_profile(proj: Project | None = None, override_spec: str = "") -> dict[str, Any]:
     saved = store.setting("project_llm:" + proj.id, "") if proj else ""
     return bridge.resolve_model("llm", str(override_spec or saved or "").strip())
-
-
-COVER_STYLE_NAME_TO_KEY: dict[str, str] = {label: key for key, label, _ in COVER_STYLES}
-COVER_STYLE_KEY_TO_NAME: dict[str, str] = {key: label for key, label, _ in COVER_STYLES}
-
-
-def _resolve_cover_style_key(raw: str) -> str:
-    s = str(raw or "").strip()
-    if s in COVER_STYLE_KEY_TO_NAME:
-        return s
-    if s in COVER_STYLE_NAME_TO_KEY:
-        return COVER_STYLE_NAME_TO_KEY[s]
-    return "paper_ink"
 
 
 def _cover_state(project):
@@ -2514,8 +2506,7 @@ def api_accept_material(pid: str, shot_ref: str, payload: dict[str, Any] = Body(
 @app.post("/api/projects/{pid}/cover/extract")
 async def api_cover_extract(pid: str, payload: dict[str, Any] = Body(default_factory=dict)) -> dict[str, Any]:
     _load_project_or_404(pid)
-    raw_style = str(payload.get("style_key") or payload.get("layout_style") or "paper_ink").strip()
-    style_key = _resolve_cover_style_key(raw_style)
+    style = resolve_cover_style(payload.get("style_key") or payload.get("layout_style"))
     main_title = str(payload.get("main_title") or "").strip()
 
     async def work(token, update):
@@ -2525,13 +2516,12 @@ async def api_cover_extract(pid: str, payload: dict[str, Any] = Body(default_fac
             raise ValueError("当前项目没有文案内容，请先填写或识别文案")
         cfg = _get_project_llm_profile(proj)
         proj_style = project_style(proj, prompts, store)
-        style_info = next((item for item in COVER_STYLES if item[0] == style_key), COVER_STYLES[0])
         fixed_title = main_title or proj.cover_title or proj.title
         sys_prompt = (
             "你是短视频封面策划师。请根据用户提供的完整视频文案写一句副标题，并提炼封面画面内容。\n"
             f"已有主标题（保持原样，仅供参考）：{fixed_title}\n"
             f"当前项目画风：{proj_style.get('name', '默认')}（{proj_style.get('positivePrompt', '')[:120]}）\n"
-            f"参考排版风格：{style_info[1]}（{style_info[2]}）\n"
+            f"参考排版风格：{style.name}（{style.description}）\n"
             "副标题用10～18字补充主标题，依据原文。画面描述用80～140字说明主体、场景、构图与光影，"
             "贴合正文和画风，画面描述里不写标题、播放按钮、博主名或水印。\n"
             '只返回 JSON 对象 {"subtitle":"副标题","scene":"画面内容"}。'
@@ -2563,8 +2553,7 @@ COVER_NEGATIVE_PROMPT = (
 
 def _cover_generation_options(proj, payload):
     prompt_text = str(payload.get("prompt") or "").strip()
-    raw_style = str(payload.get("style_key") or payload.get("layout_style") or "paper_ink").strip()
-    style_key = _resolve_cover_style_key(raw_style)
+    style = resolve_cover_style(payload.get("style_key") or payload.get("layout_style"))
     main_title = str(payload.get("main_title") or payload.get("cover_title") or payload.get("title") or "").strip()
     subtitle = str(payload.get("subtitle") or "").strip()
     episode_tag = str(payload.get("episode_tag") or payload.get("tag") or "").strip()
@@ -2577,7 +2566,7 @@ def _cover_generation_options(proj, payload):
     if not prompt_text and not scene_desc:
         snippet = (proj.working_text or proj.original_text or proj.title or "")[:160].replace("\n", " ")
         scene_desc = f"围绕主题「{eff_title.replace(chr(10), ' ')}」打造极具视觉冲击力的电影级大片场景，细节契合内容：{snippet}"
-    base_prompt = prompt_text or _build_cover_prompt(proj, scene_desc, style_key, eff_title, subtitle, episode_tag)
+    base_prompt = prompt_text or _build_cover_prompt(proj, scene_desc, style, eff_title, subtitle, episode_tag)
 
     cfg = get_image_profile(proj, require_text=True)
     style_prefix = str(project_style(proj, prompts, store).get("prefix") or "").strip()
@@ -2590,7 +2579,7 @@ def _cover_generation_options(proj, payload):
         preview["negative_prompt"] = ""
     preview["signature"] = digest([preview, cfg["id"], cfg["model"], ratio, resolution])
     config = {"main_title": eff_title, "subtitle": subtitle, "episode_tag": episode_tag, "visual_prompt": visual_prompt,
-              "ratio": ratio, "resolution": resolution, "layout_style": COVER_STYLE_KEY_TO_NAME[style_key],
+              "ratio": ratio, "resolution": resolution, "layout_style": style.name,
               "prompt": base_prompt, "model": cfg["model"]}
     return config, cfg, prompt, preview
 

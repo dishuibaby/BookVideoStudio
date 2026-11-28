@@ -923,6 +923,19 @@ with TestClient(server.app, base_url="http://127.0.0.1") as client:
         assert blocked.status_code == 400 and "未声明带字封面能力" in blocked.json()["detail"]
         assert read.call_count == 1
     print("PASS: cover model and text capability use one provider snapshot")
+    cover_styles = client.get("/api/meta").raise_for_status().json()["cover_styles"]
+    assert [(style["key"], style["name"]) for style in cover_styles] == [
+        ("paper_ink", "撕纸书卷"), ("gold_3d", "立体金字"), ("epic_red", "史诗冲击"),
+        ("portrait_pop", "人物纪实"), ("red_badge", "山河红签"), ("auto_style", "随项目画风"),
+    ]
+    for style in cover_styles:
+        by_key = client.post(preview_uri, json={"style_key": style["key"]}).raise_for_status().json()
+        by_name = client.post(preview_uri, json={"layout_style": " " + style["name"] + " "}).raise_for_status().json()
+        assert by_key == by_name
+        assert f'「{style["name"]}」：{style["description"]}' in by_key["prompt"]
+    default_cover = client.post(preview_uri, json={}).raise_for_status().json()
+    assert client.post(preview_uri, json={"style_key": "unknown-style"}).raise_for_status().json() == default_cover
+    print("PASS: cover stylesheet metadata, legacy labels and default match the generated prompt")
     calls = []
 
     async def cover_transport(_api, method, endpoint, **kwargs):

@@ -29,7 +29,7 @@ flowchart LR
 | 页面与共享界面 | `App.jsx` 管理导航、工作区、配置载入和任务队列。Home、Studio、SubtitleTool、Settings、ExtraPages 对应首页与各工具。UiKit 同时包含通用控件和业务弹窗 | `App` 挂载页面。页面经 `api.js` 访问后端。任务卡使用 `TaskProgress.jsx` |
 | 项目和编辑 | `StudioPage.jsx` 持有编辑表单和工作流交互。 `projectMerge.js` 合并保存基线、本地编辑和后台结果 | 项目及单镜读写路由。镜头兼容稳定 ID 和历史数字下标。前端维护尚未保存的编辑 |
 | 采集与确认 | `server.py` 编排视频号采集、转写、稿件检查与二创、文案确认、拆镜、标题生成 | 采集与各阶段应用接口。候选按项目及其输入失效条件校验。依赖内核的采集、提示词和解析器 |
-| 素材与媒体 | 项目图片、配音、封面、整录音对齐、BGM、试听、预览、草稿导出。独立生图、配音和字幕工具 | `server.py` 调用 `studio_cover.py`、`whisper_chunked.py`，以及内核工作流、媒体、模型适配器和草稿生成器 |
+| 素材与媒体 | 项目图片、配音、封面、整录音对齐、BGM、试听、预览、草稿导出。独立生图、配音和字幕工具 | `studio_cover.py` 持有内置封面排版目录及标识解析。 `server.py` 调用该模块、`whisper_chunked.py` 和内核工作流、媒体、模型适配器与草稿生成器 |
 | 接口与适配 | `server.py` 同时负责 HTTP、会话、参数兼容、响应和用例编排，当前注册 96 个 API 方法与路径。SPA 路由独立按构建产物挂载 | `api.js` 负责请求、续会话、上传和轮询。现有 `/api/providers`、`/api/tools` 等别名有前端调用 |
 | 配置及凭证 | 内核提供供应商默认项、模型适配和系统凭证访问。Studio 合并配置、声明能力并输出可见字段 | 设置、供应商、提示词、画风及模板端点。凭证槽命名空间为 `BingVBoxStudio` |
 | 持久化与任务 | `StudioStore` 扩展内核 Store，提供版本比较、校验、镜像和恢复。 `TaskManager` 处理单进程调度、进度、取消、重启标记 | 模块级 `store`、`prompts`、`tasks`。任务上下文经 `ContextVar` 记录副产物来源 |
