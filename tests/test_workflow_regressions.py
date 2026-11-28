@@ -640,12 +640,28 @@ with TestClient(server.app, base_url="http://127.0.0.1") as client:
     assert "配乐增益为 0" in failed["error"] and not (root / "zero-bgm").exists()
     print("PASS: source copy, managed media, draft export and BGM preflight")
 
-    # Disabling BGM ignores its missing legacy file without destroying the setting.
+    def listed_export_blockers():
+        projects = client.get("/api/projects").raise_for_status().json()["projects"]
+        return next(project["export_blockers"] for project in projects if project["id"] == imported["id"])
+
     legacy_bgm = str(server.store.root / "missing-old-bgm.wav")
+    assert listed_export_blockers() == ["背景音乐增益为 0"]
+    for path, expected in (
+        ("", ["背景音乐文件丢失"]),
+        (legacy_bgm, ["背景音乐文件丢失", "背景音乐增益为 0"]),
+    ):
+        client.put(uri, json={"bgm_mode": "custom", "bgm": path, "bgm_volume": 0}).raise_for_status()
+        assert listed_export_blockers() == expected
+        failed = result(client, client.post(uri + "/export/jianying", json={"draft_root": str(root / "missing-bgm")}), "failed")
+        expected_error = "配乐增益为 0" if path else "自定义背景音乐不可用"
+        assert expected_error in failed["error"] and not (root / "missing-bgm").exists()
+
+    # Disabling BGM ignores its missing legacy file without destroying the setting.
     client.put(uri, json={"bgm_mode": "none", "bgm": legacy_bgm}).raise_for_status()
     result(client, client.post(uri + "/export/jianying", json={"draft_root": str(root / "no-bgm")}))
     reread = client.get(uri).raise_for_status().json()["project"]
     assert reread["bgm"] == legacy_bgm and not reread["latest_export"]["stale"]
+    assert not listed_export_blockers()
     print("PASS: disabled legacy BGM does not block export or erase its setting")
 
     previous_exports = server.store.load(imported["id"]).exports

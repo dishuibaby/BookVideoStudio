@@ -708,6 +708,12 @@ def api_list_projects() -> dict[str, Any]:
     return {"projects": rows}
 
 
+def _draft_bgm_issues(project: Project) -> tuple[bool, bool]:
+    custom = project.bgm_mode == "custom"
+    music_enabled = project.bgm_mode == "auto_reference" or (custom and bool(project.bgm))
+    return custom and not _file_exists(project.bgm), music_enabled and project.bgm_volume == 0
+
+
 def _draft_blockers(project):
     if issues := project_issues(project):
         return issues
@@ -728,9 +734,10 @@ def _draft_blockers(project):
             missing.append("字幕")
         if missing:
             blockers.append(f"第 {index} 镜缺少{'、'.join(missing)}")
-    if project.bgm_mode == "custom" and (not project.bgm or not _file_exists(project.bgm)):
+    missing_bgm, zero_gain = _draft_bgm_issues(project)
+    if missing_bgm:
         blockers.append("背景音乐文件丢失")
-    if (project.bgm_mode == "auto_reference" or project.bgm_mode == "custom" and project.bgm) and project.bgm_volume == 0:
+    if zero_gain:
         blockers.append("背景音乐增益为 0")
     try:
         _selected_cover(project)
@@ -2914,9 +2921,10 @@ async def api_project_export(pid: str, payload: dict[str, Any] = Body(default_fa
         if bridge.stale_materials(proj):
             raise ValueError("部分镜头素材对应的输入已变更，请先确认沿用或重新生成")
         cover, export_hash = _studio_draft_inputs(proj, _cover_state(proj))
-        if (proj.bgm_mode == "auto_reference" or (proj.bgm_mode == "custom" and proj.bgm)) and proj.bgm_volume == 0:
+        missing_bgm, zero_gain = _draft_bgm_issues(proj)
+        if zero_gain:
             raise ValueError("配乐增益为 0，请调高增益或选择不加背景音乐")
-        if proj.bgm_mode == "custom" and not _file_exists(proj.bgm):
+        if missing_bgm:
             raise ValueError("自定义背景音乐不可用，请重新上传或切换配乐模式")
         update("正在校验素材并打包剪映草稿…", stage=0, percent=15)
 
