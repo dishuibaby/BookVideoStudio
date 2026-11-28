@@ -4108,7 +4108,7 @@ def api_adopt_media(pid: str, payload: dict[str, Any] = Body(...)):
 @app.get("/api/records")
 def api_get_records(days: int = Query(3, ge=1, le=30)) -> dict[str, Any]:
     from datetime import datetime, timedelta, timezone
-    cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat(timespec="seconds")
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
     with store.connect() as c:
         rows = [
             dict(r)

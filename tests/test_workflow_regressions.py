@@ -3,6 +3,7 @@
 import json
 import asyncio
 import base64
+import datetime
 import os
 import shutil
 import sqlite3
@@ -181,6 +182,30 @@ with TestClient(server.app, base_url="http://127.0.0.1") as client:
     assert next(task for task in listed if task["id"] == legacy_result_id) == read_task
     assert legacy_result_path.read_bytes() == original_journal
     print("PASS: legacy task results with nonfinite numbers are readable without rewriting their journal")
+
+    class RecordsClock(datetime.datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2040, 1, 4, 0, 0, 0, 250_000, tzinfo=tz)
+
+    boundary = datetime.datetime(2040, 1, 1, 0, 0, 0, 250_000, tzinfo=datetime.timezone.utc)
+    stamps = [(boundary + datetime.timedelta(microseconds=offset)).isoformat() for offset in (-1, 0, 1)]
+    boundary_attempts = [server.store.attempt("titles", p["id"], {}, "offline") for _ in stamps]
+    with server.store.connect() as conn:
+        conn.executemany("UPDATE attempts SET created=?, updated=? WHERE id=?",
+                         [(created, created, aid) for created, aid in zip(stamps, boundary_attempts)])
+    boundary_task_id = server.uid()
+    server.atomic_json(journal_dir / f"{boundary_task_id}.json", {
+        "id": boundary_task_id, "created": stamps[-1], "status": "succeeded", "project_id": p["id"],
+        "cache_hits": [{**hit, "created": created} for created in stamps],
+    })
+    with patch.object(datetime, "datetime", RecordsClock):
+        bounded = client.get("/api/records?days=3").raise_for_status().json()["records"]
+    assert {row["id"] for row in bounded} == {
+        *boundary_attempts[1:], f"{boundary_task_id}-cache-1", f"{boundary_task_id}-cache-2",
+    }
+    assert [row["created"] for row in bounded] == [stamps[-1], stamps[-1], stamps[1], stamps[1]]
+    print("PASS: attempts and cache hits share the exact UTC history boundary")
 
     # Config and legacy comment routes see the same persisted rows.
     template = client.post("/api/comment-guide/templates", json={"name": "测试模板", "content": "本地模板"}).raise_for_status().json()["template"]
