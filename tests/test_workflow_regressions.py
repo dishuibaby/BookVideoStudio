@@ -648,6 +648,32 @@ with TestClient(server.app, base_url="http://127.0.0.1") as client:
     assert reread["bgm"] == legacy_bgm and not reread["latest_export"]["stale"]
     print("PASS: disabled legacy BGM does not block export or erase its setting")
 
+    previous_exports = server.store.load(imported["id"]).exports
+    edited_size = reread["subtitle_size"] + 1
+    original_save = server.store.save
+    concurrent_edits = []
+
+    def save_with_concurrent_edit(project, **kwargs):
+        if project.id == imported["id"] and len(project.exports) == len(previous_exports) + 1 and not concurrent_edits:
+            head = server.store.load(project.id)
+            head.subtitle_size = edited_size
+            original_save(head)
+            concurrent_edits.append(head.subtitle_size)
+        return original_save(project, **kwargs)
+
+    with patch.object(server.store, "save", side_effect=save_with_concurrent_edit), \
+         patch.object(server, "build_draft", wraps=server.build_draft) as draft_builder:
+        job = result(client, client.post(uri + "/export/jianying", json={"draft_root": str(root / "conflicting-export")}))
+    assert concurrent_edits == [edited_size] and draft_builder.call_count == 1
+    export_path = job["result"]["export_path"]
+    assert (Path(export_path) / "draft_content.json").is_file()
+    latest_project = client.get(uri).raise_for_status().json()["project"]
+    assert latest_project["subtitle_size"] == edited_size
+    assert latest_project["latest_export"] == {"path": export_path, "exists": True, "stale": True}
+    history = server.store.load(imported["id"]).exports
+    assert history[:-1] == previous_exports and history[-1]["path"] == export_path
+    print("PASS: draft export retries registration without rebuilding or discarding concurrent edits")
+
     # Global cues intersect the actual shot timeline, including cross-cut cues.
     timeline = create(client, {"shots": [
         {"text": "第一镜", "duration_us": 2_000_000},

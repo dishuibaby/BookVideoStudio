@@ -2942,11 +2942,9 @@ async def api_project_export(pid: str, payload: dict[str, Any] = Body(default_fa
 
         out = await asyncio.to_thread(_run_export)
         export_path = out["path"]
-        out["content_hash"] = export_hash
         token.check()
-        latest = store.load(pid)
-        latest.exports.append({**out, "created": now()})
-        store.save(latest)
+        entry = {**out, "content_hash": export_hash, "created": now()}
+        latest = _save_scoped_result(pid, lambda project: project.exports.append(entry))
         update("剪映草稿导出成功", stage=2, percent=100)
         return {"export_path": export_path, "project": _project_payload(latest)}
 
