@@ -5,12 +5,14 @@ import asyncio
 import base64
 import os
 import shutil
+import sqlite3
 import sys
 import tempfile
 import time
 import threading
 import wave
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import patch
 
@@ -352,6 +354,64 @@ with TestClient(server.app, base_url="http://127.0.0.1") as client:
     resegmented = client.post("/api/tools/subtitle/resegment", json={"cues": original_cues, "max_chars": 6}).raise_for_status().json()["cues"]
     assert len(resegmented) > 2 and resegmented[0]["start_us"] == 500_000 and resegmented[-1]["end_us"] == 3_000_000
     print("PASS: SRT-only timeline gaps and separate resegmentation preview")
+
+    # A failed mirror write must leave the project and its settings available for retry.
+    baseline = create(client, {"title": "Committed mirror"})
+    baseline_id = baseline["id"]
+    baseline_route = f"/api/projects/{baseline_id}"
+    project = server.store.load(baseline_id)
+    saved_mirror = server.store.project_dir(project) / "project.json"
+    baseline_bytes = saved_mirror.read_bytes()
+    settings_key = f"project_llm:{baseline_id}"
+    project.title = "Retry after mirror lock"
+    project._pending_llm_model = "fixture-model"
+    with patch.object(server.bridge, "atomic_json", side_effect=PermissionError("fixture mirror lock")) as write:
+        try:
+            server.store.save(project)
+        except PermissionError as error:
+            assert str(error) == "fixture mirror lock"
+        else:
+            raise AssertionError("expected mirror write to fail")
+    assert write.call_count == 4
+    assert saved_mirror.read_bytes() == baseline_bytes
+    assert client.get(baseline_route).raise_for_status().json()["project"] == baseline
+    assert server.store.setting(settings_key) is None
+    server.store.save(project)
+    committed = client.get(baseline_route).raise_for_status().json()["project"]
+    assert committed["title"] == "Retry after mirror lock"
+    assert json.loads(saved_mirror.read_text(encoding="utf-8"))["updated"] == committed["updated"]
+    assert server.store.setting(settings_key) == "fixture-model"
+    print("PASS: mirror write exhaustion rolls back SQLite project and settings, then allows retry")
+
+    # A rollback at transaction exit must leave recovery able to rebuild from SQLite.
+    connect = server.store.connect
+
+    @contextmanager
+    def fail_before_commit():
+        with connect() as connection:
+            yield connection
+            raise sqlite3.OperationalError("fixture rollback before commit")
+
+    project.title = "Uncommitted mirror"
+    project._pending_llm_model = "uncommitted-model"
+    with patch.object(server.store, "connect", fail_before_commit):
+        try:
+            server.store.save(project)
+        except sqlite3.OperationalError as error:
+            assert str(error) == "fixture rollback before commit"
+        else:
+            raise AssertionError("expected transaction rollback")
+    assert client.get(baseline_route).raise_for_status().json()["project"] == committed
+    assert server.store.setting(settings_key) == "fixture-model"
+    mirror_before_recovery = saved_mirror.read_bytes()
+    committed_snapshot = server.store.load(baseline_id).snapshot()
+    server.store.repair_project_mirrors()
+    recovered = json.loads(saved_mirror.read_text(encoding="utf-8"))
+    assert recovered == committed_snapshot
+    if json.loads(mirror_before_recovery) != recovered:
+        assert any(p.read_bytes() == mirror_before_recovery for p in saved_mirror.parent.glob("project.recovery-*.json"))
+        print("OBSERVED: mirror held an uncommitted revision until reconciliation")
+    print("PASS: committed SQLite state survives a transaction-exit failure and rebuilds the mirror")
 
     # Read-only mirror recovery preserves malformed bytes before rewriting the snapshot.
     mirror = server.store.project_dir(server.store.load(gap_project["id"])) / "project.json"
