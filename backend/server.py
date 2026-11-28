@@ -3227,9 +3227,17 @@ def _alignment_input(project):
     ])
 
 
+def _alignment_plan_rows(raw) -> list[dict[str, Any]]:
+    if raw is None:
+        return []
+    if not isinstance(raw, list) or any(not isinstance(row, dict) for row in raw):
+        raise HTTPException(status_code=400, detail="对齐计划必须为镜头列表")
+    return raw
+
+
 @app.post("/api/whisper/align-apply")
 async def api_whisper_align_apply(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
-    return await _submit_alignment(payload)
+    return await _submit_alignment(payload, _alignment_plan_rows(payload.get("plan")))
 
 
 def _alignment_step_progress(update, total):
@@ -3247,10 +3255,9 @@ def _alignment_step_progress(update, total):
     return report
 
 
-async def _submit_alignment(payload, preview_input=None):
+async def _submit_alignment(payload, plan: list[dict[str, Any]], preview_input=None):
     project_id = str(payload.get("project_id") or "").strip()
     src_path = str(payload.get("src_path") or "").strip()
-    plan = payload.get("plan") or []
     full_text = str(payload.get("full_text") or "").strip()
     initial = _load_project_or_404(project_id)
     alignment_input = _alignment_input(initial)
@@ -3262,11 +3269,12 @@ async def _submit_alignment(payload, preview_input=None):
         raise HTTPException(status_code=400, detail="原始音视频文件不存在，请重新上传识别")
     if not plan:
         raise HTTPException(status_code=400, detail="没有可应用的对齐区间")
-    if not isinstance(plan, list) or any(not isinstance(row, dict) for row in plan):
-        raise HTTPException(status_code=400, detail="对齐计划必须为镜头列表")
     if initial.shots and len(plan) != len(initial.shots):
         raise HTTPException(status_code=400, detail="对齐计划与当前镜头数量不符，请重新预览")
-    source_duration = await asyncio.to_thread(audio_duration, src_path)
+    try:
+        source_duration = await asyncio.to_thread(audio_duration, src_path)
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail="无法读取录音时长，请重新上传识别") from exc
     previous_end = 0
     for index, row in enumerate(plan):
         start, end = row.get("start_us"), row.get("end_us")
@@ -4503,9 +4511,8 @@ async def api_project_audio_align_upload(
 async def api_project_audio_apply_alignment(
     pid: str, payload: dict[str, Any] = Body(...)
 ) -> dict[str, Any]:
-    raw_plan = payload.get("plan") if payload.get("plan") is not None else (payload.get("alignments") or [])
-    if not isinstance(raw_plan, list):
-        raise HTTPException(status_code=400, detail="请提交有效的对齐计划")
+    submitted_plan = payload.get("plan")
+    raw_plan = _alignment_plan_rows(payload.get("alignments") if submitted_plan is None else submitted_plan)
     preview_input = None
     preview_rows = []
     if task_id := payload.get("preview_task_id"):
@@ -4517,15 +4524,12 @@ async def api_project_audio_apply_alignment(
         preview_input = preview.get("alignment_input")
         preview_rows = preview["alignments"]
         for row, original in zip(raw_plan, preview_rows):
-            if not isinstance(row, dict) or row.get("index") != original["index"]:
+            if row.get("index") != original["index"]:
                 raise HTTPException(status_code=400, detail="对齐镜头顺序已变更，请重新识别")
             if original.get("needs_confirmation") and row.get("confirmed") is not True:
                 raise HTTPException(status_code=400, detail=f"请先试听和确认第 {original['index'] + 1} 镜")
     norm_plan: list[dict[str, Any]] = []
-    previous_end = 0
-    for i, row in enumerate(raw_plan or []):
-        if not isinstance(row, dict):
-            continue
+    for i, row in enumerate(raw_plan):
         item = dict(row)
         try:
             old_start = int(item.get("start_us") or 0)
@@ -4540,9 +4544,6 @@ async def api_project_audio_apply_alignment(
         except (TypeError, ValueError, OverflowError) as exc:
             raise HTTPException(status_code=400, detail=f"第 {i+1} 镜时间无效") from exc
         start_us, end_us = item["start_us"], item["end_us"]
-        if start_us < previous_end or end_us <= start_us:
-            raise HTTPException(status_code=400, detail=f"第 {i+1} 镜音频区间无效或重叠")
-        previous_end = end_us
         item["duration_us"] = end_us - start_us
         original_text = item.get("matched_text") or item.get("shot_text") or ""
         edited_text = str(item.get("subtitle_text") or "").strip()
@@ -4552,21 +4553,23 @@ async def api_project_audio_apply_alignment(
             cue_origin = preview_rows[i]["start_us"] if preview_rows else old_start
             shift = cue_origin - start_us
             if shift:
-                item["cues"] = [
-                    {**cue, "start_us": cue["start_us"] + shift, "end_us": cue["end_us"] + shift}
-                    for cue in item.get("cues") or []
-                ]
+                try:
+                    item["cues"] = [
+                        {**cue, "start_us": cue["start_us"] + shift, "end_us": cue["end_us"] + shift}
+                        for cue in item.get("cues") or []
+                    ]
+                except (KeyError, TypeError) as exc:
+                    raise HTTPException(status_code=400, detail=f"第 {i+1} 镜字幕时间无效") from exc
         if "index" not in item:
             item["index"] = i
         norm_plan.append(item)
     mapped = {
         "project_id": pid,
         "src_path": str(payload.get("src_path") or payload.get("session_id") or payload.get("audio_path") or "").strip(),
-        "plan": norm_plan,
         "full_text": str(payload.get("full_text") or "").strip(),
         "project_updated": payload.get("project_updated"),
     }
-    return await _submit_alignment(mapped, preview_input)
+    return await _submit_alignment(mapped, norm_plan, preview_input)
 
 
 @app.post("/api/projects/{pid}/cover/suggest")

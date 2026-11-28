@@ -548,15 +548,31 @@ with TestClient(server.app, base_url="http://127.0.0.1") as client:
     assert merged["shots"][0]["audio_source"] == "whisper_local"
     print("PASS: matching audio merges cues without overwriting an unrelated storyboard update")
 
-    # Both old and new alignment routes must reject invalid plans before slicing.
+    # Both old and new alignment routes reject invalid plans before slicing.
     before = server.store.load(matched["id"]).updated
-    for bad in ({**row, "index": 9}, {**row, "end_us": true_duration + 1}, {**row, "start_us": -1}):
-        invalid = client.post("/api/whisper/align-apply", json={
-            "project_id": matched["id"], "src_path": str(upload), "plan": [bad],
+    for bad_plan in (
+        [{**row, "index": 9}], [{**row, "end_us": true_duration + 1}],
+        [{**row, "start_us": -1}], [row, None],
+    ):
+        for endpoint in ("/api/whisper/align-apply", alignment_uri):
+            invalid = client.post(endpoint, json={
+                "project_id": matched["id"], "src_path": str(upload), "plan": bad_plan,
+            })
+            assert invalid.status_code == 400, (endpoint, bad_plan, invalid.text)
+    bad_shift = client.post(alignment_uri, json={"src_path": str(upload), "plan": [{
+        "index": 0, "start_us": 0, "start": 0.5, "end_us": 1_000_000,
+        "cues": [{"end_us": 900_000, "text": "缺少字幕起点"}],
+    }]})
+    assert bad_shift.status_code == 400 and "字幕时间无效" in bad_shift.json()["detail"]
+    broken_recording = upload.with_name("invalid-recording.wav")
+    broken_recording.write_bytes(b"fixture audio could not be decoded")
+    for endpoint in ("/api/whisper/align-apply", alignment_uri):
+        invalid = client.post(endpoint, json={
+            "project_id": matched["id"], "src_path": str(broken_recording), "plan": [row],
         })
-        assert invalid.status_code == 400, invalid.text
+        assert invalid.status_code == 400 and "无法读取录音时长" in invalid.json()["detail"]
     assert server.store.load(matched["id"]).updated == before
-    print("PASS: legacy alignment route validates indices and real media bounds")
+    print("PASS: both alignment routes reject malformed rows, indices, source bounds and unreadable audio")
 
     # A local provider double exposes the short TTS fallback without an API call.
     short = create(client, {"working_text": "一二三四五六七八九十。甲乙丙丁戊己庚辛壬癸。", "shots": [
