@@ -1,0 +1,90 @@
+"""Exercise task queue and journal contracts using an isolated local store."""
+
+import asyncio
+import os
+import sys
+from pathlib import Path
+from tempfile import mkdtemp
+
+workspace = Path(__file__).resolve().parent.parent
+scratch = workspace / "tmp"
+scratch.mkdir(exist_ok=True)
+root = Path(mkdtemp(prefix="task-queue-", dir=scratch))
+os.environ["BINGVBOX_STUDIO_DATA_DIR"] = str(root / "data")
+sys.path.insert(0, str(workspace / "backend"))
+
+from core_bridge import TaskManager
+
+
+async def verify_queue_contract():
+    history = root / "journal"
+    tasks = TaskManager(history)
+    release_image = asyncio.Event()
+    release_audio = asyncio.Event()
+
+    async def generate(token, update):
+        update("rendering", phase="render", percent=50, work=(1, 2, "images"))
+        await release_image.wait()
+        token.check()
+        return {"image": "fixture"}
+
+    async def align(_token, _update):
+        await release_audio.wait()
+        return {"audio": "fixture"}
+
+    async def wait_for(task_id, status):
+        async with asyncio.timeout(5):
+            while True:
+                row = tasks.get(task_id)
+                if row["status"] == status:
+                    return row
+                await asyncio.sleep(0)
+
+    project = "sample"
+    image_task = {"project_id": project, "lane": "image", "operation": "single"}
+    first = tasks.submit("images", generate, **image_task)
+    assert first["status"] == "running"
+    assert tasks.submit("images", generate, **image_task)["id"] == first["id"]
+    waiting = tasks.submit("images", generate, duplicate_policy="wait", **image_task)
+    assert waiting["status"] == "queued" and waiting["id"] != first["id"]
+    assert waiting["waiting_for"] == [
+        {"id": first["id"], "type": "images", "operation": "single", "status": "running"},
+    ]
+
+    replacement = tasks.submit("images", generate, duplicate_policy="replace", **image_task)
+    assert replacement["status"] == "queued"
+    assert tasks.get(waiting["id"])["status"] == "cancelled"
+    assert tasks.get(first["id"])["status"] == "running"
+    audio = tasks.submit("audio", align, project_id=project, lane="audio")
+    assert audio["status"] == "running"
+    await asyncio.sleep(0)
+    assert tasks.get(first["id"])["work"] == {"completed": 1, "total": 2, "unit": "images"}
+
+    assert tasks.cancel(first["id"])["status"] == "cancelling"
+    assert tasks.project_busy(project)
+    active = tasks.active_for_project(project)
+    assert [row["id"] for row in active] == [first["id"], replacement["id"], audio["id"]]
+    active[0]["phases"].clear()
+    assert tasks.get(first["id"])["phases"] == ["render"]
+
+    release_image.set()
+    cancelled = await wait_for(first["id"], "cancelled")
+    assert cancelled["result"] is None
+    completed = await wait_for(replacement["id"], "succeeded")
+    assert completed["result"] == {"image": "fixture"} and completed["percent"] == 100
+    assert tasks.project_busy(project)
+
+    release_audio.set()
+    await wait_for(audio["id"], "succeeded")
+    assert not tasks.project_busy(project)
+    restored = TaskManager(history)
+    assert restored.get(replacement["id"]) == completed
+    assert {row["id"]: row for row in restored.list_all(project_id=project)} == {
+        row["id"]: row for row in tasks.list_all(project_id=project)
+    }
+    assert restored.list_all(project_id="other") == []
+    print("PASS: task queue policies, independent lanes, cooperative cancellation and journal reads")
+
+
+if __name__ == "__main__":
+    asyncio.run(verify_queue_contract())
