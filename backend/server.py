@@ -2935,10 +2935,15 @@ def api_preview_frame(pid: str, payload: dict[str, Any] = Body(default_factory=d
     return Response(content=buf.getvalue(), media_type="image/png")
 
 
+def _configured_draft_root(saved: Any) -> str:
+    return str(saved or "").strip() or str(store.root / "drafts")
+
+
 @app.post("/api/projects/{pid}/export")
 async def api_project_export(pid: str, payload: dict[str, Any] = Body(default_factory=dict)) -> dict[str, Any]:
     _load_project_or_404(pid)
-    draft_root = str(payload.get("draft_root") or store.setting("draft_root", "") or (store.root / "drafts")).strip()
+    override = payload.get("draft_root")
+    draft_root = str(override).strip() if override else _configured_draft_root(store.setting("draft_root", ""))
 
     async def work(token, update):
         proj = store.load(pid)
@@ -3431,7 +3436,7 @@ def api_get_settings() -> dict[str, Any]:
     profiles = [sanitize_profile_for_client(p) for p in selectable]
     intake = get_intake_config(store)
 
-    preferences = {"draft_root": str(saved.get("draft_root") or (store.root / "drafts"))}
+    preferences = {"draft_root": _configured_draft_root(saved.get("draft_root"))}
     for kind in _MODEL_PREFERENCE_KINDS:
         active_key, model_key = bridge.model_preference_keys(kind)
         preferences[active_key], preferences[model_key] = bridge.model_preference_for_client(kind, saved, selectable)

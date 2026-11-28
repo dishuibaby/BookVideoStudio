@@ -788,6 +788,25 @@ with TestClient(server.app, base_url="http://127.0.0.1") as client:
     assert latest == {"path": export["result"]["export_path"], "exists": True, "stale": False}
     out = Path(latest["path"])
     assert (out / "draft_content.json").is_file()
+
+    previous_draft_root = server.store.setting("draft_root", "")
+    saved_root = root / "saved-drafts"
+    try:
+        for stored, expected in ((f"  {saved_root}  ", saved_root), ("  ", server.store.root / "drafts")):
+            server.store.set_setting("draft_root", stored)
+            settings = client.get("/api/settings").raise_for_status().json()
+            assert settings["draft_root"] == settings["jianying_draft_root"] == str(expected)
+            job = result(client, client.post(uri + "/export/jianying", json={}))
+            assert Path(job["result"]["export_path"]).is_relative_to(expected)
+        explicit_root = root / "explicit-drafts"
+        job = result(client, client.post(uri + "/export", json={"draft_root": f"  {explicit_root}  "}))
+        assert Path(job["result"]["export_path"]).is_relative_to(explicit_root)
+        invalid = result(client, client.post(uri + "/export", json={"draft_root": "  "}), "failed")
+        assert "配置剪映草稿根目录" in invalid["error"]
+    finally:
+        server.store.set_setting("draft_root", previous_draft_root)
+    print("PASS: settings and export use the same default draft directory and preserve explicit overrides")
+
     client.put(uri, json={"bgm_mode": "auto_reference", "bgm_volume": 0}).raise_for_status()
     failed = result(client, client.post(uri + "/export/jianying", json={"draft_root": str(root / "zero-bgm")}), "failed")
     assert "配乐增益为 0" in failed["error"] and not (root / "zero-bgm").exists()
