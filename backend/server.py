@@ -3309,8 +3309,17 @@ async def _submit_alignment(payload, preview_input=None):
 # ─────────────────────────────────────────────────────────────────────────────
 
 
+_LOCAL_PREFERENCE_KEYS = (
+    *(key for kind in ("llm", "image", "tts") for key in bridge.model_preference_keys(kind)),
+    "draft_root",
+    "whisper_url",
+    "whisper_model",
+)
+
+
 @app.get("/api/settings")
 def api_get_settings() -> dict[str, Any]:
+    saved = store.read_settings(*_LOCAL_PREFERENCE_KEYS)
     selectable = list_profiles()
     profiles = [sanitize_profile_for_client(p) for p in selectable]
     by_id = {p["id"]: p for p in profiles}
@@ -3327,9 +3336,10 @@ def api_get_settings() -> dict[str, Any]:
         enabled = prof.get("enabled_models") or []
         return str(enabled[0]) if enabled else ""
 
-    def _selection(kind: str, model_key: str) -> tuple[str, str]:
-        active_id = str(store.setting("active_" + kind, "") or "")
-        saved_model = str(store.setting(model_key, "") or "")
+    def _selection(kind: str) -> tuple[str, str]:
+        active_key, model_key = bridge.model_preference_keys(kind)
+        active_id = str(saved.get(active_key) or "")
+        saved_model = str(saved.get(model_key) or "")
         if active_id:
             return active_id, _default_model_for(active_id, saved_model)
         fallback = bridge.first_available_model(kind, selectable)
@@ -3338,10 +3348,10 @@ def api_get_settings() -> dict[str, Any]:
         profile, _ = fallback
         return str(profile["id"]), saved_model or profile["model"]
 
-    active_llm, llm_model = _selection("llm", "llm_model")
-    active_image, image_model = _selection("image", "image_model")
-    active_tts, audio_model = _selection("tts", "audio_model")
-    draft_root = str(store.setting("draft_root", "") or (store.root / "drafts"))
+    active_llm, llm_model = _selection("llm")
+    active_image, image_model = _selection("image")
+    active_tts, audio_model = _selection("tts")
+    draft_root = str(saved.get("draft_root") or (store.root / "drafts"))
     return {
         "active_llm": active_llm,
         "active_image": active_image,
@@ -3354,8 +3364,8 @@ def api_get_settings() -> dict[str, Any]:
         "audio_model": audio_model,
         "draft_root": draft_root,
         "jianying_draft_root": draft_root,
-        "whisper_url": str(store.setting("whisper_url", DEFAULT_WHISPER_URL) or DEFAULT_WHISPER_URL),
-        "whisper_model": str(store.setting("whisper_model", DEFAULT_WHISPER_MODEL) or DEFAULT_WHISPER_MODEL),
+        "whisper_url": str(saved.get("whisper_url") or DEFAULT_WHISPER_URL),
+        "whisper_model": str(saved.get("whisper_model") or DEFAULT_WHISPER_MODEL),
         "profiles": profiles,
         "providers": profiles,
         "comment_templates": _load_all_comment_templates(),
@@ -3446,8 +3456,9 @@ def api_put_settings(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
         "jianying_draft_root": "draft_root",
     }
     merged = dict(payload)
+    saved = store.read_settings(*alias_map.values())
     for alias_k, canon_k in alias_map.items():
-        found, val = _resolve_alias_value(payload, alias_k, canon_k, store.setting(canon_k, ""))
+        found, val = _resolve_alias_value(payload, alias_k, canon_k, saved.get(canon_k, ""))
         if found:
             merged[canon_k] = val
     intake_in = dict(payload.get("intake_config") or {}) if isinstance(payload.get("intake_config"), dict) else {}
@@ -3463,19 +3474,11 @@ def api_put_settings(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
         url = str(intake_in.get(field) or "").strip()
         if url and current_intake.get(key) and not supplied and _endpoint_origin(url) != _endpoint_origin(current_intake[field]):
             raise HTTPException(status_code=400, detail="修改服务域名时请重新填写该服务的密钥")
-    for key in (
-        "active_llm",
-        "active_image",
-        "active_tts",
-        "llm_model",
-        "image_model",
-        "audio_model",
-        "draft_root",
-        "whisper_url",
-        "whisper_model",
-    ):
-        if key in merged and merged[key] is not None:
-            store.set_setting(key, str(merged[key]).strip())
+    store.write_settings({
+        key: str(merged[key]).strip()
+        for key in _LOCAL_PREFERENCE_KEYS
+        if key in merged and merged[key] is not None
+    })
     save_intake_config(
         store,
         hhm_key=hhm_key,

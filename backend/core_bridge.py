@@ -103,6 +103,22 @@ def _comment_template_list(read_setting, defaults):
 
 
 class StudioStore(Store):
+    def read_settings(self, *keys: str) -> dict[str, Any]:
+        placeholders = ", ".join("?" for _ in keys)
+        with self.connect() as connection:
+            rows = connection.execute(f"SELECT key,value FROM settings WHERE key IN ({placeholders})", keys)
+            return {row["key"]: json.loads(row["value"]) for row in rows}
+
+    def write_settings(self, settings: dict[str, Any]) -> None:
+        if not settings:
+            return
+        with self.connect() as connection:
+            for key, value in settings.items():
+                connection.execute(
+                    "INSERT OR REPLACE INTO settings(key,value) VALUES(?,?)",
+                    (key, json.dumps(value, ensure_ascii=False)),
+                )
+
     def comment_templates(self, defaults):
         return _comment_template_list(self.setting, defaults)
 
@@ -356,11 +372,16 @@ def get_profile(kind: str) -> dict[str, Any]:
     return resolve_model(kind)
 
 
+def model_preference_keys(kind: str) -> tuple[str, str]:
+    return "active_" + kind, "audio_model" if kind == "tts" else kind + "_model"
+
+
 def _default_model_selection(kind: str) -> _ModelSelection:
-    active_id = str(store.setting("active_" + kind, "") or "").strip()
+    active_key, model_key = model_preference_keys(kind)
+    settings = store.read_settings(active_key, model_key)
+    active_id = str(settings.get(active_key) or "").strip()
     if active_id:
-        model_key = "audio_model" if kind == "tts" else kind + "_model"
-        model = str(store.setting(model_key, "") or "").strip()
+        model = str(settings.get(model_key) or "").strip()
         spec = f"{active_id.partition('::')[0]}::{model}" if model else active_id
         return _resolve_model_selection(kind, spec)
     selection = first_available_model(kind, list_profiles())
