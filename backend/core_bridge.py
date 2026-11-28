@@ -61,10 +61,10 @@ class TaskBusy(ValueError):
     pass
 
 
-def preserve_task_candidate(project, shot_id=None):
+def preserve_task_candidate(project, shot_id=None) -> bool:
     task = active_task.get()
     if not task or task["project_id"] != project.id:
-        return
+        return False
     before = copy.deepcopy(getattr(project, "_stored_snapshot", {}))
     candidate = project.snapshot()
     settings = getattr(project, "_pending_studio_settings", {})
@@ -77,13 +77,17 @@ def preserve_task_candidate(project, shot_id=None):
             if path.is_file():
                 previous = json.loads(path.read_text(encoding="utf-8"))
                 before, candidate = previous["before"], previous["candidate"]
+            else:
+                before["shots"] = []
+                candidate["shots"] = []
             for data, shot in ((before, base_shot), (candidate, new_shot)):
                 data["shots"] = [row for row in data["shots"] if row["id"] != shot_id] + [shot]
         atomic_json(path, {"before": before, "candidate": candidate, "settings": settings})
-    except (OSError, ValueError, TypeError):
+    except (OSError, ValueError, TypeError, KeyError, StopIteration):
         logger.exception("Could not retain unadopted result for task %s", task["id"])
-        return
+        return False
     task["unadopted"] = True
+    return True
 
 
 class StudioStore(Store):

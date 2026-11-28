@@ -2326,8 +2326,10 @@ async def api_project_images(pid: str, payload: dict[str, Any] = Body(default_fa
                     try:
                         _save_scoped_result(pid, apply)
                     except bridge.ProjectConflict:
-                        bridge.preserve_task_candidate(proj, shot.id)
-                        retained.append(i + 1)
+                        if bridge.preserve_task_candidate(proj, shot.id):
+                            retained.append(i + 1)
+                        else:
+                            errors.append(f"第 {i+1} 镜：待采纳素材未登记")
                 finally:
                     done_count += 1
                     update(
@@ -2347,7 +2349,7 @@ async def api_project_images(pid: str, payload: dict[str, Any] = Body(default_fa
         if retained:
             message += f"，{len(retained)} 镜已保留，请查看待采纳素材"
         if errors:
-            message += f"，{len(errors)} 镜生成失败"
+            message += f"，{len(errors)} 镜处理失败"
         update(message, stage=2, percent=100, phase="image_write", work=(generated, total, "镜"))
         return {"project": _project_payload(_load_project_or_404(pid)), "errors": errors,
                 "generated": generated, "retained": retained}

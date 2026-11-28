@@ -645,6 +645,39 @@ with TestClient(server.app, base_url="http://127.0.0.1") as client:
     assert client.get(candidate_route + "/unadopted-media").json()["items"] == []
     print("PASS: all conflict candidates retained and bulk adoption commits atomically")
 
+    # A failed candidate journal write must neither count as retention nor leak via another shot.
+    partial = create(client, {"working_text": manuscript, "shots": [
+        {"text": value, "image_prompt": f"画面{i}"} for i, value in enumerate(text, 1)
+    ]})
+    partial_route = f"/api/projects/{partial['id']}"
+    started.clear()
+    release.clear()
+    write_json = server.bridge.atomic_json
+    failure = []
+
+    def fail_first_candidate_write(path, data):
+        if path.parent.name == "studio-candidates" and not failure:
+            failure.append(path)
+            raise PermissionError("fixture candidate journal lock")
+        write_json(path, data)
+
+    with patch.object(server.API, "__init__", lambda *a, **k: None), patch.object(server.API, "image", candidate_fixture):
+        batch = client.post(partial_route + "/shots/batch-images", json={"concurrency": 2})
+        assert started.wait(5)
+        for shot in partial["shots"]:
+            client.put(f"{partial_route}/shots/{shot['id']}", json={"image_prompt": "人工调整的画面"}).raise_for_status()
+        with patch.object(server.bridge, "atomic_json", fail_first_candidate_write):
+            release.set()
+            job = result(client, batch)
+    assert failure and job["unadopted"]
+    outcome = job["result"]
+    assert outcome["generated"] == 0 and len(outcome["retained"]) == 2, outcome
+    assert len(outcome["errors"]) == 1 and "待采纳素材未登记" in outcome["errors"][0], outcome
+    items = client.get(partial_route + "/unadopted-media").raise_for_status().json()["items"]
+    assert {item["shot_id"] for item in items} == {partial["shots"][i - 1]["id"] for i in outcome["retained"]}
+    assert all(not shot["image"] and shot["prompt"] == "人工调整的画面" for shot in outcome["project"]["shots"])
+    print("PASS: a failed image candidate journal write reports an error and retains only durable entries")
+
     with sample_wav.open("rb") as audio:
         bgm = client.post(route + "/bgm", data={"updated": chosen["updated"]}, files={"file": ("existing.wav", audio, "audio/wav")})
     music = bgm.raise_for_status().json()["project"]
