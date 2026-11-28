@@ -17,7 +17,7 @@ import {
   RotateCcw,
 } from 'lucide-react';
 import { mediaUrl, formatDuration } from '../api';
-import { microsecondsToSeconds, secondsToMicroseconds } from '../subtitleTiming';
+import { createAlignmentRows, editAlignmentRow, validateAlignmentRows } from '../recordingAlignment';
 import { TaskProgressCard, taskButtonText } from './TaskProgress';
 
 /**
@@ -701,63 +701,14 @@ export function AlignConfirmModal({ open, onClose, alignments = [], onConfirm, a
   useEffect(() => {
     if (open) {
       setPlayingIdx(null);
-      setRows(
-        (alignments || []).map((r, i) => {
-          const startUs =
-            r.start_us !== undefined && r.start_us !== null
-              ? Math.round(Number(r.start_us))
-              : secondsToMicroseconds(r.start || 0);
-          const endUs =
-            r.end_us !== undefined && r.end_us !== null
-              ? Math.round(Number(r.end_us))
-              : secondsToMicroseconds(r.end || 0);
-          const st =
-            r.start !== undefined && r.start !== null
-              ? Number(r.start)
-              : Number(microsecondsToSeconds(startUs).toFixed(2));
-          const ed =
-            r.end !== undefined && r.end !== null
-              ? Number(r.end)
-              : Number(microsecondsToSeconds(endUs).toFixed(2));
-          const matched =
-            r.subtitle_text ??
-            r.matched_text ??
-            r.text ??
-            (Array.isArray(r.cues) ? r.cues.map((c) => c.text || '').join(' ').trim() : '') ??
-            '';
-          return {
-            ...r,
-            _idx: i,
-            _edited: false,
-            shot_index: r.shot_index ?? (r.index !== undefined ? Number(r.index) + 1 : i + 1),
-            start_us: startUs,
-            end_us: endUs,
-            start: st,
-            end: ed,
-            subtitle_text: matched,
-          };
-        })
-      );
+      setRows(createAlignmentRows(alignments));
     }
   }, [open, alignments]);
 
   if (!open) return null;
 
   const updateRow = (idx, patch, isConfirmToggle = false) => {
-    setRows((prev) =>
-      prev.map((r, i) => {
-        if (i !== idx) return r;
-        if (isConfirmToggle) return { ...r, ...patch };
-        const next = { ...r, ...patch, confirmed: false, _edited: true };
-        if ('start' in patch && Number.isFinite(patch.start)) {
-          next.start_us = secondsToMicroseconds(patch.start);
-        }
-        if ('end' in patch && Number.isFinite(patch.end)) {
-          next.end_us = secondsToMicroseconds(patch.end);
-        }
-        return next;
-      })
-    );
+    setRows((prev) => prev.map((row, i) => i === idx ? editAlignmentRow(row, patch, isConfirmToggle) : row));
   };
 
   const togglePlayRow = (idx, start, end) => {
@@ -773,17 +724,7 @@ export function AlignConfirmModal({ open, onClose, alignments = [], onConfirm, a
     player.current.play().catch(() => setPlayingIdx(null));
   };
 
-  const rowErrors = rows.map((row, idx) => {
-    const start = Number(row.start);
-    const end = Number(row.end);
-    if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || end < 0) return '时间不能为负数或空值';
-    if (end <= start) return '结束时间必须大于开始时间';
-    if (idx > 0) {
-      const prevEnd = Number(rows[idx - 1].end);
-      if (Number.isFinite(prevEnd) && start < prevEnd - 0.001) return '与上一镜时间重叠';
-    }
-    return '';
-  });
+  const rowErrors = validateAlignmentRows(rows);
 
   const reviewRows = rows.filter((r) => r.needs_confirmation);
   const confirmedReviewCount = reviewRows.filter((r) => r.confirmed).length;
