@@ -1093,6 +1093,29 @@ with TestClient(server.app, base_url="http://127.0.0.1") as client:
     assert titled.status_code == untitled.status_code == 200 and titled.content != untitled.content
     print("PASS: optional first frame with preserved audio duration, shared title preview")
 
+    switched_cover = cover.with_name("switch-fixture.png")
+    shutil.copy2(cover, switched_cover)
+    current_cover_state = server._cover_state
+    switched = []
+
+    def switch_cover_after_first_read(project):
+        state = current_cover_state(project)
+        if project.id == working["id"] and not switched:
+            switched.append(project.id)
+            new_state = {**state, "active": "switch-fixture", "history": [
+                *state["history"], {"id": "switch-fixture", "path": str(switched_cover), "config": {}},
+            ]}
+            server.store.set_setting("studio_cover:" + project.id, new_state)
+        return state
+
+    with patch.object(server, "_cover_state", switch_cover_after_first_read):
+        raced_export = result(client, client.post(route + "/export/jianying", json={"draft_root": str(root / "cover-race")}))
+    raced_project = raced_export["result"]["project"]
+    assert switched and raced_project["cover_image"] == str(switched_cover)
+    assert raced_project["latest_export"]["stale"] is True
+    assert client.get(route).raise_for_status().json()["project"]["latest_export"]["stale"] is True
+    print("PASS: a cover changed during export marks the earlier draft stale")
+
     # A concurrent edit must survive generated output. The output remains adoptable by stable shot ID.
     invoked = threading.Event()
     release = threading.Event()

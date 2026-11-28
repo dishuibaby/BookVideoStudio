@@ -262,7 +262,7 @@ export default function StudioPage({
   const [previewLoading, setPreviewLoading] = useState(false);
   const previewRequest = useRef(0);
   const [exporting, setExporting] = useState(false);
-  const [exportResult, setExportResult] = useState(null);
+  const [fallbackExportPath, setFallbackExportPath] = useState('');
   const [exportFolder, setExportFolder] = useState('');
   const [uploadingBgm, setUploadingBgm] = useState(false);
   const [unadoptedMedia, setUnadoptedMedia] = useState(null);
@@ -1287,7 +1287,7 @@ export default function StudioPage({
 
   const handleExportJianying = async () => {
     setExporting(true);
-    setExportResult(null);
+    setFallbackExportPath('');
     try {
       if (!(await saveProject(null, true))) return;
       const res = await api.post(`/api/projects/${localProj.id}/export/jianying`, {
@@ -1300,7 +1300,7 @@ export default function StudioPage({
         out = done?.result || done;
       }
       if (!out?.export_path) throw new Error('导出未返回草稿路径');
-      setExportResult(out);
+      if (!out.project?.latest_export) setFallbackExportPath(out.export_path);
       if (out.project) {
         receiveProject(out.project);
         onProjectUpdated?.(out.project);
@@ -1422,7 +1422,7 @@ export default function StudioPage({
 
   const speechSpeed = Number(localProj.speed) || Number(localProj.speech_speed) || 1;
   const intake = localProj.intake || {};
-  const latestExport = exportResult?.project?.latest_export || localProj.latest_export;
+  const latestExport = localProj.latest_export;
 
   return (
     <div className={`mx-auto space-y-4 ${step === 3 ? 'flex h-full flex-col [&>*]:shrink-0' : 'max-w-[1440px]'}`}>
@@ -3377,7 +3377,7 @@ export default function StudioPage({
                 {exporting ? <Loader2 className="h-4 w-4 animate-spin" /> : <Download className="h-4 w-4" />}
                 一键生成剪映草稿
               </button>
-              {latestExport || exportResult?.export_path ? (
+              {latestExport || fallbackExportPath ? (
                 <div
                   className={`rounded-xl border p-2.5 text-xs space-y-1 ${
                     latestExport?.exists === false
@@ -3397,7 +3397,7 @@ export default function StudioPage({
                     </span>
                   </div>
                   <div className="font-mono break-all text-[11px]">
-                    {latestExport?.path || exportResult?.export_path}
+                    {latestExport?.path || fallbackExportPath}
                   </div>
                   {latestExport?.stale ? (
                     <p className="text-[11px]">项目内容有改动，请重新导出以更新草稿。</p>

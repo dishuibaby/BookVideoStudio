@@ -378,10 +378,17 @@ def _project_payload(p: Project) -> dict[str, Any]:
     for item in reversed(p.exports or []):
         saved_path = item.get("path") if isinstance(item, dict) else ""
         if isinstance(saved_path, str) and saved_path and Path(saved_path).is_absolute():
+            stale = bool(issues)
+            if not stale:
+                try:
+                    _, current_hash = _studio_draft_inputs(p, cover_state)
+                    stale = item.get("content_hash") != current_hash
+                except (OSError, ValueError):
+                    stale = True
             snap["latest_export"] = {
                 "path": saved_path,
                 "exists": _file_exists(Path(saved_path) / "draft_content.json"),
-                "stale": bool(issues) or item.get("content_hash") != _studio_draft_hash(p),
+                "stale": stale,
             }
             break
     speed = snap.get("speed")
@@ -1198,8 +1205,9 @@ def _cover_state(project):
     return state
 
 
-def _selected_cover(project):
-    state = _cover_state(project)
+def _selected_cover(project, state=None):
+    if state is None:
+        state = _cover_state(project)
     if not state.get("first_frame"):
         return None
     active = next((row for row in state["history"] if row.get("id") == state.get("active")), {})
@@ -1209,14 +1217,13 @@ def _selected_cover(project):
     raise ValueError("选作首帧的封面已丢失，请重新选择或关闭首帧")
 
 
-def _studio_draft_hash(project):
+def _studio_draft_inputs(project, cover_state) -> tuple[Path | None, str]:
+    cover = _selected_cover(project, cover_state)
     baseline = draft_content_hash(project)
-    try:
-        cover = _selected_cover(project)
-        info = cover.stat() if cover else None
-    except (OSError, ValueError):
-        return "missing-cover"
-    return digest([baseline, str(cover), info.st_size, info.st_mtime_ns]) if info else baseline
+    if cover is None:
+        return None, baseline
+    info = cover.stat()
+    return cover, digest([baseline, str(cover), info.st_size, info.st_mtime_ns])
 
 
 def _enrich_alignment_plan(plan: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -2906,8 +2913,7 @@ async def api_project_export(pid: str, payload: dict[str, Any] = Body(default_fa
             raise ProjectDataError("；".join(issues))
         if bridge.stale_materials(proj):
             raise ValueError("部分镜头素材对应的输入已变更，请先确认沿用或重新生成")
-        cover = _selected_cover(proj)
-        export_hash = _studio_draft_hash(proj)
+        cover, export_hash = _studio_draft_inputs(proj, _cover_state(proj))
         if (proj.bgm_mode == "auto_reference" or (proj.bgm_mode == "custom" and proj.bgm)) and proj.bgm_volume == 0:
             raise ValueError("配乐增益为 0，请调高增益或选择不加背景音乐")
         if proj.bgm_mode == "custom" and not _file_exists(proj.bgm):
