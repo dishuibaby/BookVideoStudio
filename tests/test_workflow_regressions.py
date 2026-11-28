@@ -1150,6 +1150,17 @@ with TestClient(server.app, base_url="http://127.0.0.1") as client:
     shutil.copy2(working["shots"][0]["image"], cover)
     opener = client.put(route + "/cover/selection", json={"first_frame": True, "updated": working["updated"]}).raise_for_status().json()["project"]
     assert opener["cover_first_frame"] and opener["cover_history"][0]["id"] == "legacy"
+    cover_setting = "studio_cover:" + working["id"]
+    broken_history = [None, {"id": "legacy"}, {"id": "unused", "path": 17}, {
+        "id": "legacy", "path": str(cover), "config": ["无效的历史配置"], "created": "legacy-created",
+    }]
+    mixed_cover_state = {"history": broken_history, "active": "legacy", "first_frame": True}
+    server.store.set_setting(cover_setting, mixed_cover_state)
+    cover_snapshot = client.get(route).raise_for_status().json()["project"]
+    assert cover_snapshot["cover_history"] == [{**broken_history[-1], "config": {}}]
+    assert cover_snapshot["cover_image"] == str(cover) and cover_snapshot["cover_config"] == {}
+    assert cover_snapshot["cover_first_frame"]
+    assert server.store.setting(cover_setting) == mixed_cover_state
     exported = result(client, client.post(route + "/export/jianying", json={"draft_root": str(root / "first-frame")}))["result"]
     assert exported["project"]["latest_export"]["stale"] is False
     content = json.loads((Path(exported["export_path"]) / "draft_content.json").read_text(encoding="utf-8"))
@@ -1675,7 +1686,13 @@ with TestClient(server.app, base_url="http://127.0.0.1") as client:
         assert invoked.wait(5)
         edit = client.put(route, json={"book_name": "等待封面时修改", "updated": restored["updated"]}).raise_for_status().json()["project"]
         release.set()
-        assert result(client, queued, "failed")["unadopted"]
+        job = result(client, queued, "failed")
+        assert job["unadopted"]
+    candidate_file = server.store.root / "studio-candidates" / f"{job['id']}.json"
+    journal_entry = json.loads(candidate_file.read_text(encoding="utf-8"))
+    candidate_state = journal_entry["settings"]["studio_cover"]
+    candidate_state["history"][:0] = [None, {"id": candidate_state["active"], "path": False}]
+    server.atomic_json(candidate_file, journal_entry)
     candidate_reads.clear()
     with patch.object(Path, "read_text", read_with_candidate_count):
         options = client.get(route + "/unadopted-media").raise_for_status().json()["items"]

@@ -350,7 +350,7 @@ def _project_payload(p: Project) -> dict[str, Any]:
     snap = p.snapshot()
     cover_file = store.root / "projects" / p.id / "cover" / "cover.png"
     cover_state = _cover_state(p)
-    active_cover = next((item for item in cover_state["history"] if item.get("id") == cover_state.get("active")), None)
+    active_cover = _find_cover(cover_state["history"], cover_state["active"])
     snap["cover_image"] = active_cover["path"] if active_cover else str(cover_file) if cover_file.is_file() else ""
     snap["cover_url"] = _media_url_for(snap["cover_image"])
     snap["cover_history"] = cover_state["history"]
@@ -1200,11 +1200,29 @@ def _get_project_llm_profile(proj: Project | None = None, override_spec: str = "
     return bridge.resolve_model("llm", str(override_spec or saved or "").strip())
 
 
+def _cover_history(value: Any) -> list[dict[str, Any]]:
+    if not isinstance(value, list):
+        return []
+    history = []
+    for item in value:
+        if not isinstance(item, dict) or not all(isinstance(item.get(key), str) and item[key] for key in ("id", "path")):
+            continue
+        if "config" in item and not isinstance(item["config"], dict):
+            item = {**item, "config": {}}
+        history.append(item)
+    return history
+
+
+def _find_cover(history: list[dict[str, Any]], cover_id: Any) -> dict[str, Any] | None:
+    return next((item for item in history if item["id"] == cover_id), None)
+
+
 def _cover_state(project):
     saved = store.setting("studio_cover:" + project.id, {})
     state = {"history": [], "active": "", "first_frame": False}
     if isinstance(saved, dict):
         state.update(saved)
+        state["history"] = _cover_history(state["history"])
     legacy = store.root / "projects" / project.id / "cover" / "cover.png"
     if not state["history"] and legacy.is_file():
         state.update(active="legacy", history=[{"id": "legacy", "path": str(legacy), "config": {"main_title": project.cover_title}}])
@@ -1216,8 +1234,8 @@ def _selected_cover(project, state=None):
         state = _cover_state(project)
     if not state.get("first_frame"):
         return None
-    active = next((row for row in state["history"] if row.get("id") == state.get("active")), {})
-    path = _managed_file(active.get("path", ""), "projects")
+    active = _find_cover(state["history"], state["active"])
+    path = _managed_file(active["path"], "projects") if active else None
     if path and path.is_relative_to(store.project_dir(project).resolve() / "cover"):
         return path
     raise ValueError("选作首帧的封面已丢失，请重新选择或关闭首帧")
@@ -2677,7 +2695,7 @@ def api_choose_cover(pid: str, payload: dict[str, Any] = Body(...)):
         raise bridge.ProjectConflict()
     state = _cover_state(project)
     if "cover_id" in payload:
-        candidate = next((item for item in state["history"] if item.get("id") == payload["cover_id"]), None)
+        candidate = _find_cover(state["history"], payload["cover_id"])
         if not candidate or not _managed_file(candidate["path"], "projects"):
             raise HTTPException(status_code=404, detail="封面文件不可用")
         state["active"] = candidate["id"]
@@ -4045,8 +4063,8 @@ def _candidate_shot_media(project: Project, data: dict):
 def _candidate_cover(project: Project, data: dict):
     try:
         candidate = data["settings"]["studio_cover"]
-        cover = next((entry for entry in candidate["history"] if entry["id"] == candidate["active"]), None)
-        if not cover or any(entry["id"] == cover["id"] for entry in _cover_state(project)["history"]):
+        cover = _find_cover(_cover_history(candidate["history"]), candidate["active"])
+        if not cover or _find_cover(_cover_state(project)["history"], cover["id"]):
             return None
         path = _managed_file(cover["path"], "projects")
         if path and path.is_relative_to(store.project_dir(project).resolve() / "cover"):
