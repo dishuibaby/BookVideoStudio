@@ -1,3 +1,4 @@
+import json
 import math
 
 from app.core import Project, Shot
@@ -9,9 +10,17 @@ class ProjectDataError(ValueError):
     pass
 
 
-def decode_project_snapshot(raw: object, project_id: str) -> Project:
+def parse_project_snapshot(serialized: str) -> dict:
+    try:
+        raw = json.loads(serialized)
+    except (TypeError, ValueError) as exc:
+        raise ProjectDataError("项目清单 JSON 无法读取") from exc
     if not isinstance(raw, dict):
         raise ProjectDataError("项目清单不是对象，无法读取")
+    return raw
+
+
+def decode_project_snapshot(raw: dict, project_id: str) -> Project:
     view = {key: value for key, value in raw.items() if key in Project.__dataclass_fields__}
     view["id"] = project_id
     warnings = []

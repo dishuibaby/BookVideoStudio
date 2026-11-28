@@ -1,13 +1,12 @@
 from __future__ import annotations
 
-import json
 import shutil
 from pathlib import Path
 
 from app.core import Project, digest, uid
 from app.media import managed_copy
 from app.paragraph_storyboard import ECONOMY_MODE, lock_paragraph_budget
-from project_validation import require_valid_project
+from project_validation import parse_project_snapshot, require_valid_project
 
 
 def import_project_copy(store, manifest: Path) -> Project:
@@ -17,7 +16,7 @@ def import_project_copy(store, manifest: Path) -> Project:
     if manifest.name != "project.json" or not manifest.is_file():
         raise ValueError("请选择旧项目目录或其中的 project.json")
     source = manifest.parent
-    project = Project.from_dict(json.loads(manifest.read_text(encoding="utf-8-sig")))
+    project = Project.from_dict(parse_project_snapshot(manifest.read_text(encoding="utf-8-sig")))
     old_id = str(project.id)
     project.id = uid()
     project.title += "（副本）"

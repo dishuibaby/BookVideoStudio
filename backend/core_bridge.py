@@ -45,7 +45,7 @@ from app.providers import (  # noqa: E402
     profile_supports_kind,
     retired_profile_reason,
 )
-from project_validation import decode_project_snapshot, require_valid_project
+from project_validation import decode_project_snapshot, parse_project_snapshot, require_valid_project
 
 logger = logging.getLogger(__name__)
 active_task = ContextVar("studio_task", default=None)
@@ -207,7 +207,7 @@ class StudioStore(Store):
             row = connection.execute("SELECT updated,data FROM projects WHERE id=?", (pid,)).fetchone()
         if not row:
             raise ValueError("项目不存在")
-        project = decode_project_snapshot(json.loads(row["data"]), pid)
+        project = decode_project_snapshot(parse_project_snapshot(row["data"]), pid)
         project._stored_update = row["updated"]
         project._stored_snapshot = project.snapshot()
         return project

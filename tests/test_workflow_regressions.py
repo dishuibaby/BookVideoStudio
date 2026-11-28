@@ -170,6 +170,30 @@ with TestClient(server.app, base_url="http://127.0.0.1") as client:
     assert json.loads(backup.read_text(encoding="utf-8")) == raw
     print("PASS: damaged project list and detail agree, export blocks, and explicit repair preserves the original snapshot")
 
+    unreadable = create(client, {"title": "无法解析的项目"})
+    unreadable_id = unreadable["id"]
+    unreadable_route = f"/api/projects/{unreadable_id}"
+    with server.store.connect() as connection:
+        connection.execute("UPDATE projects SET data=? WHERE id=?", ('{"shots": [', unreadable_id))
+    opened = client.get(unreadable_route)
+    assert opened.status_code == 400 and "JSON" in opened.json()["detail"]
+    assert client.get(f"/api/projects/{server.uid()}").status_code == 404
+    refused = client.post(unreadable_route + "/export")
+    assert refused.status_code == 400 and refused.json() == opened.json()
+    projects = client.get("/api/projects").raise_for_status().json()["projects"]
+    listed = next(project for project in projects if project["id"] == unreadable_id)
+    assert listed["title"] == unreadable["title"] and listed["export_blockers"] == [opened.json()["detail"]]
+    invalid_manifest = root / "unreadable-manifest" / "project.json"
+    invalid_manifest.parent.mkdir()
+    invalid_manifest.write_text('{"shots": [', encoding="utf-8-sig")
+    refused = client.post("/api/projects/import-copy", json={"project_path": str(invalid_manifest)})
+    assert refused.status_code == 400 and refused.json() == opened.json()
+    with server.store.connect() as connection:
+        connection.execute("UPDATE projects SET data=? WHERE id=?", ("[]", unreadable_id))
+    wrong_shape = client.get(unreadable_route)
+    assert wrong_shape.status_code == 400 and "不是对象" in wrong_shape.json()["detail"]
+    print("PASS: unreadable project snapshots report data errors instead of missing projects")
+
     current_speed = client.get(uri).raise_for_status().json()["project"]
     baseline_speed = current_speed["speed"]
     for payload, expected in (

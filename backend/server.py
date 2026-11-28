@@ -25,7 +25,13 @@ from urllib.parse import quote, urlsplit
 import core_bridge as bridge
 import httpx
 from project_copy import import_project_copy
-from project_validation import ProjectDataError, decode_project_snapshot, project_issues, require_valid_project
+from project_validation import (
+    ProjectDataError,
+    decode_project_snapshot,
+    parse_project_snapshot,
+    project_issues,
+    require_valid_project,
+)
 from studio_cover import (
     CoverImageAPI,
     CoverStyle,
@@ -663,16 +669,15 @@ def api_list_projects() -> dict[str, Any]:
             "SELECT id, title, updated, data FROM projects ORDER BY updated DESC"
         ).fetchall()
     for r in db_rows:
-        try:
-            raw = json.loads(r["data"])
-        except (TypeError, ValueError):
-            raw = None
-        data = raw if isinstance(raw, dict) else {}
+        data = {}
         shots = []
         try:
-            project = decode_project_snapshot(raw, r["id"])
+            data = parse_project_snapshot(r["data"])
+            project = decode_project_snapshot(data, r["id"])
             shots = project.shots
             blockers = _draft_blockers(project)
+        except ProjectDataError as exc:
+            blockers = [str(exc)]
         except (TypeError, ValueError, AttributeError, KeyError):
             blockers = ["项目数据格式异常"]
         img_done = sum(1 for shot in shots if _file_exists(shot.image))
