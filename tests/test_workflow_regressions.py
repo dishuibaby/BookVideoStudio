@@ -153,6 +153,32 @@ with TestClient(server.app, base_url="http://127.0.0.1") as client:
     assert client.get(uri).raise_for_status().json()["project"]["speech_speed"] == 1.25
     print("PASS: TTS speed aliases preserve edits and return the same value")
 
+    project_aliases = {
+        "name": ("title", "别名项目"), "video_url": ("source_url", "https://fixture.example/video"),
+        "source_text": ("original_text", "原文"), "draft_text": ("working_text", "稿件"),
+        "aspect_ratio": ("ratio", "3:4"), "show_person_name": ("person_name_enabled", True),
+        "show_disclaimer": ("disclaimer_enabled", True), "intake": ("intake_info", {"fixture": True}),
+    }
+    shot_aliases = {
+        "narration": ("text", "一段旁白"), "image_prompt": ("prompt", "画面"),
+        "image_path": ("image", ""), "audio_path": ("audio", ""), "history_images": ("image_history", []),
+    }
+    aliased_project = create(client, {
+        **{alias: value for alias, (_, value) in project_aliases.items()},
+        "track": "general", "voice": "fixture-voice",
+        "shots": [{**{alias: value for alias, (_, value) in shot_aliases.items()}, "duration": 1.25}],
+    })
+    reread_aliases = client.get(f"/api/projects/{aliased_project['id']}").raise_for_status().json()["project"]
+    for alias, (canonical, value) in project_aliases.items():
+        assert reread_aliases[alias] == reread_aliases[canonical] == value
+    for alias, (canonical, value) in shot_aliases.items():
+        assert reread_aliases["shots"][0][alias] == reread_aliases["shots"][0][canonical] == value
+    assert reread_aliases["voice_id"] == "fixture-voice" and "voice" not in reread_aliases
+    assert reread_aliases["category"] == "general" and "track" not in reread_aliases
+    assert reread_aliases["updated_at"] == reread_aliases["updated"]
+    assert reread_aliases["shots"][0]["duration_us"] == 1_250_000
+    print("PASS: project and shot aliases round trip without broadening the legacy response")
+
     # Legacy task files and provider usage payloads share the records endpoint.
     stamp = server.now()
     task_id, old_task_id = server.uid(), server.uid()

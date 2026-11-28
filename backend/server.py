@@ -299,14 +299,13 @@ def _shot_payload(shot_dict: dict[str, Any], idx: int) -> dict[str, Any]:
     aud = str(s.get("audio") or "")
     dur_us = s.get("duration_us") if type(s.get("duration_us")) is int else 0
     s["index"] = idx + 1
-    s["narration"] = str(s.get("text") or "")
-    s["image_prompt"] = str(s.get("prompt") or "")
-    s["image_path"] = img
-    s["audio_path"] = aud
+    source_values = {"image": img, "audio": aud,
+                     "image_history": s["image_history"] if isinstance(s.get("image_history"), list) else []}
+    for alias, canonical in SHOT_ALIAS_PAIRS:
+        s[alias] = source_values[canonical] if canonical in source_values else str(s.get(canonical) or "")
     s["image_url"] = _media_url_for(img)
     s["audio_url"] = _media_url_for(aud)
     s["duration"] = round(dur_us / 1e6, 2) if dur_us else 0.0
-    s["history_images"] = s["image_history"] if isinstance(s.get("image_history"), list) else []
     if aud:
         entry = bridge.latest_material_entry(s.get("audio_history"), aud) or {}
         cues = s.get("subtitles")
@@ -384,21 +383,19 @@ def _project_payload(p: Project) -> dict[str, Any]:
                 "stale": bool(issues) or item.get("content_hash") != _studio_draft_hash(p),
             }
             break
-    snap["name"] = str(snap.get("title") or "")
-    snap["video_url"] = str(snap.get("source_url") or "")
-    snap["source_text"] = str(snap.get("original_text") or "")
-    snap["draft_text"] = str(snap.get("working_text") or "")
-    snap["aspect_ratio"] = str(snap.get("ratio") or "9:16")
-    snap["orientation"] = "landscape" if w > h else "portrait"
-    snap["intake"] = snap.get("intake_info") if isinstance(snap.get("intake_info"), dict) else {}
-    snap["show_person_name"] = bool(snap.get("person_name_enabled", False))
-    snap["show_disclaimer"] = bool(snap.get("disclaimer_enabled", False))
-    snap["art_style"] = str(snap.get("style_id") or "")
-    snap["image_model"] = str(snap.get("image_profile_id") or "")
-    snap["audio_model"] = str(snap.get("tts_profile_id") or "")
     speed = snap.get("speed")
-    display_speed = speed if type(speed) in (int, float) and math.isfinite(speed) else 1.0
-    snap.update(dict.fromkeys(_PROJECT_FIELD_ALIASES["speed"], display_speed))
+    alias_values = {
+        "ratio": str(snap.get("ratio") or "9:16"),
+        "intake_info": snap["intake_info"] if isinstance(snap.get("intake_info"), dict) else {},
+        "person_name_enabled": bool(snap.get("person_name_enabled", False)),
+        "disclaimer_enabled": bool(snap.get("disclaimer_enabled", False)),
+        "speed": speed if type(speed) in (int, float) and math.isfinite(speed) else 1.0,
+    }
+    for canonical, aliases in _PROJECT_FIELD_ALIASES.items():
+        if canonical not in _PROJECT_INPUT_ONLY_ALIAS_FIELDS:
+            value = alias_values[canonical] if canonical in alias_values else str(snap.get(canonical) or "")
+            snap.update(dict.fromkeys(aliases, value))
+    snap["orientation"] = "landscape" if w > h else "portrait"
     snap["updated_at"] = str(snap.get("updated") or "")
 
     raw_shots = snap.get("shots") if isinstance(snap.get("shots"), list) else []
@@ -805,6 +802,7 @@ _PROJECT_FIELD_ALIASES = {
     "voice_id": ("voice",),
     "speed": ("speech_speed", "speech_rate"),
 }
+_PROJECT_INPUT_ONLY_ALIAS_FIELDS = {"category", "voice_id"}
 
 
 def _resolve_style_id(val: str) -> str:
