@@ -3609,11 +3609,8 @@ async def api_fetch_profile_models(pid: str) -> dict[str, Any]:
         models = await api.list_models()
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    all_profiles = list_profiles(include_retired=True)
-    for p in all_profiles:
-        if p.get("id") == pid:
-            p["available_models"] = models
-    store.set_setting("profiles", all_profiles)
+    if not await asyncio.to_thread(bridge.save_discovered_models, profile, models):
+        raise HTTPException(status_code=409, detail="供应商连接配置已变更，请重新拉取模型列表")
     return {"models": models}
 
 

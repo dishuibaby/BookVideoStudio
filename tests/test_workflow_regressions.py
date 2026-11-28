@@ -216,6 +216,51 @@ with TestClient(server.app, base_url="http://127.0.0.1") as client:
     assert client.delete(delete_route).status_code == 404
     print("PASS: provider removal and suppression marker commit and roll back together")
 
+    model_provider = client.post("/api/providers", json={
+        "id": "fixture-fetch-provider", "name": "Fixture", "kinds": ["llm"], "model": "fixture",
+        "base_url": "http://127.0.0.1:9001/v1", "available_models": ["fixture"],
+    }).raise_for_status().json()["profile"]
+    model_route = f"/api/providers/{model_provider['id']}"
+    requested = threading.Event()
+    finish_fetch = threading.Event()
+
+    def bind_fetch_source(api, _store, config, _token):
+        api.config = config
+
+    async def fetch_fixture(api):
+        requested.set()
+        assert await asyncio.to_thread(finish_fetch.wait, 5)
+        return [f"models-from-{api.config['base_url']}"]
+
+    with patch.object(server.API, "__init__", bind_fetch_source), patch.object(
+        server.API, "list_models", fetch_fixture
+    ), ThreadPoolExecutor(max_workers=1) as pool:
+        pending_fetch = pool.submit(client.post, model_route + "/fetch-models", json={})
+        try:
+            assert requested.wait(5)
+            updated = client.put(model_route, json={"base_url": "http://127.0.0.1:9002/v1"})
+            updated.raise_for_status()
+        finally:
+            finish_fetch.set()
+        assert pending_fetch.result(timeout=5).status_code == 409
+        current = server.get_profile_by_id(model_provider["id"])
+        assert current["base_url"] == "http://127.0.0.1:9002/v1" and current["available_models"] == ["fixture"]
+        accepted = client.post(model_route + "/fetch-models", json={}).raise_for_status().json()
+        assert accepted["models"] == ["models-from-http://127.0.0.1:9002/v1"]
+        assert server.get_profile_by_id(model_provider["id"])["available_models"] == accepted["models"]
+
+        requested.clear()
+        finish_fetch.clear()
+        pending_fetch = pool.submit(client.post, model_route + "/fetch-models", json={})
+        try:
+            assert requested.wait(5)
+            client.delete(model_route).raise_for_status()
+        finally:
+            finish_fetch.set()
+        assert pending_fetch.result(timeout=5).status_code == 409
+        assert all(p["id"] != model_provider["id"] for p in client.get("/api/providers").json()["providers"])
+    print("PASS: model discovery applies only to the provider configuration that initiated the request")
+
     # Both request threads reach SQLite's write path before either can finish.
     gate = threading.Barrier(2, timeout=5)
     connection_factory = server.store.connect

@@ -400,6 +400,19 @@ def remove_profile(pid: str) -> bool:
     return True
 
 
+def save_discovered_models(source: dict[str, Any], models: list[str]) -> bool:
+    connection_fields = ("provider", "base_url", "secret_ref", "proxy_mode")
+    with store.connect() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        profiles, _ = _read_profile_registry(connection=connection)
+        target = next((profile for profile in profiles if profile.get("id") == source["id"]), None)
+        if target is None or any(target.get(key) != source.get(key) for key in connection_fields):
+            return False
+        target["available_models"] = models
+        store.write_settings({"profiles": profiles}, connection=connection)
+    return True
+
+
 def _profile_for_required_kind(profile: dict[str, Any], kind: str) -> dict[str, Any]:
     if not profile_supports_kind(profile, kind):
         names = {"llm": "文案模型", "image": "绘图服务", "tts": "配音服务"}
