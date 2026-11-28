@@ -1135,13 +1135,11 @@ DEFAULT_JIANYING_PRESETS: list[dict[str, Any]] = [
 
 
 def _load_all_comment_templates() -> list[dict[str, str]]:
-    saved = store.setting("comment_guide_templates", None)
-    if isinstance(saved, list):
-        return saved
-    legacy = store.setting("comment_templates", None)
-    if isinstance(legacy, list):
-        return legacy
-    return copy.deepcopy(ENHANCED_COMMENT_TEMPLATES)
+    return store.comment_templates(ENHANCED_COMMENT_TEMPLATES)
+
+
+def _comment_template_fields(item: dict[str, Any]) -> dict[str, str]:
+    return {key: str(item.get(key) or "").strip() for key in ("name", "content")}
 
 
 def _render_comment_guide_enhanced(
@@ -3631,16 +3629,13 @@ def api_save_comment_templates(payload: dict[str, Any] = Body(...)) -> dict[str,
         raise HTTPException(status_code=400, detail="templates 必须是数组")
     cleaned = []
     for item in templates:
-        if isinstance(item, dict) and str(item.get("name") or "").strip() and str(item.get("content") or "").strip():
-            cleaned.append(
-                {
-                    "id": str(item.get("id") or uid()),
-                    "name": str(item["name"]).strip(),
-                    "content": str(item["content"]).strip(),
-                }
-            )
-    store.set_setting("comment_guide_templates", cleaned)
-    return {"comment_templates": _load_all_comment_templates()}
+        if not isinstance(item, dict):
+            continue
+        fields = _comment_template_fields(item)
+        if all(fields.values()):
+            cleaned.append({"id": str(item.get("id") or uid()), **fields})
+    store.replace_comment_templates(cleaned)
+    return {"comment_templates": cleaned}
 
 
 @app.post("/api/comment-guide/render")
@@ -4242,45 +4237,37 @@ def api_list_comment_templates() -> dict[str, Any]:
 
 @app.post("/api/comment-guide/templates")
 def api_create_comment_template(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
-    name = str(payload.get("name") or "").strip()
-    content = str(payload.get("content") or "").strip()
-    if not name or not content:
+    fields = _comment_template_fields(payload)
+    if not all(fields.values()):
         raise HTTPException(status_code=400, detail="请填写模板名称和文案内容")
-    templates = _load_all_comment_templates()
-    new_tpl = {
-        "id": str(payload.get("id") or uid()).strip(),
-        "name": name,
-        "content": content,
-    }
-    if any(t.get("id") == new_tpl["id"] for t in templates):
-        raise HTTPException(status_code=409, detail="模板 ID 已存在")
-    templates.append(new_tpl)
-    store.set_setting("comment_guide_templates", templates)
-    return {"template": new_tpl, "templates": _load_all_comment_templates()}
+    new_tpl = {"id": str(payload.get("id") or uid()).strip(), **fields}
+    with store.edit_comment_templates(ENHANCED_COMMENT_TEMPLATES) as templates:
+        if any(t.get("id") == new_tpl["id"] for t in templates):
+            raise HTTPException(status_code=409, detail="模板 ID 已存在")
+        templates.append(new_tpl)
+    return {"template": new_tpl, "templates": templates}
 
 
 @app.put("/api/comment-guide/templates/{tid}")
 def api_update_comment_template(tid: str, payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
-    templates = _load_all_comment_templates()
-    target = next((t for t in templates if t.get("id") == tid), None)
-    if target is None:
-        raise HTTPException(status_code=404, detail="评论区引导模板不存在")
-    if "name" in payload and str(payload["name"]).strip():
-        target["name"] = str(payload["name"]).strip()
-    if "content" in payload and str(payload["content"]).strip():
-        target["content"] = str(payload["content"]).strip()
-    store.set_setting("comment_guide_templates", templates)
-    return {"template": target, "templates": _load_all_comment_templates()}
+    with store.edit_comment_templates(ENHANCED_COMMENT_TEMPLATES) as templates:
+        target = next((t for t in templates if t.get("id") == tid), None)
+        if target is None:
+            raise HTTPException(status_code=404, detail="评论区引导模板不存在")
+        for field in ("name", "content"):
+            if field in payload and (value := str(payload[field]).strip()):
+                target[field] = value
+    return {"template": target, "templates": templates}
 
 
 @app.delete("/api/comment-guide/templates/{tid}")
 def api_delete_comment_template(tid: str) -> dict[str, Any]:
-    templates = _load_all_comment_templates()
-    remaining = [t for t in templates if t.get("id") != tid]
-    if len(remaining) == len(templates):
-        raise HTTPException(status_code=404, detail="评论区引导模板不存在")
-    store.set_setting("comment_guide_templates", remaining)
-    return {"ok": True, "templates": _load_all_comment_templates()}
+    with store.edit_comment_templates(ENHANCED_COMMENT_TEMPLATES) as templates:
+        remaining = [t for t in templates if t.get("id") != tid]
+        if len(remaining) == len(templates):
+            raise HTTPException(status_code=404, detail="评论区引导模板不存在")
+        templates[:] = remaining
+    return {"ok": True, "templates": templates}
 
 
 # ── Project Copy / Shots / Audio / Cover / Export Aliases ────────────────────

@@ -160,6 +160,37 @@ with TestClient(server.app, base_url="http://127.0.0.1") as client:
     assert server._get_project_llm_profile(server.store.load(p["id"]))["model"] == "second-2"
     print("PASS: preferences, templates, project and default model resolution")
 
+    # Both request threads reach SQLite's write path before either can finish.
+    gate = threading.Barrier(2, timeout=5)
+    connection_factory = server.store.connect
+
+    def concurrent_template_connection():
+        connection = connection_factory()
+        started_write = False
+
+        def trace(sql):
+            nonlocal started_write
+            if not started_write and (sql == "BEGIN IMMEDIATE" or
+                                      (sql.startswith("INSERT OR REPLACE INTO settings") and "comment_guide_templates" in sql)):
+                started_write = True
+                gate.wait()
+
+        connection.set_trace_callback(trace)
+        return connection
+
+    template_path = "/api/comment-guide/templates"
+    new_template = {"id": "concurrent-template", "name": "并发模板", "content": "本地测试"}
+    with patch.object(server.store, "connect", side_effect=concurrent_template_connection), ThreadPoolExecutor(max_workers=2) as pool:
+        replies = [pool.submit(client.post, template_path, json=new_template) for _ in range(2)]
+        assert sorted(reply.result(timeout=10).status_code for reply in replies) == [200, 409]
+        distinct_ids = ("concurrent-distinct-first", "concurrent-distinct-second")
+        replies = [pool.submit(client.post, template_path, json={**new_template, "id": tid}) for tid in distinct_ids]
+        assert [reply.result(timeout=10).status_code for reply in replies] == [200, 200]
+    assert not gate.broken
+    saved_ids = [item["id"] for item in client.get(template_path).json()["templates"]]
+    assert saved_ids.count(new_template["id"]) == 1 and set(distinct_ids).issubset(saved_ids)
+    print("PASS: concurrent template writes reject duplicate IDs and preserve distinct templates")
+
     # Unconfigured settings should describe the same selectable defaults as runtime.
     fixture_profiles = [
         {"id": "no-renderer", "name": "No renderer", "kind": "image", "kinds": ["image"],

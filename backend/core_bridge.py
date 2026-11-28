@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+from contextlib import contextmanager
 from contextvars import ContextVar
 import json
 import logging
@@ -90,7 +91,40 @@ def preserve_task_candidate(project, shot_id=None) -> bool:
     return True
 
 
+_COMMENT_TEMPLATE_KEY = "comment_guide_templates"
+
+
+def _comment_template_list(read_setting, defaults):
+    for key in (_COMMENT_TEMPLATE_KEY, "comment_templates"):
+        stored = read_setting(key)
+        if isinstance(stored, list):
+            return stored
+    return copy.deepcopy(defaults)
+
+
 class StudioStore(Store):
+    def comment_templates(self, defaults):
+        return _comment_template_list(self.setting, defaults)
+
+    def replace_comment_templates(self, templates):
+        self.set_setting(_COMMENT_TEMPLATE_KEY, templates)
+
+    @contextmanager
+    def edit_comment_templates(self, defaults):
+        with self.connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+
+            def read_setting(key):
+                row = connection.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
+                return json.loads(row["value"]) if row else None
+
+            templates = _comment_template_list(read_setting, defaults)
+            yield templates
+            connection.execute(
+                "INSERT OR REPLACE INTO settings(key,value) VALUES(?,?)",
+                (_COMMENT_TEMPLATE_KEY, json.dumps(templates, ensure_ascii=False)),
+            )
+
     def repair_project_mirrors(self):
         with self.connect() as connection:
             ids = [row["id"] for row in connection.execute("SELECT id FROM projects")]
