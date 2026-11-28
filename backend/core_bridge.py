@@ -1,0 +1,791 @@
+from __future__ import annotations
+
+import asyncio
+import copy
+from contextvars import ContextVar
+import json
+import logging
+import os
+import re
+import sys
+import threading
+import time
+import traceback
+from pathlib import Path
+from typing import Any, Awaitable, Callable
+
+BINGVBOX_SRC = Path(r"C:\Users\m1368\Documents\deepseek-harness\default-workspace\bingvbox-src")
+VENV_SITE_PACKAGES = Path(
+    r"C:\Users\m1368\Documents\deepseek-harness\default-workspace\hu-buddy-src\.venv\Lib\site-packages"
+)
+LIVE_DATA_DIR = Path.home() / "Documents" / "BingVBox Studio" / "data"
+if os.environ.get("BINGVBOX_STUDIO_DATA_DIR"):
+    LIVE_DATA_DIR = Path(os.environ["BINGVBOX_STUDIO_DATA_DIR"]).resolve()
+
+
+def setup_paths() -> None:
+    src_str = str(BINGVBOX_SRC)
+    if src_str not in sys.path:
+        sys.path.insert(0, src_str)
+    site_str = str(VENV_SITE_PACKAGES)
+    if site_str not in sys.path:
+        sys.path.append(site_str)
+
+
+setup_paths()
+
+from app.core import Project, Secrets, Shot, Store, atomic_json, digest, now, uid  # noqa: E402
+from app.jobs import Cancelled  # noqa: E402
+from app.prompts import PromptLibrary  # noqa: E402
+from app.providers import (  # noqa: E402
+    DEFAULT_PROFILES,
+    new_selectable_profile,
+    profile_for_kind,
+    profile_kinds,
+    profile_supports_kind,
+    retired_profile_reason,
+)
+from project_validation import ProjectDataError, project_issues
+
+logger = logging.getLogger(__name__)
+active_task = ContextVar("studio_task", default=None)
+Secrets.SERVICE = "BingVBoxStudio"
+
+
+class ProjectConflict(ValueError):
+    def __init__(self):
+        super().__init__("项目已在其他操作中更改，请重新打开项目后重试")
+
+
+class TaskBusy(ValueError):
+    pass
+
+
+def preserve_task_candidate(project, shot_id=None):
+    task = active_task.get()
+    if not task or task["project_id"] != project.id:
+        return
+    before = copy.deepcopy(getattr(project, "_stored_snapshot", {}))
+    candidate = project.snapshot()
+    settings = getattr(project, "_pending_studio_settings", {})
+    path = store.root / "studio-candidates" / f"{task['id']}.json"
+    try:
+        if shot_id:
+            # A batch may produce several candidates after its inputs change.
+            base_shot = next(row for row in before["shots"] if row["id"] == shot_id)
+            new_shot = next(row for row in candidate["shots"] if row["id"] == shot_id)
+            if path.is_file():
+                previous = json.loads(path.read_text(encoding="utf-8"))
+                before, candidate = previous["before"], previous["candidate"]
+            for data, shot in ((before, base_shot), (candidate, new_shot)):
+                data["shots"] = [row for row in data["shots"] if row["id"] != shot_id] + [shot]
+        atomic_json(path, {"before": before, "candidate": candidate, "settings": settings})
+    except (OSError, ValueError, TypeError):
+        logger.exception("Could not retain unadopted result for task %s", task["id"])
+        return
+    task["unadopted"] = True
+
+
+class StudioStore(Store):
+    def repair_project_mirrors(self):
+        with self.connect() as connection:
+            ids = [row["id"] for row in connection.execute("SELECT id FROM projects")]
+        for pid in ids:
+            if not re.fullmatch(r"[a-f0-9]{32}", pid):
+                continue
+            try:
+                with self.connect() as connection:
+                    connection.execute("BEGIN IMMEDIATE")
+                    row = connection.execute("SELECT data FROM projects WHERE id=?", (pid,)).fetchone()
+                    if row is None:
+                        continue
+                    data = json.loads(row["data"])
+                    if not isinstance(data, dict) or data.get("id") != pid:
+                        continue
+                    folder = self.root / "projects" / pid
+                    if not folder.resolve().is_relative_to(self.root.resolve()):
+                        continue
+                    mirror = folder / "project.json"
+                    if mirror.is_symlink():
+                        continue
+                    if mirror.is_file():
+                        previous = mirror.read_bytes()
+                        try:
+                            if json.loads(previous.decode("utf-8-sig")) == data:
+                                continue
+                        except (UnicodeError, ValueError):
+                            pass
+                        recovered = folder / f"project.recovery-{uid()}.json"
+                        with recovered.open("xb") as backup:
+                            backup.write(previous)
+                            backup.flush()
+                            os.fsync(backup.fileno())
+                    atomic_json(mirror, data)
+            except (OSError, ValueError):
+                logger.exception("Could not repair project mirror for %s", pid)
+
+    def load(self, pid):
+        with self.connect() as connection:
+            row = connection.execute("SELECT updated,data FROM projects WHERE id=?", (pid,)).fetchone()
+        if not row:
+            raise ValueError("项目不存在")
+        raw = json.loads(row["data"])
+        if not isinstance(raw, dict):
+            raise ProjectDataError("项目清单不是对象，无法读取")
+        view = {key: value for key, value in raw.items() if key in Project.__dataclass_fields__}
+        view["id"] = pid
+        warnings = []
+        if "shots" in view and not isinstance(view["shots"], list):
+            view["shots"] = []
+            warnings.append("shots 不是分镜列表")
+        valid = []
+        for index, item in enumerate(view.get("shots", [])):
+            if not isinstance(item, dict):
+                warnings.append(f"shots[{index}] 不是有效镜头")
+                continue
+            valid.append({key: value for key, value in item.items() if key in Shot.__dataclass_fields__})
+        view["shots"] = valid
+        project = Project.from_dict(view)
+        project._structure_warnings = warnings
+        if warnings:
+            project._raw_repair_source = raw
+        project._stored_update = row["updated"]
+        project._stored_snapshot = project.snapshot()
+        return project
+
+    def save(self, project, *, preserve_conflict=True):
+        if warnings := getattr(project, "_structure_warnings", []):
+            raise ProjectDataError("；".join(warnings))
+        if issues := project_issues(project):
+            raise ProjectDataError("；".join(issues))
+        remember_material_inputs(project)
+        prior = getattr(project, "_stored_update", None)
+        with self.connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute("SELECT updated FROM projects WHERE id=?", (project.id,)).fetchone()
+            if (row["updated"] if row else None) != prior:
+                if preserve_conflict:
+                    preserve_task_candidate(project)
+                raise ProjectConflict()
+            stamp = now()
+            project.updated = stamp
+            data = project.snapshot()
+            connection.execute(
+                "INSERT OR REPLACE INTO projects(id,title,updated,data) VALUES(?,?,?,?)",
+                (project.id, project.title, stamp, json.dumps(data, ensure_ascii=False)),
+            )
+            if hasattr(project, "_pending_llm_model"):
+                connection.execute(
+                    "INSERT OR REPLACE INTO settings(key,value) VALUES(?,?)",
+                    ("project_llm:" + project.id, json.dumps(project._pending_llm_model, ensure_ascii=False)),
+                )
+            for key, value in getattr(project, "_pending_studio_settings", {}).items():
+                connection.execute("INSERT OR REPLACE INTO settings(key,value) VALUES(?,?)",
+                                   (key + ":" + project.id, json.dumps(value, ensure_ascii=False)))
+            mirror = self.project_dir(project) / "project.json"
+            for attempt in range(4):
+                try:
+                    atomic_json(mirror, data)
+                    break
+                except PermissionError:
+                    if attempt == 3:
+                        raise
+                    time.sleep(.05 * (attempt + 1))
+        project._stored_update = stamp
+        project._stored_snapshot = data
+        project._pending_studio_settings = {}
+
+
+store = StudioStore(LIVE_DATA_DIR)
+
+
+class StudioPromptLibrary(PromptLibrary):
+    @staticmethod
+    def record(kind, item, item_id):
+        if task := active_task.get():
+            version = digest(item)
+            usage = {"kind": kind, "id": str(item_id), "version": version}
+            if usage not in task.setdefault("prompt_versions", []):
+                task["prompt_versions"].append(usage)
+
+    def get(self, pid, **variables):
+        text = super().get(pid, **variables)
+        self.record("prompt", self.data[str(pid)], pid)
+        return text
+
+    def style(self, sid, custom=None):
+        style = super().style(sid, custom)
+        self.record("style", style, sid)
+        return style
+
+
+prompts = StudioPromptLibrary(store)
+
+COVER_STYLES: tuple[tuple[str, str, str], ...] = (
+    (
+        "paper_ink",
+        "撕纸书卷",
+        "上方呈现契合文案的主题大片场景，下半部分为手工撕边宣纸底纹；大号粗笔书法主标题分两行居中排版（第一行墨黑、第二行深红高亮），主标题旁侧紧跟小号分集标签与一枚朱红古风印章，底部居中排布简洁小号副标题",
+    ),
+    (
+        "gold_3d",
+        "立体金字",
+        "宏大纵深感的主题场景铺底，中上部排版超大3D鎏金立体书法主标题（两行错落换行、厚重暗影与微光），主标题紧邻旁侧/下方配小号分集标签，标签下方以深色水墨笔刷条衬托清晰白色副标题",
+    ),
+    (
+        "epic_red",
+        "史诗冲击",
+        "戏剧张力强的高质感主题画面铺底，画面顶部排版厚重金红渐变两行大字主标题，主标题尾部紧跟同行小号分集标签，主标题正下方单行紧凑排布高对比副标题",
+    ),
+    (
+        "portrait_pop",
+        "人物纪实",
+        "以契合文案的核心人物或故事主体特写为主视觉，画面中下部排版超大高对比撞色描边艺术字主标题（支持两行换行）及旁侧分集标签，正下方紧跟醒目亮黄黑描边副标题",
+    ),
+    (
+        "red_badge",
+        "山河红签",
+        "大气壮阔的主题场景构图，画面上部排版耀眼3D立体金字两行主标题，主标题旁侧/正下方紧跟一枚醒目红底白字圆角方框分集标签，下方紧接一行清晰精炼的白色描边副标题",
+    ),
+    (
+        "auto_style",
+        "随项目画风",
+        "完全遵循当前项目所选画风的视觉气质，自动设计最具点击率的封面构图、醒目两行艺术字主标题、主标题旁分集标签与清晰副标题",
+    ),
+)
+
+
+def _merge_builtin_profiles(saved: Any) -> list[dict[str, Any]]:
+    deleted = set(store.setting("deleted_profile_ids", []) or [])
+    items: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    if isinstance(saved, list):
+        for p in saved:
+            if (
+                not isinstance(p, dict)
+                or p.get("provider") == "modelscope"
+                or p.get("id") == "image-modelscope"
+                or p.get("id") in deleted
+            ):
+                continue
+            pid = str(p.get("id") or "")
+            if pid and pid in seen_ids:
+                continue
+            if pid:
+                seen_ids.add(pid)
+            items.append(copy.deepcopy(p))
+    defaults_by_id = {p["id"]: p for p in DEFAULT_PROFILES if isinstance(p, dict)}
+    for p in items:
+        bundled = defaults_by_id.get(p.get("id"))
+        if bundled:
+            for field in ("kind", "provider"):
+                if field in bundled:
+                    p[field] = bundled[field]
+    known = {p.get("id") for p in items}
+    for p in DEFAULT_PROFILES:
+        if p["id"] not in known and p["id"] not in deleted:
+            items.append(copy.deepcopy(p))
+            known.add(p["id"])
+    return items
+
+
+def list_profiles(*, include_retired: bool = False) -> list[dict[str, Any]]:
+    raw = store.setting("profiles", None)
+    merged = _merge_builtin_profiles(raw if isinstance(raw, list) else DEFAULT_PROFILES)
+    if include_retired:
+        return merged
+    return [p for p in merged if new_selectable_profile(p)]
+
+
+def get_profile_by_id(pid: str, expected_kind: str | None = None) -> dict[str, Any]:
+    for p in list_profiles(include_retired=True):
+        if p.get("id") == pid:
+            if expected_kind and not profile_supports_kind(p, expected_kind):
+                names = {"llm": "文案模型", "image": "绘图服务", "tts": "配音服务"}
+                raise ValueError(
+                    f"{names.get(expected_kind, expected_kind)}的配置用途不匹配，请在系统设置中重新选择"
+                )
+            return profile_for_kind(p, expected_kind) if expected_kind else copy.deepcopy(p)
+    raise ValueError("API 配置不存在，请在系统设置中重新选择")
+
+
+def get_profile(kind: str) -> dict[str, Any]:
+    active_id = str(store.setting("active_" + kind, "") or "").strip()
+    if active_id:
+        model_key = "audio_model" if kind == "tts" else kind + "_model"
+        model = str(store.setting(model_key, "") or "").strip()
+        return resolve_model(kind, f"{active_id.partition('::')[0]}::{model}" if model else active_id)
+    for p in list_profiles(include_retired=False):
+        if profile_supports_kind(p, kind):
+            choices = [model for model, kinds in declared_models(p).items() if kind in kinds]
+            if choices:
+                profile = profile_for_kind(p, kind)
+                if profile.get("model") not in choices:
+                    profile["model"] = choices[0]
+                return profile
+    raise ValueError(f"未找到可用的 {kind} 配置，请先在系统设置中配置")
+
+
+def resolve_model(kind: str, spec: str = "") -> dict[str, Any]:
+    if not spec:
+        return get_profile(kind)
+    pid, _, model = spec.partition("::")
+    raw = get_profile_by_id(pid.strip(), "llm" if kind == "vision" else kind)
+    profile = raw
+    if retired_profile_reason(profile):
+        raise ValueError("所选供应商已停用，请重新选择")
+    if model.strip():
+        profile["model"] = model.strip()
+    if kind not in declared_models(get_profile_by_id(pid.strip())).get(profile.get("model", ""), []):
+        raise ValueError("此模型未启用对应能力，请在供应商设置中确认用途")
+    return profile
+
+
+def declared_models(profile):
+    kinds = profile_kinds(profile)
+    configured = profile.get("model_capabilities") or {}
+    if not isinstance(configured, dict):
+        configured = {}
+    result = {}
+    enabled = profile.get("enabled_models") or [profile.get("model")]
+    for model in enabled:
+        if not isinstance(model, str) or not model:
+            continue
+        allowed = configured.get(model, [])
+        if not isinstance(allowed, list):
+            allowed = []
+        capabilities = [kind for kind in allowed if kind in (*kinds, "vision", "image_text")]
+        if not capabilities and len(kinds) == 1 and model not in configured:
+            capabilities = list(kinds)
+        elif not capabilities and model not in configured and model == profile.get("model") and profile.get("kind") in kinds:
+            capabilities = [profile["kind"]]
+        if ("image" in capabilities and model in {"gpt-image-2", "gpt-image-2.5-sunburst", "gpt-image-2.5-flare",
+                                                    "doubao-seedream-4-0-250828", "doubao-seedream-5-0-260128"}
+                and model not in configured):
+            capabilities.append("image_text")
+        result[model] = capabilities
+    return result
+
+
+def get_image_profile(project: Project | None = None) -> dict[str, Any]:
+    return resolve_model("image", str(project.image_profile_id or "") if project else "")
+
+
+def get_tts_profile(project: Project | None = None) -> dict[str, Any]:
+    return resolve_model("tts", str(project.tts_profile_id or "") if project else "")
+
+
+def material_inputs(project):
+    def model(resolve):
+        try:
+            config = resolve(project)
+            return [config.get(key, "") for key in ("id", "model", "provider", "base_url", "quality")]
+        except ValueError:
+            return []
+    styles = store.setting("custom_styles", []) or []
+    try:
+        style = PromptLibrary.style(prompts, project.style_id, styles if isinstance(styles, list) else [])
+    except ValueError:
+        style = {}
+    return {
+        "image": [project.style_id, style, project.ratio, project.resolution, model(get_image_profile)],
+        "audio": [project.voice_id, project.speed, model(get_tts_profile)],
+    }
+
+
+def input_fingerprint(shot, kind, inputs):
+    return digest([shot.text, *([shot.prompt, shot.reference] if kind == "image" else []), inputs[kind]])
+
+
+def material_entry(shot, kind):
+    path = getattr(shot, kind)
+    entries = getattr(shot, kind + "_history")
+    if not isinstance(entries, list):
+        return None
+    return next((entry for entry in reversed(entries) if isinstance(entry, dict) and entry.get("path") == path), None)
+
+
+def remember_material_inputs(project):
+    if not any(shot.image or shot.audio for shot in project.shots):
+        return
+    before = getattr(project, "_stored_snapshot", None)
+    baseline = Project.from_dict(before) if before else project
+    by_id = {shot.id: shot for shot in baseline.shots}
+    current_inputs = material_inputs(project)
+    baseline_inputs = current_inputs if not before else material_inputs(baseline)
+    for shot in project.shots:
+        previous = by_id.get(shot.id)
+        for kind in ("image", "audio"):
+            path = getattr(shot, kind)
+            if not path:
+                continue
+            entry = material_entry(shot, kind)
+            if entry is not None and entry.get("studio_input_hash"):
+                continue
+            if entry is None:
+                entry = {"path": path, "source": "existing"}
+                getattr(shot, kind + "_history").append(entry)
+            if previous and getattr(previous, kind) == path:
+                old_entry = material_entry(previous, kind)
+                entry["studio_input_hash"] = (old_entry or {}).get("studio_input_hash") or input_fingerprint(previous, kind, baseline_inputs)
+            else:
+                entry["studio_input_hash"] = input_fingerprint(shot, kind, current_inputs)
+
+
+def stale_materials(project):
+    if not any(shot.image or shot.audio for shot in project.shots):
+        return {}
+    inputs = material_inputs(project)
+    stale = {}
+    for shot in project.shots:
+        for kind in ("image", "audio"):
+            entry = material_entry(shot, kind)
+            if not getattr(shot, kind) or not entry or not entry.get("studio_input_hash"):
+                continue
+            current = input_fingerprint(shot, kind, inputs)
+            if current not in (entry["studio_input_hash"], entry.get("studio_accepted_hash")):
+                stale.setdefault(shot.id, []).append(kind)
+    return stale
+
+
+def record_cache_hit(kind, config):
+    if task := active_task.get():
+        task.setdefault("cache_hits", []).append({"kind": kind, "provider": config.get("id"),
+                                                 "model": config.get("model"), "created": now()})
+
+
+def list_llm_choices() -> list[dict[str, Any]]:
+    choices: list[dict[str, Any]] = []
+    seen: set[tuple[str, str]] = set()
+    for p in list_profiles(include_retired=False):
+        if not profile_supports_kind(p, "llm"):
+            continue
+        resolved = profile_for_kind(p, "llm")
+        pid = resolved["id"]
+        pname = resolved.get("name") or pid
+        has_key = bool(Secrets.get(resolved.get("secret_ref") or pid))
+        models = [model for model, kinds in declared_models(p).items() if "llm" in kinds]
+        for m in models:
+            key = (pid, m)
+            if key in seen:
+                continue
+            seen.add(key)
+            label = f"{pname} · {m}" if m else pname
+            choices.append(
+                {
+                    "profile_id": pid,
+                    "profile_name": pname,
+                    "model": m,
+                    "label": label,
+                    "has_key": has_key,
+                }
+            )
+    return choices
+
+
+def sanitize_profile_for_client(profile: dict[str, Any]) -> dict[str, Any]:
+    item = copy.deepcopy(profile)
+    item.pop("api_key", None)
+    item.pop("key", None)
+    secret_ref = str(item.get("secret_ref") or item.get("id") or "")
+    item["secret_ref"] = secret_ref
+    item["has_key"] = bool(secret_ref and Secrets.get(secret_ref))
+
+    # Normalize kinds for frontend: map internal "tts" -> UI "audio" while keeping deduplicated order
+    raw_kinds = profile_kinds(item)
+    ui_kinds: list[str] = []
+    for k in raw_kinds:
+        uk = "audio" if k == "tts" else k
+        if uk not in ui_kinds:
+            ui_kinds.append(uk)
+    # Also preserve explicit "audio" if caller stored it in kinds
+    if isinstance(profile.get("kinds"), list) and "audio" in profile["kinds"] and "audio" not in ui_kinds:
+        ui_kinds.append("audio")
+    item["kinds"] = ui_kinds
+
+    # Ensure built-in profiles expose their default model in enabled_models & available_models
+    primary_model = str(item.get("model") or "").strip()
+    avail = [str(m).strip() for m in (item.get("available_models") or []) if str(m or "").strip()]
+    enabled = [str(m).strip() for m in (item.get("enabled_models") or []) if str(m or "").strip()]
+    if primary_model:
+        if not enabled:
+            enabled = [primary_model]
+        if primary_model not in avail:
+            avail = [primary_model] + avail
+    for m in enabled:
+        if m not in avail:
+            avail.append(m)
+    item["available_models"] = avail
+    item["enabled_models"] = enabled
+    item["declared_models"] = declared_models(profile)
+    return item
+
+
+class CancelToken:
+    """Cancellation token matching app/jobs.py semantics."""
+
+    def __init__(self) -> None:
+        self.event = threading.Event()
+
+    def check(self) -> None:
+        if self.event.is_set():
+            raise Cancelled("已停止当前任务")
+
+    def cancel(self) -> None:
+        self.event.set()
+
+
+class TaskManager:
+    """Run tasks in this process and retain their records across restarts."""
+
+    def __init__(self, journal_dir: Path) -> None:
+        self._journal_dir = journal_dir
+        self._tasks: dict[str, dict[str, Any]] = {}
+        self._handles: dict[str, asyncio.Task[Any]] = {}
+        self._pending: dict[str, Callable[[], Awaitable[None]]] = {}
+        self._tokens: dict[str, CancelToken] = {}
+        self._lock = threading.RLock()
+
+    def _read_record(self, tid: str) -> dict[str, Any] | None:
+        if not re.fullmatch(r"[a-f0-9]{32}", tid):
+            return None
+        try:
+            record = json.loads((self._journal_dir / f"{tid}.json").read_text(encoding="utf-8"))
+            if isinstance(record, dict) and record.get("id") == tid and isinstance(record.get("created"), str):
+                return record
+        except FileNotFoundError:
+            pass
+        except (ValueError, OSError):
+            logger.exception("Could not read task record %s", tid)
+        return None
+
+    def _persist(self, record: dict[str, Any]) -> None:
+        atomic_json(self._journal_dir / f"{record['id']}.json", record)
+
+    def _persist_progress(self, record: dict[str, Any]) -> None:
+        try:
+            self._persist(record)
+        except (OSError, ValueError, TypeError):
+            logger.exception("Could not write task record %s", record["id"])
+
+    def recover(self) -> None:
+        for path in self._journal_dir.glob("*.json"):
+            record = self._read_record(path.stem)
+            if record and record.get("status") in {"queued", "running", "cancelling"}:
+                record.update(status="interrupted", message="工作台已重启，请核对结果后手动重试", updated=now())
+                self._persist_progress(record)
+
+    def submit(
+        self,
+        task_type: str,
+        coro_factory: Callable[[CancelToken, Callable[..., None]], Awaitable[Any]],
+        *,
+        initial_message: str = "任务已启动…",
+        project_id: str = "",
+        lane: str = "",
+        operation: str = "",
+        phase: str = "",
+        duplicate_policy: str = "dedup",
+    ) -> dict[str, Any]:
+        policy = str(duplicate_policy or "dedup").strip().lower()
+        if operation:
+            matching = [
+                entry for entry in self._tasks.values()
+                if entry["project_id"] == project_id
+                and entry["type"] == task_type
+                and entry.get("operation") == operation
+                and entry["status"] in {"queued", "running", "cancelling"}
+            ]
+            if matching:
+                if policy == "replace":
+                    for old in matching:
+                        if old["status"] == "queued":
+                            old_id = old["id"]
+                            self._pending.pop(old_id, None)
+                            tok = self._tokens.pop(old_id, None)
+                            if tok:
+                                tok.cancel()
+                            old.update(status="cancelled", message="已被新提交的同名任务覆盖", updated=now())
+                            self._persist_progress(old)
+                elif policy == "wait":
+                    pass
+                else:
+                    return copy.deepcopy(matching[0])
+        while len(self._tasks) >= 100:
+            finished = next((key for key, entry in self._tasks.items() if entry["status"] in {"succeeded", "failed", "cancelled"}), None)
+            if finished is None:
+                raise TaskBusy("工作台正在处理较多任务，请稍等")
+            self._tasks.pop(finished)
+        tid = uid()
+        stamp = now()
+        record: dict[str, Any] = {
+            "id": tid,
+            "type": task_type,
+            "project_id": project_id,
+            "status": "queued",
+            "lane": lane,
+            "operation": operation,
+            "stage": 0,
+            "phase": phase,
+            "phases": [phase] if phase else [],
+            "phase_started": stamp,
+            "work": None,
+            "waiting_for": [],
+            "percent": 0,
+            "progress": 0,
+            "message": "排队中",
+            "result": None,
+            "error": "",
+            "created": stamp,
+            "updated": stamp,
+        }
+        token = CancelToken()
+        self._persist(record)
+        self._tasks[tid] = record
+        self._tokens[tid] = token
+        last_persisted = time.monotonic()
+
+        def update_progress(
+            message: str | None = None,
+            *,
+            stage: int | None = None,
+            percent: int | None = None,
+            phase: str | None = None,
+            work: tuple[int, int, str] | None = None,
+        ) -> None:
+            nonlocal last_persisted
+            with self._lock:
+                if record["status"] != "running":
+                    return
+                phase_changed = phase is not None and phase != record["phase"]
+                if phase_changed:
+                    record.update(phase=phase, phase_started=now(), work=None)
+                    if phase not in record["phases"]:
+                        record["phases"].append(phase)
+                if work is not None:
+                    completed, total, unit = work
+                    record["work"] = {"completed": completed, "total": total, "unit": unit}
+                if message is not None:
+                    record["message"] = str(message)
+                if stage is not None:
+                    record["stage"] = int(stage)
+                if percent is not None:
+                    pct = max(0, min(100, int(percent)))
+                    record["percent"] = pct
+                    record["progress"] = pct
+                record["updated"] = now()
+                if phase_changed or time.monotonic() - last_persisted >= 2:
+                    self._persist_progress(record)
+                    last_persisted = time.monotonic()
+
+        async def _runner() -> None:
+            context = active_task.set(record)
+            record["message"] = initial_message
+            try:
+                token.check()
+                res = await coro_factory(token, update_progress)
+                if token.event.is_set():
+                    record["status"] = "cancelled"
+                    record["message"] = "已停止当前任务"
+                else:
+                    record["status"] = "succeeded"
+                    record["percent"] = 100
+                    record["progress"] = 100
+                    record["result"] = res
+                    if not record["message"] or record["message"] == initial_message:
+                        record["message"] = "已完成"
+            except (Cancelled, asyncio.CancelledError):
+                record["status"] = "cancelled"
+                record["error"] = "已停止当前任务"
+                record["message"] = "已停止当前任务"
+            except Exception as exc:
+                record["status"] = "failed"
+                record["error"] = str(getattr(exc, "detail", "") or exc or type(exc).__name__)
+                record["message"] = f"失败：{record['error']}"
+                traceback.print_exc()
+            finally:
+                active_task.reset(context)
+                with self._lock:
+                    record["updated"] = now()
+                    self._persist_progress(record)
+                self._tokens.pop(tid, None)
+                self._handles.pop(tid, None)
+                self._start_ready()
+
+        self._pending[tid] = _runner
+        self._start_ready()
+        return copy.deepcopy(record)
+
+    def _start_ready(self) -> None:
+        busy = [entry for entry in self._tasks.values() if entry["status"] in {"running", "cancelling"}]
+        for tid, run in list(self._pending.items()):
+            entry = self._tasks[tid]
+            project_id, lane = entry["project_id"], entry["lane"]
+            blockers = [
+                {key: other[key] for key in ("id", "type", "operation", "status")}
+                for other in busy
+                if project_id and other["project_id"] == project_id and (not lane or not other["lane"] or lane == other["lane"])
+            ]
+            if blockers:
+                if entry["waiting_for"] != blockers:
+                    entry["waiting_for"] = blockers
+                    self._persist_progress(entry)
+                # Earlier queued operations also reserve their place against conflicting work.
+                busy.append(entry)
+                continue
+            self._pending.pop(tid)
+            stamp = now()
+            entry.update(status="running", message="正在启动…", updated=stamp, phase_started=stamp, waiting_for=[])
+            self._persist_progress(entry)
+            busy.append(entry)
+            self._handles[tid] = asyncio.get_running_loop().create_task(run())
+
+    def get(self, tid: str) -> dict[str, Any] | None:
+        with self._lock:
+            rec = self._tasks.get(tid)
+            return copy.deepcopy(rec) if rec else self._read_record(tid)
+
+    def list_all(self, limit: int = 50, *, project_id: str = "") -> list[dict[str, Any]]:
+        with self._lock:
+            recent = {tid: record for tid, record in self._tasks.copy().items()
+                      if not project_id or record["project_id"] == project_id}
+            paths = sorted(self._journal_dir.glob("*.json"), key=lambda p: p.stat().st_mtime_ns, reverse=True)
+            for path in paths if project_id else paths[:limit]:
+                if path.stem not in recent and (record := self._read_record(path.stem)):
+                    if not project_id or record.get("project_id") == project_id:
+                        recent[path.stem] = record
+            rows = sorted(recent.values(), key=lambda r: r["created"], reverse=True)
+            return [copy.deepcopy(r) for r in rows[:limit]]
+
+    def active_for_project(self, project_id: str) -> list[dict[str, Any]]:
+        with self._lock:
+            return [copy.deepcopy(record) for record in self._tasks.copy().values()
+                    if record["project_id"] == project_id and record["status"] in {"queued", "running", "cancelling"}]
+
+    def project_busy(self, project_id: str) -> bool:
+        return any(record["project_id"] == project_id and record["status"] in {"queued", "running", "cancelling"}
+                   for record in self._tasks.copy().values())
+
+    def cancel(self, tid: str) -> dict[str, Any] | None:
+        with self._lock:
+            rec = self._tasks.get(tid)
+            if not rec:
+                return self._read_record(tid)
+            token = self._tokens.get(tid)
+            if token:
+                token.cancel()
+            if rec["status"] == "queued":
+                self._pending.pop(tid)
+                self._tokens.pop(tid, None)
+                rec.update(status="cancelled", message="已取消排队", updated=now())
+                self._persist_progress(rec)
+                self._start_ready()
+            elif rec["status"] == "running":
+                rec["status"] = "cancelling"
+                rec["message"] = "正在等待任务安全停止"
+                rec["updated"] = now()
+                self._persist_progress(rec)
+            return copy.deepcopy(rec)
+
+
+tasks = TaskManager(store.root / "studio-tasks")

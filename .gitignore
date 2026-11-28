@@ -1,0 +1,11 @@
+/tmp/
+/BingVBoxStudio.exe
+.env
+.env.*
+!/.env.example
+__pycache__/
+*.py[cod]
+.venv/
+/frontend/dist/
+/frontend/node_modules/
+/src-tauri/target/
