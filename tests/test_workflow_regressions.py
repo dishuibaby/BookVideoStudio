@@ -589,6 +589,55 @@ with TestClient(server.app, base_url="http://127.0.0.1") as client:
     assert {key: preserved[key] for key in saved_audio_fields} == {key: tts_shot[key] for key in saved_audio_fields}
     print("PASS: TTS validation and write failures preserve prior audio, duration, subtitles and history")
 
+    audio_parts = ["第一镜配音。", "第二镜配音。", "第三镜配音。", "第四镜配音。"]
+    mixed_tts = create(client, {"working_text": "".join(audio_parts), "shots": [
+        {"text": part} for part in audio_parts
+    ]})
+    mixed_tts_route = f"/api/projects/{mixed_tts['id']}"
+    audio_attempts = []
+
+    async def partial_tts(_api, narration, _voice, _speed, directory, scope, **_kwargs):
+        audio_attempts.append(narration)
+        path = Path(directory) / (scope.split("/")[-1] + ".wav")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(sample_wav, path)
+        info = {**await short_audio(), "path": str(path)}
+        if narration == audio_parts[0]:
+            info.pop("input_hash")
+        return info
+
+    failed_batch_writes = []
+
+    def fail_batch_audio_write(path, payload):
+        if path.name == "project.json" and payload["id"] == mixed_tts["id"]:
+            for index in (1, 3):
+                shot = payload["shots"][index]
+                if shot["audio"] or shot["status"] == "配音失败":
+                    failed_batch_writes.append(index)
+                    raise OSError("fixture batch audio mirror write failure")
+        write_json(path, payload)
+
+    with patch.object(server, "get_tts_profile", lambda *_: {}), patch.object(
+        server.API, "__init__", lambda *a, **k: None
+    ), patch.object(server.API, "synthesize", partial_tts), patch.object(
+        server.bridge, "atomic_json", fail_batch_audio_write
+    ):
+        mixed_tts_job = result(client, client.post(mixed_tts_route + "/audio/batch"))
+    mixed_outcome = mixed_tts_job["result"]
+    assert audio_attempts == audio_parts and failed_batch_writes == [1, 1, 3, 3]
+    assert mixed_outcome["generated"] == 1 and len(mixed_outcome["errors"]) == 3
+    assert "input_hash" in mixed_outcome["errors"][0]
+    assert all("未能保存失败状态" in error for error in mixed_outcome["errors"][1:])
+    committed = client.get(mixed_tts_route).raise_for_status().json()["project"]
+    assert mixed_outcome["project"]["updated"] == committed["updated"]
+    first_audio, second_audio, third_audio, fourth_audio = committed["shots"]
+    assert all(not row["audio"] and not row["audio_history"] for row in (first_audio, second_audio, fourth_audio))
+    assert first_audio["status"] == "配音失败"
+    for index in (1, 3):
+        assert committed["shots"][index]["status"] == mixed_tts["shots"][index]["status"]
+    assert third_audio["audio"] and third_audio["audio_history"] and not mixed_tts_job.get("unadopted")
+    print("PASS: TTS batches continue after a failed shot and an unsaved failure status")
+
     # Saved media remains linked until the user confirms adoption or generates new input.
     opened = client.get(f"/api/projects/{imported['id']}").raise_for_status().json()["project"]
     route = f"/api/projects/{opened['id']}"

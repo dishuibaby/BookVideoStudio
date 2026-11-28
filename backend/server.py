@@ -2803,20 +2803,24 @@ async def api_project_tts(pid: str, payload: dict[str, Any] = Body(default_facto
             except (bridge.Cancelled, bridge.ProjectConflict):
                 raise
             except Exception as exc:
-                proj.shots[i] = s
                 token.check()
-                s.status = "配音失败"
-                store.save(proj, preserve_conflict=False)
-                errors.append(f"第 {i+1} 镜：{exc}")
+                proj.shots[i] = replace(s, status="配音失败")
+                message = f"第 {i+1} 镜：{exc}"
+                try:
+                    store.save(proj, preserve_conflict=False)
+                except (OSError, sqlite3.Error) as status_error:
+                    proj.shots[i] = s
+                    message += f"（未能保存失败状态：{status_error}）"
+                errors.append(message)
             else:
                 completed += 1
                 update(f"第 {i + 1} 镜已写入", work=(completed, total, "镜"))
 
-        if len(errors) == total:
+        if not completed:
             raise ValueError("；".join(errors))
         update(f"已写入 {completed}/{total} 镜" + (f"，{len(errors)} 镜失败" if errors else ""),
                stage=1, percent=100, work=(completed, total, "镜"))
-        return {"project": _project_payload(proj), "errors": errors, "generated": total - len(errors)}
+        return {"project": _project_payload(_load_project_or_404(pid)), "errors": errors, "generated": completed}
 
     dup_policy = str(payload.get("duplicate_policy") or "dedup").strip().lower()
     rec = tasks.submit("tts", work, project_id=pid, phase="prepare", operation=shot_ref or "batch",
