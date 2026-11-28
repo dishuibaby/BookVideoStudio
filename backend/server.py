@@ -3334,12 +3334,37 @@ async def _submit_alignment(payload, plan: list[dict[str, Any]], preview_input=N
 # ─────────────────────────────────────────────────────────────────────────────
 
 
+_MODEL_PREFERENCE_KINDS = ("llm", "image", "tts")
 _LOCAL_PREFERENCE_KEYS = (
-    *(key for kind in ("llm", "image", "tts") for key in bridge.model_preference_keys(kind)),
+    *(key for kind in _MODEL_PREFERENCE_KINDS for key in bridge.model_preference_keys(kind)),
     "draft_root",
     "whisper_url",
     "whisper_model",
 )
+_LOCAL_PREFERENCE_ALIASES = {
+    "llm_provider_id": bridge.model_preference_keys("llm")[0],
+    "image_provider_id": bridge.model_preference_keys("image")[0],
+    "audio_provider_id": bridge.model_preference_keys("tts")[0],
+    "jianying_draft_root": "draft_root",
+}
+
+
+def _save_local_preferences(payload: dict[str, Any]) -> None:
+    if not any(payload.get(key) is not None for key in (*_LOCAL_PREFERENCE_KEYS, *_LOCAL_PREFERENCE_ALIASES)):
+        return
+    merged = dict(payload)
+    with store.connect() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        saved = store.read_settings(*_LOCAL_PREFERENCE_ALIASES.values(), connection=connection)
+        for alias, canonical in _LOCAL_PREFERENCE_ALIASES.items():
+            found, value = _resolve_alias_value(payload, alias, canonical, saved.get(canonical, ""))
+            if found:
+                merged[canonical] = value
+        store.write_settings({
+            key: str(merged[key]).strip()
+            for key in _LOCAL_PREFERENCE_KEYS
+            if key in merged and merged[key] is not None
+        }, connection=connection)
 
 
 @app.get("/api/settings")
@@ -3373,22 +3398,13 @@ def api_get_settings() -> dict[str, Any]:
         profile, _ = fallback
         return str(profile["id"]), saved_model or profile["model"]
 
-    active_llm, llm_model = _selection("llm")
-    active_image, image_model = _selection("image")
-    active_tts, audio_model = _selection("tts")
-    draft_root = str(saved.get("draft_root") or (store.root / "drafts"))
+    preferences = {"draft_root": str(saved.get("draft_root") or (store.root / "drafts"))}
+    for kind in _MODEL_PREFERENCE_KINDS:
+        active_key, model_key = bridge.model_preference_keys(kind)
+        preferences[active_key], preferences[model_key] = _selection(kind)
     return {
-        "active_llm": active_llm,
-        "active_image": active_image,
-        "active_tts": active_tts,
-        "llm_provider_id": active_llm,
-        "image_provider_id": active_image,
-        "audio_provider_id": active_tts,
-        "llm_model": llm_model,
-        "image_model": image_model,
-        "audio_model": audio_model,
-        "draft_root": draft_root,
-        "jianying_draft_root": draft_root,
+        **preferences,
+        **{alias: preferences[canonical] for alias, canonical in _LOCAL_PREFERENCE_ALIASES.items()},
         "whisper_url": str(saved.get("whisper_url") or DEFAULT_WHISPER_URL),
         "whisper_model": str(saved.get("whisper_model") or DEFAULT_WHISPER_MODEL),
         "profiles": profiles,
@@ -3474,18 +3490,6 @@ def api_import_local_keys() -> dict[str, Any]:
 
 @app.put("/api/settings")
 def api_put_settings(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
-    alias_map = {
-        "llm_provider_id": "active_llm",
-        "image_provider_id": "active_image",
-        "audio_provider_id": "active_tts",
-        "jianying_draft_root": "draft_root",
-    }
-    merged = dict(payload)
-    saved = store.read_settings(*alias_map.values())
-    for alias_k, canon_k in alias_map.items():
-        found, val = _resolve_alias_value(payload, alias_k, canon_k, saved.get(canon_k, ""))
-        if found:
-            merged[canon_k] = val
     intake_in = dict(payload.get("intake_config") or {}) if isinstance(payload.get("intake_config"), dict) else {}
     for flat, nested in (("henghengmao_base_url", "hhm_endpoint"), ("doubao_asr_resource_id", "doubao_resource")):
         if flat in payload:
@@ -3499,11 +3503,7 @@ def api_put_settings(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
         url = str(intake_in.get(field) or "").strip()
         if url and current_intake.get(key) and not supplied and _endpoint_origin(url) != _endpoint_origin(current_intake[field]):
             raise HTTPException(status_code=400, detail="修改服务域名时请重新填写该服务的密钥")
-    store.write_settings({
-        key: str(merged[key]).strip()
-        for key in _LOCAL_PREFERENCE_KEYS
-        if key in merged and merged[key] is not None
-    })
+    _save_local_preferences(payload)
     save_intake_config(
         store,
         hhm_key=hhm_key,

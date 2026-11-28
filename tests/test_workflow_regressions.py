@@ -254,6 +254,54 @@ with TestClient(server.app, base_url="http://127.0.0.1") as client:
     assert server.get_profile("llm")["model"] == "first-2"
     print("PASS: model preferences roll back together when the second setting write fails")
 
+    first_root, second_root, third_root = (str(root / label) for label in ("drafts-one", "drafts-two", "drafts-three"))
+    client.put("/api/settings", json={"draft_root": first_root}).raise_for_status()
+    first_write = threading.Event()
+    release_write = threading.Event()
+    second_request_ready = threading.Event()
+
+    class PreferenceAliasRace(sqlite3.Connection):
+        def execute(self, sql, parameters=()):
+            if sql == "BEGIN IMMEDIATE" and first_write.is_set():
+                second_request_ready.set()
+            result = super().execute(sql, parameters)
+            if (sql.startswith("INSERT OR REPLACE INTO settings") and parameters[0] == "draft_root"
+                    and json.loads(parameters[1]) == second_root and not first_write.is_set()):
+                first_write.set()
+                assert release_write.wait(5)
+            return result
+
+    def racing_preferences_connection():
+        conn = sqlite3.connect(server.store.db, timeout=15, factory=PreferenceAliasRace)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA foreign_keys=ON")
+        return conn
+
+    resolve_alias = server._resolve_alias_value
+
+    def observe_alias(payload, alias, canonical, current):
+        if payload.get(alias) == third_root:
+            second_request_ready.set()
+        return resolve_alias(payload, alias, canonical, current)
+
+    with patch.object(server.store, "connect", side_effect=racing_preferences_connection), patch.object(
+        server, "_resolve_alias_value", observe_alias
+    ), ThreadPoolExecutor(max_workers=2) as pool:
+        first_request = pool.submit(client.put, "/api/settings", json={"draft_root": second_root})
+        try:
+            assert first_write.wait(5)
+            second_request = pool.submit(client.put, "/api/settings", json={
+                "draft_root": second_root, "jianying_draft_root": third_root,
+            })
+            assert second_request_ready.wait(5)
+        finally:
+            release_write.set()
+        first_request.result(timeout=10).raise_for_status()
+        updated = second_request.result(timeout=10).raise_for_status().json()
+    assert updated["draft_root"] == updated["jianying_draft_root"] == third_root
+    assert server.store.setting("draft_root") == third_root
+    print("PASS: concurrent setting aliases resolve from the current value inside the write transaction")
+
     disposable = client.post("/api/providers", json={
         "id": "fixture-deletable-provider", "name": "Fixture", "kinds": ["llm"], "model": "fixture",
     }).raise_for_status().json()["profile"]
