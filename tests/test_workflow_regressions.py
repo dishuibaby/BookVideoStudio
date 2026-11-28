@@ -302,6 +302,25 @@ with TestClient(server.app, base_url="http://127.0.0.1") as client:
     assert [row["created"] for row in bounded] == [stamps[-1], stamps[-1], stamps[1], stamps[1]]
     print("PASS: attempts and cache hits share the exact UTC history boundary")
 
+    crowded = root / "crowded-task-history"
+    crowded_tasks = server.bridge.TaskManager(crowded)
+    for index in range(102):
+        entry_id = server.uid()
+        created = (boundary + datetime.timedelta(seconds=index)).isoformat()
+        entry = {"id": entry_id, "created": created, "status": "succeeded"}
+        if index == 0:
+            oldest_task_id = entry_id
+            entry["created"] = stamps[0]
+            entry["cache_hits"] = [{**hit, "created": stamps[1]}]
+        path = crowded / f"{entry_id}.json"
+        server.atomic_json(path, entry)
+        os.utime(path, (2000 + index, 2000 + index))
+    assert oldest_task_id not in {entry["id"] for entry in crowded_tasks.list_all(limit=100)}
+    with patch.object(server, "tasks", crowded_tasks), patch.object(datetime, "datetime", RecordsClock):
+        invocation_rows = client.get("/api/records?days=3").raise_for_status().json()["records"]
+    assert f"{oldest_task_id}-cache-0" in {row["id"] for row in invocation_rows}
+    print("PASS: cache events use their own timestamp even when their task is outside the latest 100")
+
     # Config and legacy comment routes see the same persisted rows.
     template = client.post("/api/comment-guide/templates", json={"name": "测试模板", "content": "本地模板"}).raise_for_status().json()["template"]
     template_uri = f"/api/comment-guide/templates/{template['id']}"

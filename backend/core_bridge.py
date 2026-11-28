@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import asyncio
 import copy
+from collections.abc import Iterator
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
+from itertools import chain
 import json
 import logging
 import os
@@ -940,6 +942,21 @@ class TaskManager:
                     break
             rows = sorted(recent.values(), key=lambda r: r["created"], reverse=True)
             return [copy.deepcopy(r) for r in rows[:limit]]
+
+    def cache_hits_since(self, cutoff: str) -> Iterator[tuple[str, str | None, int, dict[str, Any]]]:
+        with self._lock:
+            live = {
+                tid: {"id": tid, "project_id": task["project_id"], "cache_hits": copy.deepcopy(task.get("cache_hits"))}
+                for tid, task in self._tasks.items()
+            }
+        historical = (self._read_record(path.stem) for path in self._journal_dir.glob("*.json") if path.stem not in live)
+        for task in chain(live.values(), historical):
+            if task is None or not isinstance(hits := task.get("cache_hits"), list):
+                continue
+            for index, hit in enumerate(hits):
+                created = hit.get("created") if isinstance(hit, dict) else None
+                if isinstance(created, str) and created >= cutoff:
+                    yield task["id"], task.get("project_id"), index, hit
 
     def active_for_project(self, project_id: str) -> list[dict[str, Any]]:
         with self._lock:

@@ -3,8 +3,10 @@ from __future__ import annotations
 import asyncio
 import base64
 import copy
+from heapq import nlargest
 import hmac
 import io
+from itertools import chain
 import json
 import math
 import mimetypes
@@ -4195,16 +4197,12 @@ def api_get_records(days: int = Query(3, ge=1, le=30)) -> dict[str, Any]:
                 "updated": r["updated"],
             }
         )
-    for task in tasks.list_all(limit=100):
-        hits = task.get("cache_hits")
-        if not isinstance(hits, list):
-            continue
-        for index, hit in enumerate(hits):
-            created = hit.get("created") if isinstance(hit, dict) else None
-            if isinstance(created, str) and created >= cutoff:
-                parsed_rows.append({**hit, "id": f"{task['id']}-cache-{index}", "status": "succeeded",
-                                    "cache_hit": True, "cost": 0, "currency": "", "scope": task.get("project_id")})
-    return {"records": sorted(parsed_rows, key=lambda row: row["created"], reverse=True)[:100]}
+    cache_rows = (
+        {**hit, "id": f"{task_id}-cache-{index}", "status": "succeeded",
+         "cache_hit": True, "cost": 0, "currency": "", "scope": project_id}
+        for task_id, project_id, index, hit in tasks.cache_hits_since(cutoff)
+    )
+    return {"records": nlargest(100, chain(parsed_rows, cache_rows), key=lambda row: row["created"])}
 
 
 # ─────────────────────────────────────────────────────────────────────────────
