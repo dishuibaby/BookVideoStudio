@@ -412,14 +412,45 @@ def model_preference_keys(kind: str) -> tuple[str, str]:
     return "active_" + kind, "audio_model" if kind == "tts" else kind + "_model"
 
 
-def _default_model_selection(kind: str) -> _ModelSelection:
+def _configured_model(kind: str, settings: dict[str, Any]) -> tuple[str, str] | None:
     active_key, model_key = model_preference_keys(kind)
-    settings = store.read_settings(active_key, model_key)
-    active_id = str(settings.get(active_key) or "").strip()
-    if active_id:
-        model = str(settings.get(model_key) or "").strip()
-        spec = f"{active_id.partition('::')[0]}::{model}" if model else active_id
-        return _resolve_model_selection(kind, spec)
+    active = str(settings.get(active_key) or "").strip()
+    if not active:
+        return None
+    provider_id, _, inline_model = active.partition("::")
+    model = str(settings.get(model_key) or "").strip() or inline_model.strip()
+    return provider_id.strip(), model
+
+
+def model_preference_for_client(
+    kind: str, settings: dict[str, Any], profiles: list[dict[str, Any]],
+) -> tuple[str, str]:
+    configured = _configured_model(kind, settings)
+    if configured is None:
+        fallback = first_available_model(kind, profiles)
+        if fallback is None:
+            _, model_key = model_preference_keys(kind)
+            return "", str(settings.get(model_key) or "").strip()
+        profile, _ = fallback
+        return str(profile["id"]), profile["model"]
+
+    provider_id, model = configured
+    if model:
+        return provider_id, model
+    profile = next((row for row in profiles if row["id"] == provider_id), None)
+    if profile is None:
+        return provider_id, ""
+    projected = profile_for_kind(profile, kind)
+    enabled = projected.get("enabled_models") or []
+    return provider_id, str(projected.get("model") or (enabled[0] if enabled else ""))
+
+
+def _default_model_selection(kind: str) -> _ModelSelection:
+    settings = store.read_settings(*model_preference_keys(kind))
+    configured = _configured_model(kind, settings)
+    if configured is not None:
+        provider_id, model = configured
+        return _resolve_model_selection(kind, f"{provider_id}::{model}")
     selection = first_available_model(kind, list_profiles())
     if selection is None:
         raise ValueError(f"未找到可用的 {kind} 配置，请先在系统设置中配置")

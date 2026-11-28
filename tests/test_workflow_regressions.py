@@ -621,6 +621,43 @@ with TestClient(server.app, base_url="http://127.0.0.1") as client:
         assert providers == config["providers"] == config["profiles"]
     print("PASS: automatic settings and runtime select the same capability-compatible models")
 
+    configured_values = {}
+    configured_catalog = [
+        {**fixture_profiles[1], "enabled_models": ["voice", "scene", "other-scene"],
+         "model_capabilities": {"voice": ["tts"], "scene": ["image"], "other-scene": ["image"]},
+         "models": {"image": "scene", "tts": "voice"}},
+    ]
+
+    def configured_settings(*keys, **options):
+        values = read_settings(*keys, **options)
+        values.update({key: value for key, value in configured_values.items() if key in keys})
+        if "profiles" in keys:
+            values["profiles"] = configured_catalog
+        return values
+
+    with patch.object(server.store, "read_settings", side_effect=configured_settings):
+        for stored_id, saved_model, expected in (
+            ("mixed-renderer", "", "scene"),
+            ("mixed-renderer::other-scene", "", "other-scene"),
+            ("mixed-renderer::scene", "other-scene", "other-scene"),
+            ("", "other-scene", "scene"),
+        ):
+            configured_values.update(active_image=stored_id, image_model=saved_model)
+            runtime = server.get_profile("image")
+            config = client.get("/api/settings").raise_for_status().json()
+            assert runtime["id"] == config["active_image"] == config["image_provider_id"] == "mixed-renderer"
+            assert runtime["model"] == config["image_model"] == expected
+        configured_values.update(active_image="old-disabled-id", image_model="missing-model")
+        config = client.get("/api/settings").raise_for_status().json()
+        assert (config["image_provider_id"], config["image_model"]) == ("old-disabled-id", "missing-model")
+        try:
+            server.get_profile("image")
+        except ValueError as exc:
+            assert "API 配置不存在" in str(exc)
+        else:
+            raise AssertionError("invalid explicit selection must not fall back to another provider")
+    print("PASS: saved model defaults and legacy combined references display the model used at runtime")
+
     # A concurrent settings change must not mix one provider revision with another's capabilities.
     original_profile = {
         "id": "snapshot-provider", "kind": "llm", "kinds": ["llm", "image"],

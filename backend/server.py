@@ -3429,36 +3429,12 @@ def api_get_settings() -> dict[str, Any]:
     saved = store.read_settings(*_LOCAL_PREFERENCE_KEYS)
     selectable = list_profiles()
     profiles = [sanitize_profile_for_client(p) for p in selectable]
-    by_id = {p["id"]: p for p in profiles}
     intake = get_intake_config(store)
-
-    def _default_model_for(pid: str, saved_model: str) -> str:
-        if saved_model:
-            return saved_model
-        prof = by_id.get(pid)
-        if not prof:
-            return ""
-        if prof.get("model"):
-            return str(prof["model"])
-        enabled = prof.get("enabled_models") or []
-        return str(enabled[0]) if enabled else ""
-
-    def _selection(kind: str) -> tuple[str, str]:
-        active_key, model_key = bridge.model_preference_keys(kind)
-        active_id = str(saved.get(active_key) or "")
-        saved_model = str(saved.get(model_key) or "")
-        if active_id:
-            return active_id, _default_model_for(active_id, saved_model)
-        fallback = bridge.first_available_model(kind, selectable)
-        if fallback is None:
-            return "", saved_model
-        profile, _ = fallback
-        return str(profile["id"]), saved_model or profile["model"]
 
     preferences = {"draft_root": str(saved.get("draft_root") or (store.root / "drafts"))}
     for kind in _MODEL_PREFERENCE_KINDS:
         active_key, model_key = bridge.model_preference_keys(kind)
-        preferences[active_key], preferences[model_key] = _selection(kind)
+        preferences[active_key], preferences[model_key] = bridge.model_preference_for_client(kind, saved, selectable)
     whisper_url, whisper_model = _whisper_configuration(saved=saved)
     return {
         **preferences,
