@@ -102,6 +102,13 @@ def _comment_template_list(read_setting, defaults):
     return copy.deepcopy(defaults)
 
 
+_PROMPT_ASSET_SETTINGS = {"prompt": "prompt_overrides", "style": "custom_styles"}
+
+
+def _prompt_history_key(kind: str, item_id: str) -> str:
+    return f"studio_versions:{kind}:{item_id}"
+
+
 class StudioStore(Store):
     def read_settings(self, *keys: str, connection=None) -> dict[str, Any]:
         placeholders = ", ".join("?" for _ in keys)
@@ -140,6 +147,23 @@ class StudioStore(Store):
                 "INSERT OR REPLACE INTO settings(key,value) VALUES(?,?)",
                 (_COMMENT_TEMPLATE_KEY, json.dumps(templates, ensure_ascii=False)),
             )
+
+    def update_prompt_asset(
+        self, kind: str, item_id: str, edit: Callable[[Any], tuple[dict[str, Any], Any]],
+    ) -> dict[str, Any]:
+        settings_key = _PROMPT_ASSET_SETTINGS[kind]
+        history_key = _prompt_history_key(kind, item_id)
+        with self.connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            saved = self.read_settings(settings_key, history_key, connection=connection)
+            item, updated = edit(saved.get(settings_key))
+            history = saved.get(history_key, [])
+            history.append({"id": uid(), "version": digest(item), "created": now(), "data": item})
+            self.write_settings({settings_key: updated, history_key: history}, connection=connection)
+        return item
+
+    def prompt_history(self, kind: str, item_id: str) -> list[dict[str, Any]]:
+        return list(reversed(self.setting(_prompt_history_key(kind, item_id), [])))
 
     def repair_project_mirrors(self):
         with self.connect() as connection:

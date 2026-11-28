@@ -220,7 +220,7 @@ with TestClient(server.app, base_url="http://127.0.0.1") as client:
     gate = threading.Barrier(2, timeout=5)
     connection_factory = server.store.connect
 
-    def concurrent_template_connection():
+    def concurrent_write_connection():
         connection = connection_factory()
         started_write = False
 
@@ -236,7 +236,7 @@ with TestClient(server.app, base_url="http://127.0.0.1") as client:
 
     template_path = "/api/comment-guide/templates"
     new_template = {"id": "concurrent-template", "name": "并发模板", "content": "本地测试"}
-    with patch.object(server.store, "connect", side_effect=concurrent_template_connection), ThreadPoolExecutor(max_workers=2) as pool:
+    with patch.object(server.store, "connect", side_effect=concurrent_write_connection), ThreadPoolExecutor(max_workers=2) as pool:
         replies = [pool.submit(client.post, template_path, json=new_template) for _ in range(2)]
         assert sorted(reply.result(timeout=10).status_code for reply in replies) == [200, 409]
         distinct_ids = ("concurrent-distinct-first", "concurrent-distinct-second")
@@ -924,6 +924,24 @@ with TestClient(server.app, base_url="http://127.0.0.1") as client:
     latest = client.post(route + "/unadopted-media", json={**cover_option, "updated": edit["updated"]}).raise_for_status().json()["project"]
     assert latest["cover_image"] == cover_option["path"] and latest["book_name"] == "等待封面时修改"
     print("PASS: concurrent cover result retained and explicitly adopted without replacing edits")
+
+    # Concurrent writes start together, then each must extend the current override collection.
+    for kind, collection, field in (("prompt", "prompts", "raw_text"), ("style", "styles", "prefix")):
+        edits = {f"fixture-{kind}-left": "左边的版本", f"fixture-{kind}-right": "右边的版本"}
+        with patch.object(server.store, "connect", side_effect=concurrent_write_connection), ThreadPoolExecutor(max_workers=2) as pool:
+            replies = {
+                pid: pool.submit(client.put, f"/api/prompts/{pid}", json={"kind": kind, field: text})
+                for pid, text in edits.items()
+            }
+            for pid, reply in replies.items():
+                assert reply.result(timeout=10).raise_for_status().json()[kind][field] == edits[pid]
+        assert not gate.broken
+        current = {item["id"]: item.get(field) for item in client.get("/api/prompts").raise_for_status().json()[collection]}
+        for pid, text in edits.items():
+            assert current.get(pid) == text
+            [version] = client.get(f"/api/prompts/{pid}/versions", params={"kind": kind}).raise_for_status().json()["versions"]
+            assert version["data"][field] == text
+    print("PASS: concurrent prompt and style overrides keep current versions and histories")
 
     # Versioned prompt history is linked to the real task and the modified text remains a candidate.
     client.put("/api/prompts/37", json={"raw_text": "测试版本一"}).raise_for_status()

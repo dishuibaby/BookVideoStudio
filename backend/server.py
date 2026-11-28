@@ -3793,63 +3793,53 @@ def api_get_prompts() -> dict[str, Any]:
     }
 
 
-@app.put("/api/prompts/{pid}")
-def api_update_prompt(pid: str, payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
-    builtin_style_ids = {str(s.get("id") or "") for s in prompts.styles}
-    is_style = payload.get("kind") == "style" or payload.get("category") == "style" or str(pid) in builtin_style_ids
-    if is_style:
-        custom_styles = [s for s in (store.setting("custom_styles", []) or []) if isinstance(s, dict)]
-        base_style = next((copy.deepcopy(s) for s in prompts.styles if str(s.get("id") or "") == str(pid)), {"id": str(pid)})
-        existing = next((s for s in custom_styles if str(s.get("id") or "") == str(pid)), None)
-        merged = {**base_style, **(existing or {})}
-        for field in ("name", "description", "tag", "shortName", "prefix", "suffix", "negativePrompt"):
-            if field in payload and payload[field] is not None:
-                merged[field] = str(payload[field])
-        if "content" in payload and not any(k in payload for k in ("prefix", "suffix", "negativePrompt")):
-            merged["prefix"] = str(payload["content"])
-        if existing is not None:
-            existing.update(merged)
-        else:
-            custom_styles.append(merged)
-        _save_prompt_version("style", pid, merged, "custom_styles", custom_styles)
-        return {"style": _serialize_style_item(merged, is_custom=True)}
+def _edit_prompt_style(saved, pid: str, payload: dict[str, Any]):
+    custom_styles = [style for style in (saved or []) if isinstance(style, dict)]
+    base_style = next((style for style in prompts.styles if str(style.get("id") or "") == pid), {"id": pid})
+    existing = next((style for style in custom_styles if str(style.get("id") or "") == pid), None)
+    merged = {**base_style, **(existing or {})}
+    for field in ("name", "description", "tag", "shortName", "prefix", "suffix", "negativePrompt"):
+        if field in payload and payload[field] is not None:
+            merged[field] = str(payload[field])
+    if "content" in payload and not any(k in payload for k in ("prefix", "suffix", "negativePrompt")):
+        merged["prefix"] = str(payload["content"])
+    if existing is not None:
+        existing.update(merged)
+    else:
+        custom_styles.append(merged)
+    return merged, custom_styles
 
-    overrides = store.setting("prompt_overrides", {}) or {}
-    if not isinstance(overrides, dict):
-        overrides = {}
-    entry = dict(overrides.get(str(pid), {}))
-    if "raw_text" in payload:
-        entry["raw_text"] = str(payload["raw_text"])
-    elif "content" in payload:
-        entry["raw_text"] = str(payload["content"])
-    elif "prompt" in payload:
-        entry["raw_text"] = str(payload["prompt"])
+
+def _edit_prompt_override(saved, pid: str, payload: dict[str, Any]):
+    overrides = saved if isinstance(saved, dict) else {}
+    entry = dict(overrides.get(pid, {}))
+    for field in ("raw_text", "content", "prompt"):
+        if field in payload:
+            entry["raw_text"] = str(payload[field])
+            break
     if "name" in payload:
         entry["name"] = str(payload["name"])
-    overrides[str(pid)] = entry
-    item = {**prompts.builtin_data.get(str(pid), {}), **entry}
-    _save_prompt_version("prompt", pid, item, "prompt_overrides", overrides)
-    prompts.sync_overrides()
-    return {"prompt": prompts.data.get(str(pid), entry)}
+    overrides[pid] = entry
+    item = {**prompts.builtin_data.get(pid, {}), **entry}
+    return item, overrides
 
 
-def _save_prompt_version(kind, item_id, item, settings_key, settings_value):
-    history_key = f"studio_versions:{kind}:{item_id}"
-    with store.connect() as connection:
-        connection.execute("BEGIN IMMEDIATE")
-        row = connection.execute("SELECT value FROM settings WHERE key=?", (history_key,)).fetchone()
-        history = json.loads(row["value"]) if row else []
-        history.append({"id": uid(), "version": digest(item), "created": now(), "data": item})
-        connection.executemany("INSERT OR REPLACE INTO settings(key,value) VALUES(?,?)",
-                               [(settings_key, json.dumps(settings_value, ensure_ascii=False)),
-                                (history_key, json.dumps(history, ensure_ascii=False))])
+@app.put("/api/prompts/{pid}")
+def api_update_prompt(pid: str, payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+    builtin_style_ids = {str(style.get("id") or "") for style in prompts.styles}
+    is_style = payload.get("kind") == "style" or payload.get("category") == "style" or pid in builtin_style_ids
+    if is_style:
+        style = store.update_prompt_asset("style", pid, lambda saved: _edit_prompt_style(saved, pid, payload))
+        return {"style": _serialize_style_item(style, is_custom=True)}
+    prompt = store.update_prompt_asset("prompt", pid, lambda saved: _edit_prompt_override(saved, pid, payload))
+    return {"prompt": prompt}
 
 
 @app.get("/api/prompts/{pid}/versions")
 def api_prompt_versions(pid: str, kind: str = Query("prompt")):
     if kind not in {"prompt", "style"}:
         raise HTTPException(status_code=400, detail="未知版本类型")
-    return {"versions": list(reversed(store.setting(f"studio_versions:{kind}:{pid}", [])))}
+    return {"versions": store.prompt_history(kind, pid)}
 
 
 # ─────────────────────────────────────────────────────────────────────────────
