@@ -3037,6 +3037,16 @@ async def api_whisper_health() -> dict[str, Any]:
         }
 
 
+def _subtitle_calibration_profile(profile_id: str, model: str) -> dict[str, Any]:
+    profile_id, model = profile_id.strip(), model.strip()
+    if not profile_id and "::" in model:
+        profile_id, model = (part.strip() for part in model.split("::", 1))
+    config = get_profile_by_id(profile_id, "llm") if profile_id else get_profile("llm")
+    if model:
+        config["model"] = model
+    return config
+
+
 @app.post("/api/whisper/transcribe")
 async def api_whisper_transcribe(
     file: UploadFile = File(...),
@@ -3116,12 +3126,7 @@ async def api_whisper_transcribe(
                 step_cb=step_cb,
             )
         elif cal_mode == "llm":
-            if llm_profile_id:
-                llm_cfg = get_profile_by_id(llm_profile_id, "llm")
-            else:
-                llm_cfg = get_profile("llm")
-            if llm_model and llm_model.strip():
-                llm_cfg["model"] = llm_model.strip()
+            llm_cfg = _subtitle_calibration_profile(llm_profile_id, llm_model)
             cues, cal_changed = await calibrate_cues_llm(
                 store,
                 llm_cfg,
@@ -3169,9 +3174,7 @@ async def api_whisper_calibrate(payload: dict[str, Any] = Body(...)) -> dict[str
         if mode == "none":
             new_cues, changed = cues, 0
         elif mode == "llm":
-            llm_cfg = get_profile_by_id(llm_profile_id, "llm") if llm_profile_id else get_profile("llm")
-            if llm_model:
-                llm_cfg["model"] = llm_model
+            llm_cfg = _subtitle_calibration_profile(llm_profile_id, llm_model)
             new_cues, changed = await calibrate_cues_llm(
                 store,
                 llm_cfg,
@@ -4427,10 +4430,6 @@ async def api_project_audio_align_upload(
 ) -> dict[str, Any]:
     _load_project_or_404(pid)
     effective_cal = (calibration_mode or calibrate_mode or cal_mode or "local").strip()
-    eff_profile_id = llm_profile_id.strip()
-    eff_llm_model = llm_model.strip()
-    if "::" in eff_llm_model and not eff_profile_id:
-        eff_profile_id, eff_llm_model = eff_llm_model.split("::", 1)
 
     uploads_dir = store.root / "uploads"
     uploads_dir.mkdir(parents=True, exist_ok=True)
@@ -4478,9 +4477,7 @@ async def api_project_audio_align_upload(
             )
         elif effective_cal == "llm":
             update("正在等待模型校准字幕", phase="calibrate")
-            llm_cfg = get_profile_by_id(eff_profile_id, "llm") if eff_profile_id else get_profile("llm")
-            if eff_llm_model:
-                llm_cfg["model"] = eff_llm_model
+            llm_cfg = _subtitle_calibration_profile(llm_profile_id, llm_model)
             cues, _ = await calibrate_cues_llm(
                 store,
                 llm_cfg,
@@ -4639,10 +4636,6 @@ async def api_tools_subtitle_transcribe(
     eff_strip = strip_punct if strip_punct is not None else (remove_punctuation if remove_punctuation is not None else True)
     eff_cal = (calibration_mode or calibrate_mode or cal_mode or "none").strip()
     eff_ref = (reference_text or ref_text or "").strip()
-    eff_profile_id = llm_profile_id.strip()
-    eff_llm_model = llm_model.strip()
-    if "::" in eff_llm_model and not eff_profile_id:
-        eff_profile_id, eff_llm_model = eff_llm_model.split("::", 1)
     return await api_whisper_transcribe(
         file=file,
         model=model,
@@ -4652,8 +4645,8 @@ async def api_tools_subtitle_transcribe(
         strip_punct=bool(eff_strip),
         cal_mode=eff_cal,
         ref_text=eff_ref,
-        llm_profile_id=eff_profile_id,
-        llm_model=eff_llm_model,
+        llm_profile_id=llm_profile_id,
+        llm_model=llm_model,
         project_id=project_id,
         merge_short_sec=merge_short_sec,
     )
@@ -4666,11 +4659,6 @@ async def api_tools_subtitle_calibrate(payload: dict[str, Any] = Body(...)) -> d
         mapped["ref_text"] = payload["reference_text"]
     if "remove_punctuation" in payload and "strip_punct" not in payload:
         mapped["strip_punct"] = payload["remove_punctuation"]
-    llm_model = str(mapped.get("llm_model") or "").strip()
-    if "::" in llm_model and not mapped.get("llm_profile_id"):
-        pid_part, m_part = llm_model.split("::", 1)
-        mapped["llm_profile_id"] = pid_part
-        mapped["llm_model"] = m_part
     return await api_whisper_calibrate(mapped)
 
 

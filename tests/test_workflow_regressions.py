@@ -281,6 +281,27 @@ with TestClient(server.app, base_url="http://127.0.0.1") as client:
     client.put(uri, json={"llm_profile_id": spec}).raise_for_status()
     print("PASS: project LLM aliases preserve legacy edits, canonical changes and reset")
 
+    calibration_calls = []
+
+    async def capture_calibration(_store, config, cues, reference, **_kwargs):
+        calibration_calls.append((config["id"], config["model"], reference))
+        return cues, 0
+
+    split_model = {"llm_profile_id": profiles[1]["id"], "llm_model": "second-2"}
+    combined_model = {"llm_model": spec}
+    legacy_default_model = {"llm_model": "first-1"}
+    for endpoint in ("/api/whisper/calibrate", "/api/tools/subtitle/calibrate"):
+        with patch.object(server, "calibrate_cues_llm", capture_calibration):
+            for selection in (split_model, combined_model, legacy_default_model):
+                calibration = client.post(endpoint, json={"mode": "llm", "ref_text": "校准参考", **selection})
+                result(client, calibration)
+    assert calibration_calls == [
+        (profiles[1]["id"], "second-2", "校准参考"),
+        (profiles[1]["id"], "second-2", "校准参考"),
+        (profiles[0]["id"], "first-1", "校准参考"),
+    ] * 2, calibration_calls
+    print("PASS: subtitle calibration routes interpret combined and legacy model parameters consistently")
+
     catalog_profile = {
         "id": profiles[0]["id"], "kind": "llm", "kinds": ["llm"], "provider": "openai",
         "name": "Offline catalog snapshot", "model": "catalog-model",
@@ -1215,6 +1236,20 @@ with TestClient(server.app, base_url="http://127.0.0.1") as client:
     ]
     server.store.write_settings({key: saved_whisper.get(key, "") for key in old_whisper})
     print("PASS: Whisper tasks consistently capture the URL and model while preserving an explicit override")
+
+    calibration_calls.clear()
+    with patch.object(server, "transcribe_local_whisper_chunked", recognition_fixture), patch.object(
+        server, "calibrate_cues_llm", capture_calibration
+    ):
+        for endpoint in (
+            "/api/whisper/transcribe", "/api/tools/subtitle/transcribe", parallel_path + "/audio/align-upload",
+        ):
+            with sample_wav.open("rb") as audio:
+                queued = client.post(endpoint, data={"cal_mode": "llm", "llm_model": spec},
+                                     files={"file": ("sample.wav", audio, "audio/wav")})
+            result(client, queued)
+    assert [(profile, model) for profile, model, _ in calibration_calls] == [(profiles[1]["id"], "second-2")] * 3
+    print("PASS: all transcription and alignment routes pass the same resolved calibration model")
 
     def wait_until(condition):
         deadline = time.monotonic() + 6
