@@ -168,6 +168,20 @@ with TestClient(server.app, base_url="http://127.0.0.1") as client:
     assert (records[unknown_cost_id]["cost"], records[unknown_cost_id]["currency"]) == (None, "")
     print("PASS: valid invocation records remain visible alongside malformed legacy cache entries and invalid costs")
 
+    legacy_result_id = server.uid()
+    legacy_result = {"id": legacy_result_id, "created": stamp, "status": "succeeded",
+                     "result": {"cost": float("inf"), "metrics": [float("nan"), float("-inf"), 4.5]}}
+    legacy_result_path = journal_dir / f"{legacy_result_id}.json"
+    server.atomic_json(legacy_result_path, legacy_result)
+    original_journal = legacy_result_path.read_bytes()
+    expected_result = {"cost": None, "metrics": [None, None, 4.5]}
+    read_task = client.get(f"/api/tasks/{legacy_result_id}").raise_for_status().json()["task"]
+    assert read_task["result"] == expected_result and read_task["status"] == "succeeded"
+    listed = client.get("/api/tasks").raise_for_status().json()["tasks"]
+    assert next(task for task in listed if task["id"] == legacy_result_id) == read_task
+    assert legacy_result_path.read_bytes() == original_journal
+    print("PASS: legacy task results with nonfinite numbers are readable without rewriting their journal")
+
     # Config and legacy comment routes see the same persisted rows.
     template = client.post("/api/comment-guide/templates", json={"name": "测试模板", "content": "本地模板"}).raise_for_status().json()["template"]
     template_uri = f"/api/comment-guide/templates/{template['id']}"

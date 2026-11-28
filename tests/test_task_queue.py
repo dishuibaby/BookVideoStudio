@@ -114,6 +114,23 @@ async def verify_failed_exception_formatting():
     print("PASS: error formatting failure is persisted and releases the task lane")
 
 
+async def verify_serializable_task_results():
+    history = root / "result-journal"
+    tasks = TaskManager(history)
+    for value in (float("nan"), float("inf"), root, chr(0xD800)):
+        async def invalid_result(_token, _update):
+            return {"value": value}
+
+        submission = tasks.submit("invalid-result", invalid_result, project_id="format-test")
+        await asyncio.sleep(0)
+        terminal = tasks.get(submission["id"])
+        assert terminal["status"] == "failed" and terminal["result"] is None, terminal
+        assert "请核对项目" in terminal["error"]
+        assert TaskManager(history).get(submission["id"]) == terminal
+    print("PASS: invalid results stay readable in live and recovered task records")
+
+
 if __name__ == "__main__":
     asyncio.run(verify_queue_contract())
     asyncio.run(verify_failed_exception_formatting())
+    asyncio.run(verify_serializable_task_results())

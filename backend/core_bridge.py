@@ -671,7 +671,9 @@ class TaskManager:
         if not re.fullmatch(r"[a-f0-9]{32}", tid):
             return None
         try:
-            record = json.loads((self._journal_dir / f"{tid}.json").read_text(encoding="utf-8"))
+            raw = (self._journal_dir / f"{tid}.json").read_text(encoding="utf-8")
+            # Older journals could contain non-JSON numeric constants.
+            record = json.loads(raw, parse_constant=lambda _: None)
             if isinstance(record, dict) and record.get("id") == tid and isinstance(record.get("created"), str):
                 return record
         except FileNotFoundError:
@@ -806,6 +808,11 @@ class TaskManager:
             try:
                 token.check()
                 result = await coro_factory(token, update_progress)
+                if not token.event.is_set():
+                    try:
+                        json.dumps(result, ensure_ascii=False, allow_nan=False).encode("utf-8")
+                    except (TypeError, ValueError, RecursionError) as exc:
+                        raise ValueError("任务结果无法记录，请核对项目后再重试") from exc
             except (Cancelled, asyncio.CancelledError):
                 completion = {"status": "cancelled", "error": "已停止当前任务", "message": "已停止当前任务"}
             except Exception as exc:
