@@ -1896,6 +1896,40 @@ with TestClient(server.app, base_url="http://127.0.0.1") as client:
     assert after_split["video_titles_stale"] and after_split["hook_title"] == updated["hook_title"]
     print("PASS: video titles work before splitting, keep manual text until adoption, and reject candidates from older copy")
 
+    sentences = ["开场先讲清这个故事。"] + [f"第{i}段是为了验证镜数上限，内容完整保留。" for i in range(1, 7)]
+    narration = "".join(sentences)
+    limited = create(client, {"working_text": narration})
+    limited_route = f"/api/projects/{limited['id']}"
+    client.post(limited_route + "/copy/confirm", json={"updated": limited["updated"]}).raise_for_status()
+    for route_suffix, key, value in (
+        ("/split", "min_shots", "无法转换"),
+        ("/shots/split", "max_shots", []),
+    ):
+        response = client.post(limited_route + route_suffix, json={key: value})
+        assert response.status_code == 400 and key in response.json()["detail"]
+
+    async def split_transport(_api, method, endpoint, **kwargs):
+        assert method == "POST" and endpoint == "chat/completions"
+        request = json.loads(kwargs["json"]["messages"][1]["content"])
+        assert request["original_text"] == narration
+        body = json.dumps([item["id"] for item in request["boundaries"]])
+        return {"choices": [{"message": {"content": body}, "finish_reason": "stop"}]}
+
+    limits = {"min_shots": "2", "max_shots": 2}
+    with patch.object(Secrets, "get", classmethod(lambda *_: "offline-fixture")), patch.object(
+        server.API, "request", autospec=True, side_effect=split_transport
+    ) as model_request:
+        generated = result(client, client.post(limited_route + "/split", json=limits))
+        replayed = result(client, client.post(limited_route + "/shots/split", json=limits))
+    assert model_request.call_count == 1 and replayed["cache_hits"][0]["kind"] == "storyboard"
+    first_shots = generated["result"]["project"]["shots"]
+    cached_shots = replayed["result"]["split_candidate"]["shots"]
+    assert len(first_shots) == len(cached_shots) == 2
+    assert [shot["text"] for shot in first_shots] == [shot["text"] for shot in cached_shots]
+    assert [shot["source_range"] for shot in first_shots] == [shot["source_range"] for shot in cached_shots]
+    assert first_shots[0]["text"] == sentences[0] and "".join(shot["text"] for shot in first_shots) == narration
+    print("PASS: original and cached split results use the same validated shot limits and preserve the text")
+
     # Actual LLM adapter persists attempt hashes. Only its network edge is mocked.
     captions = [f"这是一段用来验证续作的第{i}镜。" for i in range(1, 15)]
     image_project = create(client, {"working_text": "".join(captions), "shots": [

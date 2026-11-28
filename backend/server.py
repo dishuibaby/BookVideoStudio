@@ -1932,10 +1932,15 @@ async def api_project_split(pid: str, payload: dict[str, Any] = Body(default_fac
     if requested and not store.copy_review(pid, requested):
         raise HTTPException(status_code=409, detail="请先确认当前口播稿，再开始拆分分镜")
     mode = str(payload.get("mode") or "ai").strip()
-    raw_min = payload.get("min_shots")
-    raw_max = payload.get("max_shots")
-    min_shots = int(raw_min) if raw_min not in (None, "") and int(raw_min) > 0 else 0
-    max_shots = int(raw_max) if raw_max not in (None, "") and int(raw_max) > 0 else None
+    limits = {}
+    for key in ("min_shots", "max_shots"):
+        raw = payload.get(key)
+        try:
+            limits[key] = max(0, int(raw)) if raw not in (None, "") else 0
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise HTTPException(status_code=400, detail=f"{key} 须为整数") from exc
+    min_shots = limits["min_shots"]
+    max_shots = limits["max_shots"] or None
     if max_shots is not None and min_shots > max_shots:
         min_shots = max_shots
 
@@ -1983,10 +1988,7 @@ async def api_project_split(pid: str, payload: dict[str, Any] = Body(default_fac
         sb_cache = cached_storyboard(store, cfg, system, text, proj.id)
         if sb_cache:
             bridge.record_cache_hit("storyboard", cfg)
-            shots = _normalize_ai_storyboard(sb_cache[0], text)
-            if max_shots is not None:
-                shots = _clamp_shots_to_range(shots, max_shots)
-            update("已复用上次匹配的 AI 分镜结果", stage=0, percent=65)
+            shots = sb_cache[0]
         else:
             range_desc = f"{min_shots or policy.min_shots}～{max_shots or policy.max_shots}"
             update(f"正在 AI 拆分分镜（目标 {range_desc} 镜）…", stage=0, percent=25)
@@ -1998,13 +2000,13 @@ async def api_project_split(pid: str, payload: dict[str, Any] = Body(default_fac
                 proj.id,
                 storyboard_id_response_format(cfg),
             )
-            shots = _normalize_ai_storyboard(
-                parse_storyboard(raw, text, getattr(api, "llm_finish_reason", None), boundary_ids_only=True),
-                text,
-            )
-            if max_shots is not None:
-                shots = _clamp_shots_to_range(shots, max_shots)
+            shots = parse_storyboard(raw, text, getattr(api, "llm_finish_reason", None), boundary_ids_only=True)
 
+        shots = _normalize_ai_storyboard(shots, text)
+        if max_shots is not None:
+            shots = _clamp_shots_to_range(shots, max_shots)
+        if sb_cache:
+            update("已复用上次匹配的 AI 分镜结果", stage=0, percent=65)
         proj.shots = shots
         proj.split_mode = "ai"
         proj.storyboard_mode = "ai"
