@@ -30,7 +30,7 @@ C:\Users\m1368\AppData\Local\Programs\Python\Python313\python.exe backend\start_
 ```powershell
 npm run dev
 ```
-> 若 `package.json` 位于 `frontend/` 目录，则先 `cd frontend` 再执行 `npm run dev`（构建静态包执行 `npm run build` 生成 `frontend/dist`）。
+> 若 `package.json` 位于 `frontend/` 目录，则先 `cd frontend` 再执行 `npm run dev`（构建静态包执行 `npm run build` 生成 `frontend/dist`）。前端构建和后端启动都需要项目根目录下的 `assets/cover-styles.json`，复制运行目录时随源码保留。
 
 ---
 

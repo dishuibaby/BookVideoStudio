@@ -929,13 +929,14 @@ with TestClient(server.app, base_url="http://127.0.0.1") as client:
         ("portrait_pop", "人物纪实"), ("red_badge", "山河红签"), ("auto_style", "随项目画风"),
     ]
     for style in cover_styles:
+        assert set(style) == {"key", "name", "description"}
         by_key = client.post(preview_uri, json={"style_key": style["key"]}).raise_for_status().json()
         by_name = client.post(preview_uri, json={"layout_style": " " + style["name"] + " "}).raise_for_status().json()
         assert by_key == by_name
         assert f'「{style["name"]}」：{style["description"]}' in by_key["prompt"]
     default_cover = client.post(preview_uri, json={}).raise_for_status().json()
     assert client.post(preview_uri, json={"style_key": "unknown-style"}).raise_for_status().json() == default_cover
-    print("PASS: cover stylesheet metadata, legacy labels and default match the generated prompt")
+    print("PASS: cover style metadata, legacy labels and default match the generated prompt")
     calls = []
 
     async def cover_transport(_api, method, endpoint, **kwargs):
@@ -952,14 +953,19 @@ with TestClient(server.app, base_url="http://127.0.0.1") as client:
         assert suggestion == {"subtitle": "封面副标题", "scene": "山间插画", "visual_prompt": "山间插画"}
 
     with patch.object(Secrets, "get", classmethod(lambda *_: "offline-fixture")), patch.object(server.API, "request", cover_transport):
-        for title in ("测试主标题甲", "测试主标题乙"):
-            cover_inputs = {"main_title": title, "subtitle": "封面副标题", "visual_prompt": "山间插画", "ratio": "9:16"}
+        for title, layout, saved_layout in (
+            ("测试主标题甲", {"style_key": "gold_3d"}, "立体金字"),
+            ("测试主标题乙", {"layout_style": "史诗冲击"}, "史诗冲击"),
+        ):
+            cover_inputs = {"main_title": title, "subtitle": "封面副标题", "visual_prompt": "山间插画", "ratio": "9:16", **layout}
             preview = client.post(route + "/cover/prompt-preview", json=cover_inputs).raise_for_status().json()
             if not calls:
                 changed = {**cover_inputs, "subtitle": "修改后", "preview_signature": preview["signature"]}
                 assert "重新查看" in result(client, client.post(route + "/cover/generate", json=changed), "failed")["error"]
             response = result(client, client.post(route + "/cover/generate", json={**cover_inputs, "preview_signature": preview["signature"]}))
-            assert title == response["result"]["project"]["cover_config"]["main_title"].replace("\n", "")
+            saved_config = response["result"]["project"]["cover_config"]
+            assert title == saved_config["main_title"].replace("\n", "")
+            assert saved_config["layout_style"] == saved_layout
             assert preview["prompt"] == calls[-1]["prompt"] == response["result"]["prompt"]
     assert len(calls) == 2 and all("封面副标题" in call["prompt"] and "画面中不要出现任何可读文字" not in call["prompt"] for call in calls)
     state = client.get(route).raise_for_status().json()["project"]

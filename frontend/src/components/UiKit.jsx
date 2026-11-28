@@ -16,6 +16,7 @@ import {
   History,
   RotateCcw,
 } from 'lucide-react';
+import COVER_STYLES from '../../../assets/cover-styles.json';
 import { mediaUrl, formatDuration } from '../api';
 import { createAlignmentRows, editAlignmentRow, validateAlignmentRows } from '../recordingAlignment';
 import { TaskProgressCard, taskButtonText } from './TaskProgress';
@@ -225,14 +226,7 @@ export function Toast({ toasts = [], onDismiss }) {
   );
 }
 
-const COVER_STYLES = [
-  { value: '撕纸书卷', label: '撕纸书卷', desc: '复古纸张撕裂质感 + 书卷气息' },
-  { value: '立体金字', label: '立体金字', desc: '厚重金属烫金大字 + 深色映画' },
-  { value: '史诗冲击', label: '史诗冲击', desc: '电影海报大片构图 + 强视觉对比' },
-  { value: '人物纪实', label: '人物纪实', desc: '特写人物情绪 + 纪实杂志排版' },
-  { value: '山河红签', label: '山河红签', desc: '国风山河水墨 + 朱红竖签印章' },
-  { value: '随项目画风', label: '随项目画风', desc: '延续当前分镜画风统一视觉' },
-];
+const DEFAULT_COVER_STYLE = COVER_STYLES[0].name;
 
 const EPISODE_TAGS = ['无', '(上)', '(中)', '(下)', '(上集)', '(下集)', '(番外)', '自定义'];
 const PRESET_EPISODE_TAGS = EPISODE_TAGS.filter((t) => t !== '无' && t !== '自定义');
@@ -260,7 +254,7 @@ export function CoverModal({
   const defaultRatio = project?.aspect_ratio || project?.ratio || '9:16';
   const [ratio, setRatio] = useState(defaultRatio);
   const [resolution, setResolution] = useState(project?.resolution || '2K');
-  const [layoutStyle, setLayoutStyle] = useState('撕纸书卷');
+  const [layoutStyle, setLayoutStyle] = useState(DEFAULT_COVER_STYLE);
   const [mainTitle, setMainTitle] = useState(project?.cover_config?.main_title || project?.book_name || '');
   const [episodeTag, setEpisodeTag] = useState(project?.cover_config?.episode_tag || '无');
   const [customEpisode, setCustomEpisode] = useState('');
@@ -276,7 +270,7 @@ export function CoverModal({
       const intakeInfo = project.intake || project.intake_info || {};
       setRatio(project.cover_config?.ratio || project.aspect_ratio || project.ratio || '9:16');
       setResolution(project.cover_config?.resolution || project.resolution || '2K');
-      setLayoutStyle(project.cover_config?.layout_style || '撕纸书卷');
+      setLayoutStyle(project.cover_config?.layout_style || DEFAULT_COVER_STYLE);
       setMainTitle(
         project.cover_config?.main_title ||
           intakeInfo.cover_main_title ||
@@ -391,23 +385,23 @@ export function CoverModal({
             </div>
 
             <div>
-              <div className="mb-1.5 text-xs font-semibold text-slate-600">参考排版风格（6 种）</div>
+              <div className="mb-1.5 text-xs font-semibold text-slate-600">参考排版风格（{COVER_STYLES.length} 种）</div>
               <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
-                {COVER_STYLES.map((st) => {
-                  const active = layoutStyle === st.value;
+                {COVER_STYLES.map((style) => {
+                  const active = layoutStyle === style.name;
                   return (
                     <button
-                      key={st.value}
+                      key={style.key}
                       type="button"
-                      onClick={() => setLayoutStyle(st.value)}
+                      onClick={() => setLayoutStyle(style.name)}
                       className={`rounded-xl border p-2.5 text-left transition ${
                         active
                           ? 'bg-[#EEF2FF] border-[#6366F1] text-[#4338CA] shadow-sm'
                           : 'bg-white border-[#DCE2EE] text-slate-700 hover:bg-slate-50'
                       }`}
                     >
-                      <div className="text-xs font-semibold">{st.label}</div>
-                      <div className="mt-0.5 text-[11px] opacity-75 line-clamp-1">{st.desc}</div>
+                      <div className="text-xs font-semibold">{style.name}</div>
+                      <div className="mt-0.5 text-[11px] opacity-75 line-clamp-1">{style.summary}</div>
                     </button>
                   );
                 })}
