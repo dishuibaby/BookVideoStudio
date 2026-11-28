@@ -31,7 +31,7 @@ import {
   Download,
 } from 'lucide-react';
 import { api, pollTask, mediaUrl } from '../api';
-import { getProjectPathValue, rebaseProjectEdit, resolveProjectEdit, updateProjectLocal } from '../projectMerge';
+import { getProjectPathValue, rebaseProjectEdit, resolveProjectEdit, saveProjectOnce, updateProjectLocal } from '../projectMerge';
 import { jianyingOptions } from '../jianyingOptions';
 import {
   SegGroup,
@@ -199,6 +199,7 @@ export default function StudioPage({
   ));
   const receiveProject = (fresh, sent = null) => setEditState((prev) => rebaseProjectEdit(prev, fresh, sent));
   const [saving, setSaving] = useState(false);
+  const pendingProjectSaves = useRef(new Map());
 
   // Step 1: Intake & Comment Guide
   const [intakeLoading, setIntakeLoading] = useState(false);
@@ -391,21 +392,27 @@ export default function StudioPage({
       return null;
     }
     if (silent && !overridePatch && localProj === savedProject) return localProj;
+    const payload = overridePatch ? { ...localProj, ...overridePatch } : localProj;
+    const pending = pendingProjectSaves.current;
     setSaving(true);
     try {
-      const payload = overridePatch ? { ...localProj, ...overridePatch } : localProj;
-      const res = await api.put(`/api/projects/${localProj.id}`, payload);
-      const updated = res?.project || res || payload;
-      receiveProject(updated, localProj);
-      onProjectUpdated?.(updated);
-      if (!silent) notify?.('项目已保存', 'success');
+      const updated = await saveProjectOnce(pending, payload, async () => {
+        try {
+          const res = await api.put(`/api/projects/${localProj.id}`, payload);
+          const saved = res?.project || res || payload;
+          receiveProject(saved, localProj);
+          onProjectUpdated?.(saved);
+          return saved;
+        } catch (err) {
+          if (err.status === 409) await refreshProject().catch(() => {});
+          notify?.(err.message || '保存失败', 'error');
+          return null;
+        }
+      });
+      if (updated && !silent) notify?.('项目已保存', 'success');
       return updated;
-    } catch (err) {
-      if (err.status === 409) await refreshProject().catch(() => {});
-      notify?.(err.message || '保存失败', 'error');
-      return null;
     } finally {
-      setSaving(false);
+      setSaving(pending.size > 0);
     }
   };
 

@@ -58,6 +58,13 @@ export function updateProjectLocal(state, local) {
   };
 }
 
+export function saveProjectOnce(pending, snapshot, submit) {
+  if (pending.has(snapshot)) return pending.get(snapshot);
+  const request = Promise.resolve().then(submit).finally(() => pending.delete(snapshot));
+  pending.set(snapshot, request);
+  return request;
+}
+
 export function rebaseProjectEdit(state, fresh, sent = null) {
   if (fresh?.id !== state.base?.id || fresh?.updated < state.base?.updated) return state;
   if (!sent && fresh?.updated === state.base?.updated) return state;

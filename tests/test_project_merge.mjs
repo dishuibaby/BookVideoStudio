@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mergeProjectEdit, applyProjectValue, rebaseProjectEdit, resolveProjectEdit, updateProjectLocal } from '../frontend/src/projectMerge.js';
+import { mergeProjectEdit, applyProjectValue, rebaseProjectEdit, resolveProjectEdit, saveProjectOnce, updateProjectLocal } from '../frontend/src/projectMerge.js';
 
 const original = { title: 'old', book_name: 'existing', shots: [{ id: 's1', text: 'old narration', image: 'old.png' }] };
 const editor = { ...original, title: 'my title', book_name: 'my book', shots: [{ ...original.shots[0], text: 'my narration' }] };
@@ -94,3 +94,31 @@ assert.equal(acceptedTitle.local, revisedTitle.base);
 assert.equal(acceptedTitle.local.title, '后台最新标题');
 assert.deepEqual(acceptedTitle.conflicts, []);
 console.log('PASS: structural conflicts supersede child conflicts and resolution uses the latest remote value');
+
+
+const pendingSaves = new Map();
+let completeFirstSave;
+let submitted = 0;
+const firstSave = saveProjectOnce(pendingSaves, editBase, () => {
+  submitted += 1;
+  return new Promise((resolve) => { completeFirstSave = resolve; });
+});
+const joinedSave = saveProjectOnce(pendingSaves, editBase, () => {
+  assert.fail('duplicate project snapshot was submitted');
+});
+assert.equal(joinedSave, firstSave);
+const changedSnapshot = { ...editBase, title: '新内容' };
+const updatedSave = saveProjectOnce(pendingSaves, changedSnapshot, () => {
+  submitted += 1;
+  return changedSnapshot;
+});
+assert.equal(await updatedSave, changedSnapshot);
+assert.equal(pendingSaves.size, 1);
+completeFirstSave(editBase);
+assert.equal(await joinedSave, editBase);
+assert.equal(submitted, 2);
+assert.equal(pendingSaves.size, 0);
+await assert.rejects(saveProjectOnce(pendingSaves, editBase, () => { throw new Error('offline'); }), /offline/);
+assert.equal(pendingSaves.size, 0);
+assert.equal(await saveProjectOnce(pendingSaves, editBase, () => editBase), editBase);
+console.log('PASS: equal pending save requests share one submission, with distinct snapshots and retry preserved');
