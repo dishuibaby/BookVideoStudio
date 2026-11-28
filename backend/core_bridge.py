@@ -918,14 +918,26 @@ class TaskManager:
             return copy.deepcopy(rec) if rec else self._read_record(tid)
 
     def list_all(self, limit: int = 50, *, project_id: str = "") -> list[dict[str, Any]]:
+        if limit <= 0:
+            return []
         with self._lock:
             recent = {tid: record for tid, record in self._tasks.copy().items()
                       if not project_id or record["project_id"] == project_id}
-            paths = sorted(self._journal_dir.glob("*.json"), key=lambda p: p.stat().st_mtime_ns, reverse=True)
-            for path in paths if project_id else paths[:limit]:
-                if path.stem not in recent and (record := self._read_record(path.stem)):
-                    if not project_id or record.get("project_id") == project_id:
-                        recent[path.stem] = record
+            paths = []
+            for path in self._journal_dir.glob("*.json"):
+                try:
+                    paths.append((path.stat().st_mtime_ns, path))
+                except OSError:
+                    continue
+            remaining = limit
+            for _, path in sorted(paths, key=lambda item: item[0], reverse=True):
+                record = recent.get(path.stem) or self._read_record(path.stem)
+                if record is None or (project_id and record.get("project_id") != project_id):
+                    continue
+                recent[path.stem] = record
+                remaining -= 1
+                if not project_id and not remaining:
+                    break
             rows = sorted(recent.values(), key=lambda r: r["created"], reverse=True)
             return [copy.deepcopy(r) for r in rows[:limit]]
 

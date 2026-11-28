@@ -183,9 +183,44 @@ def verify_legacy_task_recovery():
     print("PASS: legacy active tasks recover without losing terminal or malformed journal records")
 
 
+def verify_task_history_skips_unreadable_files():
+    from app.core import uid
+
+    history = root / "incomplete-history"
+    write_json = core_bridge.atomic_json
+    records = []
+    for index in (1, 2):
+        row = {"id": uid(), "status": "succeeded", "created": f"2026-11-28T00:00:0{index}Z", "project_id": "visible"}
+        path = history / f"{row['id']}.json"
+        write_json(path, row)
+        os.utime(path, (1000 + index, 1000 + index))
+        records.append(row)
+
+    malformed = history / f"{uid()}.json"
+    malformed.write_text('{"unfinished":', encoding="utf-8")
+    os.utime(malformed, (2000, 2000))
+    tasks = TaskManager(history)
+    assert tasks.list_all(limit=2) == records[::-1]
+
+    missing = history / f"{uid()}.json"
+    missing.write_text("{}", encoding="utf-8")
+    stat_file = Path.stat
+
+    def stat_with_missing_file(path, *args, **kwargs):
+        if path == missing:
+            raise FileNotFoundError("fixture journal disappeared after enumeration")
+        return stat_file(path, *args, **kwargs)
+
+    with patch.object(Path, "stat", stat_with_missing_file):
+        assert tasks.list_all(limit=2) == records[::-1]
+        assert tasks.list_all(limit=2, project_id="visible") == records[::-1]
+    print("PASS: unreadable journal files do not hide valid task history")
+
+
 if __name__ == "__main__":
     asyncio.run(verify_queue_contract())
     asyncio.run(verify_failed_exception_formatting())
     asyncio.run(verify_serializable_task_results())
     asyncio.run(verify_terminal_record_retry())
     verify_legacy_task_recovery()
+    verify_task_history_skips_unreadable_files()
