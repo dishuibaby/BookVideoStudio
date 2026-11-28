@@ -61,6 +61,17 @@ class TaskBusy(ValueError):
     pass
 
 
+def _write_json_with_retry(path: Path, data: dict[str, Any]) -> None:
+    for attempt in range(4):
+        try:
+            atomic_json(path, data)
+            return
+        except PermissionError:
+            if attempt == 3:
+                raise
+            time.sleep(.05 * (attempt + 1))
+
+
 def preserve_task_candidate(project, shot_id=None) -> bool:
     task = active_task.get()
     if not task or task["project_id"] != project.id:
@@ -258,14 +269,7 @@ class StudioStore(Store):
                 connection.execute("INSERT OR REPLACE INTO settings(key,value) VALUES(?,?)",
                                    (key + ":" + project.id, json.dumps(value, ensure_ascii=False)))
             mirror = self.project_dir(project) / "project.json"
-            for attempt in range(4):
-                try:
-                    atomic_json(mirror, data)
-                    break
-                except PermissionError:
-                    if attempt == 3:
-                        raise
-                    time.sleep(.05 * (attempt + 1))
+            _write_json_with_retry(mirror, data)
         project._stored_update = stamp
         project._stored_snapshot = data
         project._pending_studio_settings = {}
@@ -720,7 +724,7 @@ class TaskManager:
         return None
 
     def _persist(self, record: dict[str, Any]) -> None:
-        atomic_json(self._journal_dir / f"{record['id']}.json", record)
+        _write_json_with_retry(self._journal_dir / f"{record['id']}.json", record)
 
     def _persist_progress(self, record: dict[str, Any]) -> None:
         try:

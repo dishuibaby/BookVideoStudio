@@ -5,6 +5,7 @@ import os
 import sys
 from pathlib import Path
 from tempfile import mkdtemp
+from unittest.mock import patch
 
 workspace = Path(__file__).resolve().parent.parent
 scratch = workspace / "tmp"
@@ -13,6 +14,7 @@ root = Path(mkdtemp(prefix="task-queue-", dir=scratch))
 os.environ["BINGVBOX_STUDIO_DATA_DIR"] = str(root / "data")
 sys.path.insert(0, str(workspace / "backend"))
 
+import core_bridge
 from core_bridge import TaskManager
 
 
@@ -130,7 +132,35 @@ async def verify_serializable_task_results():
     print("PASS: invalid results stay readable in live and recovered task records")
 
 
+async def verify_terminal_record_retry():
+    history = root / "retry-journal"
+    tasks = TaskManager(history)
+    observed = []
+    write_json = core_bridge.atomic_json
+
+    def temporarily_locked(path, record):
+        if record["status"] == "succeeded":
+            observed.append(path)
+            if len(observed) == 1:
+                raise PermissionError("fixture Windows journal lock")
+        write_json(path, record)
+
+    async def complete(_token, _update):
+        return {"value": 42}
+
+    with patch.object(core_bridge, "atomic_json", side_effect=temporarily_locked):
+        submitted = tasks.submit("terminal-retry", complete, project_id="retry-test")
+        await asyncio.sleep(0)
+    terminal = tasks.get(submitted["id"])
+    assert terminal["status"] == "succeeded" and terminal["result"] == {"value": 42}
+    assert observed == [history / f"{submitted['id']}.json"] * 2
+    assert TaskManager(history).get(submitted["id"]) == terminal
+    assert not tasks.project_busy("retry-test")
+    print("PASS: a transient task-journal lock is retried and the complete result survives restart")
+
+
 if __name__ == "__main__":
     asyncio.run(verify_queue_contract())
     asyncio.run(verify_failed_exception_formatting())
     asyncio.run(verify_serializable_task_results())
+    asyncio.run(verify_terminal_record_retry())
