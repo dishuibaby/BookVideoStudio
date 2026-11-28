@@ -1515,8 +1515,7 @@ async def api_project_intake(pid: str, payload: dict[str, Any] = Body(...)) -> d
                                     fh.write(chunk)
                     partial.replace(media_file)
                 token.check()
-                whisper_url = str(store.setting("whisper_url", DEFAULT_WHISPER_URL) or DEFAULT_WHISPER_URL)
-                whisper_model = str(store.setting("whisper_model", DEFAULT_WHISPER_MODEL) or DEFAULT_WHISPER_MODEL)
+                whisper_url, whisper_model = _whisper_configuration()
                 update(f"③ 正在调用本地 GPU Whisper ({whisper_model}) 极速转写…", stage=2, percent=55)
                 asr_res = await transcribe_local_whisper_chunked(
                     media_file,
@@ -2997,9 +2996,22 @@ def api_select_project_bgm(pid: str, payload: dict[str, Any] = Body(...)):
 # ─────────────────────────────────────────────────────────────────────────────
 
 
+_WHISPER_SETTING_KEYS = ("whisper_url", "whisper_model")
+
+
+def _whisper_configuration(
+    *, saved: dict[str, Any] | None = None, model_override: str = ""
+) -> tuple[str, str]:
+    settings = store.read_settings(*_WHISPER_SETTING_KEYS) if saved is None else saved
+    return (
+        str(settings.get("whisper_url") or DEFAULT_WHISPER_URL),
+        str(model_override or settings.get("whisper_model") or DEFAULT_WHISPER_MODEL),
+    )
+
+
 @app.get("/api/whisper/health")
 async def api_whisper_health() -> dict[str, Any]:
-    url = str(store.setting("whisper_url", DEFAULT_WHISPER_URL) or DEFAULT_WHISPER_URL)
+    url, _ = _whisper_configuration()
     try:
         res = await check_whisper_server(url)
         models = res.get("models") or []
@@ -3042,8 +3054,7 @@ async def api_whisper_transcribe(
     raw_bytes = await file.read()
     saved_path.write_bytes(raw_bytes)
 
-    whisper_url = str(store.setting("whisper_url", DEFAULT_WHISPER_URL) or DEFAULT_WHISPER_URL)
-    whisper_model = str(model or store.setting("whisper_model", DEFAULT_WHISPER_MODEL) or DEFAULT_WHISPER_MODEL)
+    whisper_url, whisper_model = _whisper_configuration(model_override=model)
 
     async def work(token, update):
         def step_cb(stage: int, pct: int, msg: str) -> None:
@@ -3338,8 +3349,7 @@ _MODEL_PREFERENCE_KINDS = ("llm", "image", "tts")
 _LOCAL_PREFERENCE_KEYS = (
     *(key for kind in _MODEL_PREFERENCE_KINDS for key in bridge.model_preference_keys(kind)),
     "draft_root",
-    "whisper_url",
-    "whisper_model",
+    *_WHISPER_SETTING_KEYS,
 )
 _LOCAL_PREFERENCE_ALIASES = {
     "llm_provider_id": bridge.model_preference_keys("llm")[0],
@@ -3402,11 +3412,12 @@ def api_get_settings() -> dict[str, Any]:
     for kind in _MODEL_PREFERENCE_KINDS:
         active_key, model_key = bridge.model_preference_keys(kind)
         preferences[active_key], preferences[model_key] = _selection(kind)
+    whisper_url, whisper_model = _whisper_configuration(saved=saved)
     return {
         **preferences,
         **{alias: preferences[canonical] for alias, canonical in _LOCAL_PREFERENCE_ALIASES.items()},
-        "whisper_url": str(saved.get("whisper_url") or DEFAULT_WHISPER_URL),
-        "whisper_model": str(saved.get("whisper_model") or DEFAULT_WHISPER_MODEL),
+        "whisper_url": whisper_url,
+        "whisper_model": whisper_model,
         "profiles": profiles,
         "providers": profiles,
         "comment_templates": _load_all_comment_templates(),
@@ -4420,8 +4431,7 @@ async def api_project_audio_align_upload(
     orig_name = Path(file.filename or "audio.mp3").name
     saved_path = uploads_dir / f"{uid()[:10]}_{orig_name}"
     saved_path.write_bytes(await file.read())
-    whisper_url = str(store.setting("whisper_url", DEFAULT_WHISPER_URL) or DEFAULT_WHISPER_URL)
-    whisper_model = str(model or store.setting("whisper_model", DEFAULT_WHISPER_MODEL) or DEFAULT_WHISPER_MODEL)
+    whisper_url, whisper_model = _whisper_configuration(model_override=model)
 
     async def work(token, update):
         proj = store.load(pid)

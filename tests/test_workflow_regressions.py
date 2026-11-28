@@ -1121,6 +1121,49 @@ with TestClient(server.app, base_url="http://127.0.0.1") as client:
             words.append({"word": char, "start_us": start, "end_us": end})
         return {"text": manuscript, "duration_us": true_duration + 31, "words": words}
 
+    old_whisper = {"whisper_url": "http://127.0.0.1:11001", "whisper_model": "old-fixture"}
+    new_whisper = {"whisper_url": "http://127.0.0.1:11002", "whisper_model": "new-fixture"}
+    actual_read_setting = server.store.setting
+    actual_read_settings = server.store.read_settings
+    saved_whisper = actual_read_settings(*old_whisper)
+    observed_whisper = []
+
+    def read_then_change_field(key, *args, **kwargs):
+        value = actual_read_setting(key, *args, **kwargs)
+        if key == "whisper_url":
+            server.store.write_settings(new_whisper)
+        return value
+
+    def read_then_change_snapshot(*keys, **kwargs):
+        values = actual_read_settings(*keys, **kwargs)
+        if old_whisper.keys() <= set(keys):
+            server.store.write_settings(new_whisper)
+        return values
+
+    async def capture_whisper(*args, **kwargs):
+        observed_whisper.append((kwargs["base_url"], kwargs["model"]))
+        return await recognition_fixture(*args, **kwargs)
+
+    with patch.object(server.store, "setting", side_effect=read_then_change_field), patch.object(
+        server.store, "read_settings", side_effect=read_then_change_snapshot
+    ), patch.object(server, "transcribe_local_whisper_chunked", capture_whisper):
+        for endpoint, model in (
+            ("/api/whisper/transcribe", ""), (parallel_path + "/audio/align-upload", ""),
+            (parallel_path + "/audio/align-upload", "override-fixture"),
+        ):
+            server.store.write_settings(old_whisper)
+            with sample_wav.open("rb") as audio:
+                queued = client.post(endpoint, data={"calibration_mode": "none", "model": model},
+                                     files={"file": ("sample.wav", audio, "audio/wav")})
+            result(client, queued)
+    assert observed_whisper == [
+        (old_whisper["whisper_url"], old_whisper["whisper_model"]),
+        (old_whisper["whisper_url"], old_whisper["whisper_model"]),
+        (old_whisper["whisper_url"], "override-fixture"),
+    ]
+    server.store.write_settings({key: saved_whisper.get(key, "") for key in old_whisper})
+    print("PASS: Whisper tasks consistently capture the URL and model while preserving an explicit override")
+
     def wait_until(condition):
         deadline = time.monotonic() + 6
         while time.monotonic() < deadline:
