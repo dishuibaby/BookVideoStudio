@@ -17,6 +17,7 @@ import {
   RotateCcw,
 } from 'lucide-react';
 import { mediaUrl, formatDuration } from '../api';
+import { microsecondsToSeconds, secondsToMicroseconds } from '../subtitleTiming';
 import { TaskProgressCard, taskButtonText } from './TaskProgress';
 
 /**
@@ -705,19 +706,19 @@ export function AlignConfirmModal({ open, onClose, alignments = [], onConfirm, a
           const startUs =
             r.start_us !== undefined && r.start_us !== null
               ? Math.round(Number(r.start_us))
-              : Math.round(Number(r.start || 0) * 1e6);
+              : secondsToMicroseconds(r.start || 0);
           const endUs =
             r.end_us !== undefined && r.end_us !== null
               ? Math.round(Number(r.end_us))
-              : Math.round(Number(r.end || 0) * 1e6);
+              : secondsToMicroseconds(r.end || 0);
           const st =
             r.start !== undefined && r.start !== null
               ? Number(r.start)
-              : Number((startUs / 1e6).toFixed(2));
+              : Number(microsecondsToSeconds(startUs).toFixed(2));
           const ed =
             r.end !== undefined && r.end !== null
               ? Number(r.end)
-              : Number((endUs / 1e6).toFixed(2));
+              : Number(microsecondsToSeconds(endUs).toFixed(2));
           const matched =
             r.subtitle_text ??
             r.matched_text ??
@@ -749,10 +750,10 @@ export function AlignConfirmModal({ open, onClose, alignments = [], onConfirm, a
         if (isConfirmToggle) return { ...r, ...patch };
         const next = { ...r, ...patch, confirmed: false, _edited: true };
         if ('start' in patch && Number.isFinite(patch.start)) {
-          next.start_us = Math.round(Number(patch.start) * 1e6);
+          next.start_us = secondsToMicroseconds(patch.start);
         }
         if ('end' in patch && Number.isFinite(patch.end)) {
-          next.end_us = Math.round(Number(patch.end) * 1e6);
+          next.end_us = secondsToMicroseconds(patch.end);
         }
         return next;
       })

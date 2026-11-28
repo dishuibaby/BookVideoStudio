@@ -15,24 +15,18 @@ import {
   Sparkles,
   Loader2,
 } from 'lucide-react';
-import { api, pollTask, formatSrtTime, downloadTextFile } from '../api';
+import { api, pollTask, downloadTextFile } from '../api';
+import {
+  formatSubtitleSrt,
+  formatSubtitleTimestamp,
+  microsecondsToSeconds,
+  normalizeSubtitleCues,
+  secondsToMicroseconds,
+} from '../subtitleTiming';
 import { SegGroup } from '../components/UiKit';
 import { ACTIVE_TASK_STATES, TaskProgressCard, taskButtonText, uploadTaskProgress } from '../components/TaskProgress';
 
 const WHISPER_STEPS = ['上传音频', '提取音轨', 'Whisper识别', '断句规则', '文本校准'];
-const MICROSECONDS_PER_SECOND = 1_000_000;
-
-function secondsToMicroseconds(seconds) {
-  return Math.round(Number(seconds) * MICROSECONDS_PER_SECOND);
-}
-
-function normalizeCues(cues) {
-  return cues.map(({ start, end, ...cue }) => ({
-    ...cue,
-    start_us: cue.start_us ?? secondsToMicroseconds(start ?? 0),
-    end_us: cue.end_us ?? secondsToMicroseconds(end ?? 0),
-  }));
-}
 
 export default function SubtitleToolPage({
   activeProject,
@@ -149,7 +143,7 @@ export default function SubtitleToolPage({
       if (res.task) onTask(res.task);
       const result = res.task_id ? (await pollTask(res.task_id, onTask, { signal: abortRef.current.signal })).result : res;
       const resultCues = result?.cues || [];
-      setCues(normalizeCues(resultCues));
+      setCues(normalizeSubtitleCues(resultCues));
       patchTask({ status: 'succeeded', message: `共生成 ${resultCues.length} 条字幕` });
       notify?.(`识别完成，共 ${resultCues.length} 条字幕`, 'success');
     } catch (err) {
@@ -186,7 +180,7 @@ export default function SubtitleToolPage({
       if (res.task) onTask(res.task);
       const result = res?.task_id ? (await pollTask(res.task_id, onTask)).result : res;
       if (!Array.isArray(result?.cues)) throw new Error('校准未返回字幕');
-      setCues(normalizeCues(result.cues));
+      setCues(normalizeSubtitleCues(result.cues));
       patchTask({ status: 'succeeded', message: `已校准 ${result.cues.length} 条字幕` });
       notify?.('字幕校准完成', 'success');
     } catch (err) {
@@ -209,11 +203,7 @@ export default function SubtitleToolPage({
 
   const handleExportSrt = () => {
     if (!cues.length || !validateCueTimes()) return;
-    const srt = cues
-      .map(({ start_us, end_us, text }, i) =>
-        `${i + 1}\n${formatSrtTime(start_us / MICROSECONDS_PER_SECOND)} --> ${formatSrtTime(end_us / MICROSECONDS_PER_SECOND)}\n${text || ''}\n`
-      )
-      .join('\n');
+    const srt = formatSubtitleSrt(cues);
     downloadTextFile(`${file?.name?.replace(/\.[^.]+$/, '') || 'subtitles'}.srt`, srt);
   };
 
@@ -489,7 +479,7 @@ export default function SubtitleToolPage({
                     disabled={ACTIVE_TASK_STATES.includes(taskState?.status) || calibrating || matching || !item.cues?.length}
                     onClick={() => {
                       if (!cues.length || window.confirm('载入历史字幕将替换当前编辑器内容，是否继续？')) {
-                        setCues(normalizeCues(item.cues || []));
+                        setCues(normalizeSubtitleCues(item.cues || []));
                         setFile(null);
                       }
                     }}
@@ -550,7 +540,7 @@ export default function SubtitleToolPage({
               <li key={cue.id || idx} className="flex items-start gap-3 px-3 py-1.5">
                 <span className="shrink-0 font-mono text-[11px] text-slate-400">#{idx + 1}</span>
                 <span className="shrink-0 font-mono text-[11px] text-[#4338CA]">
-                  {formatSrtTime(cue.start_us / MICROSECONDS_PER_SECOND)} → {formatSrtTime(cue.end_us / MICROSECONDS_PER_SECOND)}
+                  {formatSubtitleTimestamp(cue.start_us)} → {formatSubtitleTimestamp(cue.end_us)}
                 </span>
                 <span className="text-slate-700">{cue.text}</span>
               </li>
@@ -639,7 +629,7 @@ export default function SubtitleToolPage({
                         type="number"
                         min="0"
                         step="0.000001"
-                        value={cue.start_us / MICROSECONDS_PER_SECOND}
+                        value={microsecondsToSeconds(cue.start_us)}
                         onChange={(e) => updateCue(idx, { start_us: secondsToMicroseconds(e.target.value) })}
                         className="wb-input py-1 font-mono text-xs"
                       />
@@ -649,7 +639,7 @@ export default function SubtitleToolPage({
                         type="number"
                         min="0"
                         step="0.000001"
-                        value={cue.end_us / MICROSECONDS_PER_SECOND}
+                        value={microsecondsToSeconds(cue.end_us)}
                         onChange={(e) => updateCue(idx, { end_us: secondsToMicroseconds(e.target.value) })}
                         className="wb-input py-1 font-mono text-xs"
                       />

@@ -186,15 +186,6 @@ export function formatDuration(seconds) {
   return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
 }
 
-export function formatSrtTime(seconds) {
-  const msTotal = Math.max(0, Math.round(Number(seconds || 0) * 1000));
-  const hrs = Math.floor(msTotal / 3600000);
-  const mins = Math.floor((msTotal % 3600000) / 60000);
-  const secs = Math.floor((msTotal % 60000) / 1000);
-  const ms = msTotal % 1000;
-  return `${String(hrs).padStart(2, '0')}:${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')},${String(ms).padStart(3, '0')}`;
-}
-
 export function downloadTextFile(filename, content, mime = 'text/plain;charset=utf-8') {
   const blob = new Blob([content], { type: mime });
   const url = URL.createObjectURL(blob);
