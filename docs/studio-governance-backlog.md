@@ -1,6 +1,6 @@
 # BingVBox Studio 架构治理任务池
 
-[架构地图](studio-architecture-map.md) · [进度与决策](studio-governance-progress.md)
+[架构地图](studio-architecture-map.md) · [进度与决策](studio-governance-progress.md) · [下一阶段方案](studio-governance-next-plan.md)
 
 | 优先级 | 现状与证据 | 拟收敛及验收 | 状态 |
 | --- | --- | --- | --- |
