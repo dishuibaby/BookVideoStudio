@@ -26,6 +26,7 @@ import { api, pollTask, mediaUrl } from './api';
 import { providerModelOptions } from './providerModels';
 import { isCurrentProjectSnapshot } from './projectMerge';
 import { Toast } from './components/UiKit';
+import { formatQueueTaskTitle } from './taskLabels';
 import { getTaskOutcome, isActiveTaskListStatus } from './taskStatus';
 import HomePage from './pages/HomePage';
 import StudioPage from './pages/StudioPage';
@@ -45,33 +46,6 @@ const NAV_ITEMS = [
 ];
 
 const THREE_DAYS_MS = 3 * 24 * 60 * 60 * 1000;
-const TASK_TYPE_LABELS = {
-  intake: '视频抓取与转写',
-  rewrite: 'AI 文案改写',
-  split: '拆分分镜',
-  video_titles: '生成视频标题',
-  prompts: '生成分镜提示词',
-  images: '分镜生图',
-  audio_import: '导入单镜音频',
-  cover_extract: '提取封面方案',
-  cover_generate: '生成封面图',
-  tts: 'AI 配音',
-  export: '导出剪映草稿',
-  whisper_transcribe: '语音转字幕',
-  whisper_calibrate: '字幕校准',
-  whisper_align_apply: '写入对齐音频字幕',
-  audio_align_upload: '录音识别对齐',
-  subtitle_match: '字幕匹配项目',
-  lab_image: '独立生图',
-  lab_tts: '独立配音',
-};
-
-function formatQueueTaskTitle(task) {
-  const base = task.title || TASK_TYPE_LABELS[task.type] || task.type || '后台任务';
-  if (task.type === 'images' && task.operation === 'batch') return '批量生图';
-  if (task.type === 'tts' && task.operation === 'batch') return 'AI 批量配音';
-  return base;
-}
 
 function formatQueueTime(iso) {
   if (!iso) return '';

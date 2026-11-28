@@ -42,9 +42,13 @@ import {
 } from '../components/UiKit';
 
 import {
-  TaskProgressCard, taskButtonText, taskName, uploadTaskProgress,
+  TaskProgressCard, taskButtonText, uploadTaskProgress,
 } from '../components/TaskProgress';
+import { taskName } from '../taskLabels';
 import { isActiveTaskStatus } from '../taskStatus';
+
+const BATCH_IMAGE_TITLE = taskName({ type: 'images', operation: 'batch' });
+const BATCH_AUDIO_TITLE = taskName({ type: 'tts', operation: 'batch' });
 
 const RECORDING_TRAIL = ['upload', 'prepare_audio', 'recognize', 'audio_process', 'calibrate', 'match', 'confirm', 'cut', 'write'];
 
@@ -929,7 +933,7 @@ export default function StudioPage({
     const operation = batch ? 'batch' : shot?.id;
     const curStatus = imageStatus(operation);
     if (!operation || (curStatus && curStatus !== 'queued')) return;
-    const title = batch ? '批量生图' : first ? '生成首镜参考图' : taskName({ type: 'images', operation }, shots);
+    const title = batch ? BATCH_IMAGE_TITLE : first ? '生成首镜参考图' : taskName({ type: 'images', operation }, shots);
     const duplicate_policy = await chooseDuplicatePolicy('images', operation, title);
     if (!duplicate_policy) return;
     const key = `image:${operation}`;
@@ -1132,9 +1136,9 @@ export default function StudioPage({
 
   const handleBatchTts = async () => {
     const key = 'tts-batch';
-    beginTask(key, 'AI 批量配音');
+    beginTask(key, BATCH_AUDIO_TITLE);
     try {
-      const duplicate_policy = await chooseDuplicatePolicy('tts', 'batch', 'AI 批量配音');
+      const duplicate_policy = await chooseDuplicatePolicy('tts', 'batch', BATCH_AUDIO_TITLE);
       if (!duplicate_policy) return;
       if (!(await saveProject(null, true))) throw new Error('请先保存项目');
       const res = await api.post(`/api/projects/${localProj.id}/audio/batch`, { duplicate_policy });
@@ -2533,7 +2537,7 @@ export default function StudioPage({
               <button type="button" disabled={!shots.length || (Boolean(batchImageStatus) && batchImageStatus !== 'queued')}
                 onClick={() => handleGenerateImages('batch')} className="wb-btn-primary py-1.5 text-xs">
                 <Layers className="h-3.5 w-3.5" />
-                {taskButtonText(batchImageStatus, '批量生图', '批量生图中')}
+                {taskButtonText(batchImageStatus, BATCH_IMAGE_TITLE, '批量生图中')}
               </button>
               <button type="button" disabled={isActiveTaskStatus(audioTask?.status) || audioTask?.status === 'waiting_confirmation' || applyingAlign || alignConfirmOpen}
                 onClick={() => fullAudioInputRef.current?.click()} className="wb-btn-secondary py-1.5 text-xs">
@@ -2543,7 +2547,7 @@ export default function StudioPage({
               <button type="button" disabled={!shots.length || ((isActiveTaskStatus(batchAudioTask?.status) || Boolean(activeTaskStatus('tts', 'batch'))) && (activeTaskStatus('tts', 'batch') || batchAudioTask?.status) !== 'queued')}
                 onClick={handleBatchTts} className="wb-btn-secondary py-1.5 text-xs">
                 <Mic className="h-3.5 w-3.5" />
-                {taskButtonText(activeTaskStatus('tts', 'batch') || batchAudioTask?.status, 'AI 批量配音', '批量配音中')}
+                {taskButtonText(activeTaskStatus('tts', 'batch') || batchAudioTask?.status, BATCH_AUDIO_TITLE, '批量配音中')}
               </button>
               <button type="button" onClick={() => setCoverOpen(true)} className="wb-btn-secondary py-1.5 text-xs">
                 <Wand2 className="h-3.5 w-3.5" />

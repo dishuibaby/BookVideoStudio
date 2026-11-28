@@ -2,7 +2,7 @@ import { resolve } from 'node:path';
 import { normalizePath } from 'vite';
 
 const entryModules = new Set(['main.jsx', 'App.jsx']);
-const pureModules = new Set(['jianyingOptions.js', 'projectMerge.js', 'providerModels.js', 'recordingAlignment.js', 'subtitleTiming.js', 'taskStatus.js']);
+const pureModules = new Set(['jianyingOptions.js', 'projectMerge.js', 'providerModels.js', 'recordingAlignment.js', 'subtitleTiming.js', 'taskLabels.js', 'taskStatus.js']);
 const isPage = (id) => id.startsWith('pages/');
 const isComponent = (id) => id.startsWith('components/');
 

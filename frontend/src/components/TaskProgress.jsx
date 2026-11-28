@@ -1,14 +1,6 @@
 import React, { useEffect, useState } from 'react';
+import { taskName } from '../taskLabels';
 import { isActiveTaskStatus } from '../taskStatus';
-
-const TASK_NAMES = {
-  images: '分镜生图', cover_generate: '封面生成', cover_extract: '封面提取',
-  audio_align_upload: '录音识别与分镜对齐', whisper_align_apply: '分镜音频切分',
-  tts: 'AI 配音', audio_import: '导入音频', subtitle_match: '分段匹配',
-  split: '拆分分镜', prompts: '绘图提示词', intake: '视频采集', rewrite: '文案处理',
-  video_titles: '生成标题', export: '剪映草稿导出', whisper_transcribe: '语音识别',
-  whisper_calibrate: '字幕校准', lab_image: '生图', lab_tts: 'AI 配音',
-};
 
 export const PHASE_NAMES = {
   submit: '正在提交', upload: '上传文件', receive: '服务端接收文件', prepare: '准备任务',
@@ -18,15 +10,6 @@ export const PHASE_NAMES = {
   image_render: '生成镜头图片', image_write: '写入分镜图片', cover_render: '生成封面',
   cover_write: '写入封面', cover_extract: '提取副标题和画面内容',
 };
-
-export function taskName(task, shots = []) {
-  if (task.title) return task.title;
-  const index = shots.findIndex((shot) => shot.id === task.operation);
-  const name = TASK_NAMES[task.type] || '后台任务';
-  if (index !== -1) return `第 ${index + 1} 镜 · ${name}`;
-  if (task.operation === 'batch') return task.type === 'images' ? '批量生图' : 'AI 批量配音';
-  return name;
-}
 
 export function taskWaitText(task, shots = []) {
   if (task.waiting_for?.length) {

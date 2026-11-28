@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { pollTask } from '../frontend/src/api.js';
+import { formatQueueTaskTitle, taskName } from '../frontend/src/taskLabels.js';
 import { getTaskOutcome, isActiveTaskListStatus, isActiveTaskStatus } from '../frontend/src/taskStatus.js';
 
 test('task lists recognize legacy active states without changing strict in-flight checks', () => {
@@ -18,6 +19,25 @@ test('task lists recognize legacy active states without changing strict in-fligh
     assert.equal(isActiveTaskStatus(status), false);
     assert.equal(isActiveTaskListStatus(status), false);
   }
+});
+
+test('queue and progress share task labels and preserve their display rules', () => {
+  const exportTask = { type: 'export' };
+  assert.equal(formatQueueTaskTitle(exportTask), '导出剪映草稿');
+  assert.equal(taskName(exportTask), '剪映草稿导出');
+  assert.equal(formatQueueTaskTitle({ type: 'split' }), taskName({ type: 'split' }));
+  assert.equal(taskName({ type: 'audio_import', operation: 'shot' }, [{ id: 'other' }, { id: 'shot' }]), '第 2 镜 · 导入音频');
+
+  for (const [type, label] of [['images', '批量生图'], ['tts', 'AI 批量配音']]) {
+    const task = { type, operation: 'batch' };
+    assert.equal(formatQueueTaskTitle(task), label);
+    assert.equal(taskName(task), label);
+    const titled = { ...task, title: '手动标题' };
+    assert.equal(formatQueueTaskTitle(titled), label);
+    assert.equal(taskName(titled), '手动标题');
+  }
+  assert.equal(formatQueueTaskTitle({ type: 'future_task' }), 'future_task');
+  assert.equal(taskName({ type: 'future_task', operation: 'batch' }), '后台任务');
 });
 
 test('polling preserves historical terminal aliases and their task payloads', async (t) => {
