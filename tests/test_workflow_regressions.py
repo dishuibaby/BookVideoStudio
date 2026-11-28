@@ -138,6 +138,36 @@ with TestClient(server.app, base_url="http://127.0.0.1") as client:
         raise AssertionError("工作任务用旧快照覆盖了新提交")
     print("PASS: schema validation, local boundary, optimistic write")
 
+    # Legacy task files and provider usage payloads share the records endpoint.
+    stamp = server.now()
+    task_id, old_task_id = server.uid(), server.uid()
+    hit = {"created": stamp, "kind": "titles", "provider": "offline", "model": "cached-model"}
+    journal_dir = server.store.root / "studio-tasks"
+    server.atomic_json(journal_dir / f"{task_id}.json", {
+        "id": task_id, "created": stamp, "status": "succeeded", "project_id": p["id"],
+        "cache_hits": [None, {"kind": "tts"}, {"kind": "image", "created": 123}, hit],
+    })
+    server.atomic_json(journal_dir / f"{old_task_id}.json", {
+        "id": old_task_id, "created": stamp, "status": "succeeded", "cache_hits": None,
+    })
+    paid_id = server.store.attempt("titles", p["id"], {"model": "paid-model", "user": "test"}, "offline")
+    unknown_cost_id = server.store.attempt("titles", p["id"], {"model": "other-model"}, "offline")
+    with server.store.connect() as conn:
+        for aid, cost in ((paid_id, 0.25), (unknown_cost_id, 10 ** 500)):
+            conn.execute("UPDATE attempts SET data = json_set(data, '$.usage', json(?)), status = ? WHERE id = ?",
+                         (json.dumps({"cost_usd": cost}), "succeeded", aid))
+    records = {row["id"]: row for row in client.get("/api/records").raise_for_status().json()["records"]}
+    assert records[f"{task_id}-cache-3"] == {
+        **hit, "id": f"{task_id}-cache-3", "status": "succeeded", "cache_hit": True,
+        "cost": 0, "currency": "", "scope": p["id"],
+    }
+    assert not any(f"{task_id}-cache-{index}" in records for index in range(3))
+    assert not any(key.startswith(f"{old_task_id}-cache-") for key in records)
+    assert records[paid_id]["model"] == "paid-model" and records[paid_id]["cache_hit"] is False
+    assert (records[paid_id]["cost"], records[paid_id]["currency"]) == (0.25, "USD")
+    assert (records[unknown_cost_id]["cost"], records[unknown_cost_id]["currency"]) == (None, "")
+    print("PASS: valid invocation records remain visible alongside malformed legacy cache entries and invalid costs")
+
     # Config and legacy comment routes see the same persisted rows.
     template = client.post("/api/comment-guide/templates", json={"name": "测试模板", "content": "本地模板"}).raise_for_status().json()["template"]
     template_uri = f"/api/comment-guide/templates/{template['id']}"

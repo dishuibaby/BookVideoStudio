@@ -4081,6 +4081,11 @@ def api_get_records(days: int = Query(3, ge=1, le=30)) -> dict[str, Any]:
         usage = data.get("usage") or result.get("usage") or {}
         cost = usage.get("cost_usd") if isinstance(usage, dict) else None
         try:
+            if type(cost) not in (float, int) or not math.isfinite(cost):
+                cost = None
+        except OverflowError:
+            cost = None
+        try:
             elapsed_ms = round(max(0, (datetime.fromisoformat(r["updated"]) - datetime.fromisoformat(r["created"])).total_seconds()) * 1000)
         except (TypeError, ValueError):
             elapsed_ms = None
@@ -4098,15 +4103,19 @@ def api_get_records(days: int = Query(3, ge=1, le=30)) -> dict[str, Any]:
                 "error": str(data.get("error") or ""),
                 "elapsed_ms": elapsed_ms,
                 "cache_hit": cache_hit if isinstance(cache_hit, bool) else False,
-                "cost": cost if type(cost) in (float, int) and math.isfinite(cost) else None,
-                "currency": "USD" if type(cost) in (float, int) and math.isfinite(cost) else "",
+                "cost": cost,
+                "currency": "USD" if cost is not None else "",
                 "created": r["created"],
                 "updated": r["updated"],
             }
         )
     for task in tasks.list_all(limit=100):
-        for index, hit in enumerate(task.get("cache_hits", [])):
-            if hit["created"] >= cutoff:
+        hits = task.get("cache_hits")
+        if not isinstance(hits, list):
+            continue
+        for index, hit in enumerate(hits):
+            created = hit.get("created") if isinstance(hit, dict) else None
+            if isinstance(created, str) and created >= cutoff:
                 parsed_rows.append({**hit, "id": f"{task['id']}-cache-{index}", "status": "succeeded",
                                     "cache_hit": True, "cost": 0, "currency": "", "scope": task.get("project_id")})
     return {"records": sorted(parsed_rows, key=lambda row: row["created"], reverse=True)[:100]}
