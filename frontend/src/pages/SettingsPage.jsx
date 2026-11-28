@@ -20,6 +20,7 @@ import {
   Download,
 } from 'lucide-react';
 import { api } from '../api';
+import { modelsWithCapability } from '../providerModels';
 import { jianyingOptions } from '../jianyingOptions';
 import { SegGroup } from '../components/UiKit';
 
@@ -122,13 +123,11 @@ export default function SettingsPage({
     }
   }, [tab, editingProvider, providers]);
 
-  const modelsByKind = (provider, kind) => Object.entries(provider?.declared_models || {})
-    .filter(([, capabilities]) => capabilities.includes(kind === 'audio' ? 'tts' : kind)).map(([model]) => model);
-  const providersByKind = (kind) => providers.filter((provider) => modelsByKind(provider, kind).length);
+  const providersByKind = (kind) => providers.filter((provider) => modelsWithCapability(provider, kind).length);
 
   const getModelsForProvider = (providerId, kind) => {
     const p = providers.find((item) => item.id === providerId);
-    return modelsByKind(p, kind);
+    return modelsWithCapability(p, kind);
   };
 
   const handleSaveSettings = async (patch) => {

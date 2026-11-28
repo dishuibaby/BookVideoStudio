@@ -25,7 +25,7 @@ try {
         Invoke-Check $PythonExe @('-B', "tests/$test")
     }
 
-    Invoke-Check 'node' @('--test', 'tests/test_project_merge.mjs', 'tests/test_jianying_options.mjs')
+    Invoke-Check 'node' @('--test', 'tests/test_project_merge.mjs', 'tests/test_jianying_options.mjs', 'tests/test_provider_models.mjs')
 } finally {
     Pop-Location
 }

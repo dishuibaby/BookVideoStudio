@@ -23,6 +23,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import { api, pollTask, mediaUrl } from './api';
+import { providerModelOptions } from './providerModels';
 import { Toast } from './components/UiKit';
 import { ACTIVE_TASK_STATES } from './components/TaskProgress';
 import HomePage from './pages/HomePage';
@@ -322,16 +323,7 @@ export default function App() {
 
   // Derived model dropdown lists from enabled providers
   const buildModels = useCallback(
-    (kind) => {
-      const out = [];
-      for (const p of providers) {
-        for (const [m, capabilities] of Object.entries(p.declared_models || {})) {
-          if (!capabilities.includes(kind === 'audio' ? 'tts' : kind)) continue;
-          out.push({ value: `${p.id}::${m}`, label: `${p.name} / ${m}`, providerId: p.id, model: m });
-        }
-      }
-      return out;
-    },
+    (kind) => providerModelOptions(providers, kind),
     [providers]
   );
 
