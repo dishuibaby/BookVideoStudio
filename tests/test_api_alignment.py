@@ -2,6 +2,7 @@ import json
 import os
 import sys
 import tempfile
+from collections import Counter
 from pathlib import Path
 
 workspace = Path(__file__).resolve().parent.parent
@@ -12,7 +13,26 @@ if "server" not in sys.modules:
 import server
 from app.core import Secrets
 import httpx
+from fastapi.routing import APIRoute
 from fastapi.testclient import TestClient
+
+
+def check_registered_routes(routes):
+    expected = set(Path(__file__).with_name("studio_api_routes.txt").read_text(encoding="utf-8").splitlines())
+    registered = Counter(
+        f"{method} {route.path}"
+        for route in routes
+        if isinstance(route, APIRoute) and route.path.startswith("/api/")
+        for method in route.methods
+    )
+    missing = sorted(expected - registered.keys())
+    duplicates = sorted(route for route, count in registered.items() if count > 1)
+    assert not missing, f"Missing registered API routes: {missing}"
+    assert not duplicates, f"Duplicate registered API routes: {duplicates}"
+    print(f"PASS: all {len(expected)} baseline API routes registered without duplicates")
+
+
+check_registered_routes(server.app.routes)
 
 
 def no_external(*args, **kwargs):
