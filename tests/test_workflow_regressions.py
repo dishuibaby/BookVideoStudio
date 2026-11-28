@@ -10,6 +10,7 @@ import tempfile
 import time
 import threading
 import wave
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import patch
 
@@ -342,6 +343,29 @@ with TestClient(server.app, base_url="http://127.0.0.1") as client:
         "succeeded": "succeeded", "cancelled": "cancelled",
     }
     print("PASS: preserve and reconcile a corrupt mirror; interrupted task is not retried")
+
+    async def verify_terminal_record():
+        observed = []
+        with ThreadPoolExecutor(max_workers=1) as reader:
+            class Failure(Exception):
+                def __str__(self):
+                    observed.append(reader.submit(journal.get, task_id).result(timeout=5))
+                    return "测试任务失败"
+
+            async def fail_task(_token, _update):
+                raise Failure()
+
+            task_id = journal.submit("failure-regression", fail_task)["id"]
+            await asyncio.sleep(0)
+
+        assert observed and all(row["status"] == "running" for row in observed), observed
+        terminal = journal.get(task_id)
+        assert terminal["status"] == "failed" and terminal["error"] == "测试任务失败"
+        assert terminal["message"] == "失败：测试任务失败"
+        assert server.bridge.TaskManager(prior_tasks).get(task_id) == terminal
+
+    asyncio.run(verify_terminal_record())
+    print("PASS: polling observes an active task until the complete failure record is published")
 
     # A known cover image exercises the local first-frame export with no provider request.
     working = client.get(route).raise_for_status().json()["project"]

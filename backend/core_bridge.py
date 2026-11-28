@@ -685,32 +685,27 @@ class TaskManager:
         async def _runner() -> None:
             context = active_task.set(record)
             record["message"] = initial_message
+            completion: dict[str, Any] = {}
             try:
                 token.check()
-                res = await coro_factory(token, update_progress)
-                if token.event.is_set():
-                    record["status"] = "cancelled"
-                    record["message"] = "已停止当前任务"
-                else:
-                    record["status"] = "succeeded"
-                    record["percent"] = 100
-                    record["progress"] = 100
-                    record["result"] = res
-                    if not record["message"] or record["message"] == initial_message:
-                        record["message"] = "已完成"
+                result = await coro_factory(token, update_progress)
             except (Cancelled, asyncio.CancelledError):
-                record["status"] = "cancelled"
-                record["error"] = "已停止当前任务"
-                record["message"] = "已停止当前任务"
+                completion = {"status": "cancelled", "error": "已停止当前任务", "message": "已停止当前任务"}
             except Exception as exc:
-                record["status"] = "failed"
-                record["error"] = str(getattr(exc, "detail", "") or exc or type(exc).__name__)
-                record["message"] = f"失败：{record['error']}"
+                error = str(getattr(exc, "detail", "") or exc or type(exc).__name__)
+                completion = {"status": "failed", "error": error, "message": f"失败：{error}"}
                 traceback.print_exc()
+            else:
+                completion = {"status": "succeeded", "percent": 100, "progress": 100, "result": result}
             finally:
                 active_task.reset(context)
                 with self._lock:
-                    record["updated"] = now()
+                    if completion.get("status") == "succeeded":
+                        if token.event.is_set():
+                            completion = {"status": "cancelled", "message": "已停止当前任务"}
+                        elif not record["message"] or record["message"] == initial_message:
+                            completion["message"] = "已完成"
+                    record.update(completion, updated=now())
                     self._persist_progress(record)
                 self._tokens.pop(tid, None)
                 self._handles.pop(tid, None)
