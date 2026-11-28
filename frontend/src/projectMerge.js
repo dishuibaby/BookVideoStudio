@@ -1,5 +1,20 @@
-const same = (a, b) => a === b || JSON.stringify(a) === JSON.stringify(b);
 const object = (value) => value && typeof value === 'object' && !Array.isArray(value);
+
+function same(a, b) {
+  if (a === b) return true;
+  if (Array.isArray(a) || Array.isArray(b)) {
+    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+    for (let index = 0; index < a.length; index++) {
+      if (!same(a[index] ?? null, b[index] ?? null)) return false;
+    }
+    return true;
+  }
+  if (!object(a) || !object(b)) return false;
+  const keys = Object.keys(a).filter((key) => a[key] !== undefined);
+  const otherKeys = Object.keys(b).filter((key) => b[key] !== undefined);
+  return keys.length === otherKeys.length
+    && keys.every((key) => Object.hasOwn(b, key) && same(a[key], b[key]));
+}
 
 export function mergeProjectEdit(base, local, remote) {
   const conflicts = [];

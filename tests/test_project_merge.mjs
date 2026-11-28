@@ -32,3 +32,22 @@ const resolvedModels = modelMerge.conflicts.reduce((project, item) =>
   applyProjectValue(project, item.path, item.remote), modelMerge.project);
 assert.deepEqual(resolvedModels, modelRemote);
 console.log('PASS: canonical edits produce one conflict per setting even when the server echoes aliases');
+
+
+const cueA = { id: 'cue-a', start_us: 0, end_us: 500000, text: '原字幕' };
+const cueB = { id: 'cue-b', start_us: 500000, end_us: 1000000, text: '第二条' };
+const subtitleBase = { shots: [{ id: 'first', subtitles: [cueA, cueB] }] };
+const subtitleEdit = { shots: [{ id: 'first', subtitles: [{ ...cueA, text: '人工字幕' }, cueB] }] };
+const reorderedProperties = { text: cueA.text, end_us: cueA.end_us, start_us: cueA.start_us, id: cueA.id };
+const subtitleRemote = { shots: [{ id: 'first', subtitles: [reorderedProperties, cueB] }], updated: 'server-version' };
+const mergedSubtitles = mergeProjectEdit(subtitleBase, subtitleEdit, subtitleRemote);
+assert.deepEqual(mergedSubtitles.conflicts, []);
+assert.equal(mergedSubtitles.project.shots[0].subtitles[0].text, '人工字幕');
+assert.equal(mergedSubtitles.project.updated, 'server-version');
+
+const reorderedCues = { shots: [{ id: 'first', subtitles: [cueB, cueA] }] };
+const conflictingSubtitles = mergeProjectEdit(subtitleBase, subtitleEdit, reorderedCues);
+assert.deepEqual(conflictingSubtitles.conflicts, [{
+  path: ['shots', 'first', 'subtitles'], remote: [cueB, cueA],
+}]);
+console.log('PASS: project merge ignores object key order while preserving ordered cue arrays');
