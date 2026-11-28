@@ -1,4 +1,4 @@
-"""Offline business regressions using the prior local project copy and WAV."""
+"""Offline business regressions using generated media or an explicit local sample."""
 
 import json
 import asyncio
@@ -38,8 +38,52 @@ httpx.AsyncHTTPTransport.handle_async_request = block_async
 Secrets.get = classmethod(lambda cls, *args: "")
 Secrets.set = classmethod(block)
 
-sample_manifest = Path(sys.argv[1]).resolve()
-sample_wav = Path(sys.argv[2]).resolve()
+def make_sample_media():
+    from PIL import Image, ImageDraw
+
+    source = root / "sample-project"
+    source.mkdir()
+    wav_path = source / "sample.wav"
+    image_path = source / "sample.png"
+    duration_seconds = 18
+    sample_rate = 16000
+    with wave.open(str(wav_path), "wb") as wav:
+        wav.setparams((1, 2, sample_rate, 0, "NONE", "not compressed"))
+        wav.writeframes(bytes(sample_rate * duration_seconds * 2))
+    image = Image.new("RGB", (540, 960), (32, 64, 96))
+    draw = ImageDraw.Draw(image)
+    draw.rectangle((0, 480, 539, 959), fill=(192, 144, 64))
+    draw.ellipse((95, 160, 445, 800), fill=(80, 144, 112))
+    image.save(image_path)
+
+    narration = "山间的晨雾慢慢散去。"
+    manifest = source / "project.json"
+    manifest.write_text(json.dumps({
+        "id": "offline-sample-project",
+        "title": "离线图文样本",
+        "working_text": narration,
+        "storyboard_text_hash": server.digest(narration),
+        "width": 540,
+        "height": 960,
+        "bgm_mode": "none",
+        "shots": [{
+            "id": "offline-sample-shot",
+            "text": narration,
+            "image": image_path.name,
+            "audio": wav_path.name,
+            "duration_us": duration_seconds * 1_000_000,
+            "subtitles": [{"text": narration, "start_us": 0, "end_us": 3_000_000}],
+        }],
+    }, ensure_ascii=False), encoding="utf-8")
+    return manifest, wav_path
+
+
+if len(sys.argv) == 1:
+    sample_manifest, sample_wav = make_sample_media()
+elif len(sys.argv) == 3:
+    sample_manifest, sample_wav = (Path(arg).resolve() for arg in sys.argv[1:])
+else:
+    raise SystemExit("Usage: test_workflow_regressions.py [project.json sample.wav]")
 
 
 def result(client, response, status="succeeded"):
