@@ -598,25 +598,30 @@ def api_health() -> dict[str, Any]:
     return {"ok": True, "application": "bingvbox-studio"}
 
 
+def _jianying_options() -> dict[str, list[dict[str, str]]]:
+    return {
+        "subtitle_fonts": [{"label": lbl, "value": val} for lbl, val in SUBTITLE_FONT_OPTIONS],
+        "dynamics_animations": [{"value": k, "label": v} for k, v in ANIMATIONS.items()],
+        "dynamics_motions": [{"value": k, "label": v} for k, v in KEYFRAME_MOTIONS.items()],
+    }
+
+
 @app.get("/api/meta")
 def api_meta() -> dict[str, Any]:
     prompts.sync_overrides()
     categories = [{"key": k, "name": v[0]} for k, v in CATEGORIES.items()]
     custom_styles = store.setting("custom_styles", []) or []
     styles = list(custom_styles) + list(prompts.styles)
-    subtitle_fonts = [{"label": label, "value": val} for label, val in SUBTITLE_FONT_OPTIONS]
     cover_styles = [{"key": k, "name": n, "description": d} for k, n, d in COVER_STYLES]
     whisper_models = [{"label": label, "value": val} for label, val in WHISPER_MODEL_PRESETS]
     return {
         "categories": categories,
         "styles": styles,
-        "subtitle_fonts": subtitle_fonts,
         "cover_styles": cover_styles,
         "common_ratios": ["9:16", "3:4", "16:9", "4:3"],
         "resolutions": ["1K", "2K"],
         "whisper_models": whisper_models,
-        "dynamics_animations": [{"value": k, "label": v} for k, v in ANIMATIONS.items()],
-        "dynamics_motions": [{"value": k, "label": v} for k, v in KEYFRAME_MOTIONS.items()],
+        **_jianying_options(),
     }
 
 
@@ -3347,9 +3352,7 @@ def api_get_settings() -> dict[str, Any]:
         "providers": profiles,
         "comment_templates": _load_all_comment_templates(),
         "jianying_presets": _load_jianying_presets(),
-        "subtitle_fonts": [{"label": lbl, "value": val} for lbl, val in SUBTITLE_FONT_OPTIONS],
-        "dynamics_animations": [{"value": k, "label": v} for k, v in ANIMATIONS.items()],
-        "dynamics_motions": [{"value": k, "label": v} for k, v in KEYFRAME_MOTIONS.items()],
+        **_jianying_options(),
         "voice_options": _load_voice_options(),
         "llm_choices": list_llm_choices(),
         "intake_config": {
@@ -3394,9 +3397,7 @@ def _load_voice_options() -> list[dict[str, str]]:
 def api_get_jianying_presets() -> dict[str, Any]:
     return {
         "presets": _load_jianying_presets(),
-        "subtitle_fonts": [{"label": lbl, "value": val} for lbl, val in SUBTITLE_FONT_OPTIONS],
-        "dynamics_animations": [{"value": k, "label": v} for k, v in ANIMATIONS.items()],
-        "dynamics_motions": [{"value": k, "label": v} for k, v in KEYFRAME_MOTIONS.items()],
+        **_jianying_options(),
     }
 
 

@@ -292,6 +292,13 @@ def run_tests() -> None:
     assert len(meta["dynamics_animations"]) == 21
     assert len(meta["dynamics_motions"]) == 6
 
+    settings = client.get("/api/settings").raise_for_status().json()
+    presets = client.get("/api/settings/jianying-presets").raise_for_status().json()
+    for key in ("subtitle_fonts", "dynamics_animations", "dynamics_motions"):
+        assert meta[key] == settings[key] == presets[key]
+    assert meta["dynamics_animations"] == [{"value": key, "label": value} for key, value in ANIMATIONS.items()]
+    assert meta["dynamics_motions"] == [{"value": key, "label": value} for key, value in KEYFRAME_MOTIONS.items()]
+
     upd = client.put(f"/api/projects/{p3_id}", json={
         "dynamics_template": {"animation": ["左移"], "motion": [], "strength": 1.4},
         "narration_volume": 8.5,

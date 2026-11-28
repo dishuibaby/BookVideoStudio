@@ -20,6 +20,7 @@ import {
   Download,
 } from 'lucide-react';
 import { api } from '../api';
+import { jianyingOptions } from '../jianyingOptions';
 import { SegGroup } from '../components/UiKit';
 
 const TABS = [
@@ -28,21 +29,6 @@ const TABS = [
   { value: 'jianying', label: '剪映配置', icon: <Sliders className="h-3.5 w-3.5" /> },
   { value: 'comment_guides', label: '评论区引导文案', icon: <MessageSquareText className="h-3.5 w-3.5" /> },
   { value: 'paths', label: '本地路径与其他', icon: <FolderCog className="h-3.5 w-3.5" /> },
-];
-
-const DYNAMICS_ANIMATIONS = [
-  '缩放', '缩放_II', '左拉镜', '右拉镜', '向左缩小', '向右缩小',
-  '形变左缩', '形变右缩', '上下分割', '左右分割', '向左下降', '向右下降',
-  '旋转缩小', '旋转上升', '翻转', '形变缩小', '回弹伸缩', '滑滑梯',
-  '四格滑动', '百叶窗', '抖入放大',
-];
-const DYNAMICS_MOTIONS = [
-  { value: 'zoom_in', label: '推近' },
-  { value: 'zoom_out', label: '拉远' },
-  { value: 'kenburns_up', label: '推近＋上抬' },
-  { value: 'kenburns_down', label: '推近＋下压' },
-  { value: 'pan_left', label: '左移' },
-  { value: 'pan_right', label: '右移' },
 ];
 
 const EMPTY_PROVIDER = {
@@ -88,13 +74,7 @@ export default function SettingsPage({
   // Tab 3.5: Jianying Presets CRUD
   const [jyPresets, setJyPresets] = useState([]);
   const [editingPreset, setEditingPreset] = useState(null);
-  const subtitleFonts = settings?.subtitle_fonts || [
-    { label: '剪映默认字体', value: 'default' },
-    { label: '庞门正道粗书体（推荐）', value: '庞门正道粗书体' },
-    { label: '优设标题黑', value: '优设标题黑' },
-    { label: '庞门正道标题体', value: '庞门正道标题体' },
-    { label: '优设标题圆', value: '优设标题圆' },
-  ];
+  const { subtitleFonts, animationOptions, motionOptions } = jianyingOptions(settings);
 
   // Tab 4: Paths & keys
   const [importingKeys, setImportingKeys] = useState(false);
@@ -887,7 +867,7 @@ export default function SettingsPage({
                     </span>
                     <span className="rounded bg-slate-100 px-1.5 py-0.5 text-slate-600">
                       运镜 {(p.dynamics_template?.motion?.length
-                        ? p.dynamics_template.motion.map((m) => DYNAMICS_MOTIONS.find((x) => x.value === m)?.label || m)
+                        ? p.dynamics_template.motion.map((m) => motionOptions.find((x) => x.value === m)?.label || m)
                         : p.dynamics_template?.animation?.length
                         ? p.dynamics_template.animation
                         : ['静止']
@@ -1016,14 +996,14 @@ export default function SettingsPage({
                         <option value="none">静止（无动态）</option>
                       </optgroup>
                       <optgroup label="剪映原生动画">
-                        {DYNAMICS_ANIMATIONS.map((a) => (
-                          <option key={a} value={`anim:${a}`}>
-                            {a.replace('_II', ' II')}
+                        {animationOptions.map((a) => (
+                          <option key={a.value} value={`anim:${a.value}`}>
+                            {a.label}
                           </option>
                         ))}
                       </optgroup>
                       <optgroup label="关键帧运镜">
-                        {DYNAMICS_MOTIONS.map((m) => (
+                        {motionOptions.map((m) => (
                           <option key={m.value} value={`motion:${m.value}`}>
                             {m.label}
                           </option>
