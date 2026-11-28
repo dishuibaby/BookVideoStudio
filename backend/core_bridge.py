@@ -34,7 +34,7 @@ def setup_paths() -> None:
 
 setup_paths()
 
-from app.core import Project, Secrets, Shot, Store, atomic_json, digest, now, uid  # noqa: E402
+from app.core import Project, Secrets, Store, atomic_json, digest, now, uid  # noqa: E402
 from app.jobs import Cancelled  # noqa: E402
 from app.prompts import PromptLibrary  # noqa: E402
 from app.providers import (  # noqa: E402
@@ -45,7 +45,7 @@ from app.providers import (  # noqa: E402
     profile_supports_kind,
     retired_profile_reason,
 )
-from project_validation import ProjectDataError, project_issues
+from project_validation import ProjectDataError, decode_project_snapshot, project_issues
 
 logger = logging.getLogger(__name__)
 active_task = ContextVar("studio_task", default=None)
@@ -207,26 +207,7 @@ class StudioStore(Store):
             row = connection.execute("SELECT updated,data FROM projects WHERE id=?", (pid,)).fetchone()
         if not row:
             raise ValueError("项目不存在")
-        raw = json.loads(row["data"])
-        if not isinstance(raw, dict):
-            raise ProjectDataError("项目清单不是对象，无法读取")
-        view = {key: value for key, value in raw.items() if key in Project.__dataclass_fields__}
-        view["id"] = pid
-        warnings = []
-        if "shots" in view and not isinstance(view["shots"], list):
-            view["shots"] = []
-            warnings.append("shots 不是分镜列表")
-        valid = []
-        for index, item in enumerate(view.get("shots", [])):
-            if not isinstance(item, dict):
-                warnings.append(f"shots[{index}] 不是有效镜头")
-                continue
-            valid.append({key: value for key, value in item.items() if key in Shot.__dataclass_fields__})
-        view["shots"] = valid
-        project = Project.from_dict(view)
-        project._structure_warnings = warnings
-        if warnings:
-            project._raw_repair_source = raw
+        project = decode_project_snapshot(json.loads(row["data"]), pid)
         project._stored_update = row["updated"]
         project._stored_snapshot = project.snapshot()
         return project
@@ -251,8 +232,6 @@ class StudioStore(Store):
         self.save(project)
 
     def save(self, project, *, preserve_conflict=True):
-        if warnings := getattr(project, "_structure_warnings", []):
-            raise ProjectDataError("；".join(warnings))
         if issues := project_issues(project):
             raise ProjectDataError("；".join(issues))
         remember_material_inputs(project)

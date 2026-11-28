@@ -1,5 +1,6 @@
 import math
 
+from app.core import Project, Shot
 from app.dynamics import normalize_dynamics
 from app.subtitle_style import validate_subtitle_style
 
@@ -8,12 +9,36 @@ class ProjectDataError(ValueError):
     pass
 
 
+def decode_project_snapshot(raw: object, project_id: str) -> Project:
+    if not isinstance(raw, dict):
+        raise ProjectDataError("项目清单不是对象，无法读取")
+    view = {key: value for key, value in raw.items() if key in Project.__dataclass_fields__}
+    view["id"] = project_id
+    warnings = []
+    shots = view.get("shots", [])
+    if not isinstance(shots, list):
+        warnings.append("shots 不是分镜列表")
+        shots = []
+    valid = []
+    for index, item in enumerate(shots):
+        if not isinstance(item, dict):
+            warnings.append(f"shots[{index}] 不是有效镜头")
+            continue
+        valid.append({key: value for key, value in item.items() if key in Shot.__dataclass_fields__})
+    view["shots"] = valid
+    project = Project.from_dict(view)
+    project._structure_warnings = warnings
+    if warnings:
+        project._raw_repair_source = raw
+    return project
+
+
 def _number(value):
     return type(value) in (int, float) and math.isfinite(value)
 
 
 def project_issues(project):
-    issues = []
+    issues = list(getattr(project, "_structure_warnings", ()))
     for field in ("width", "height", "fps"):
         value = getattr(project, field)
         if type(value) is not int or value <= 0:

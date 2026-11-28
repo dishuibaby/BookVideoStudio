@@ -139,6 +139,37 @@ with TestClient(server.app, base_url="http://127.0.0.1") as client:
         raise AssertionError("工作任务用旧快照覆盖了新提交")
     print("PASS: schema validation, local boundary, optimistic write")
 
+    damaged = create(client, {"title": "有历史扩展字段的项目", "shots": [{"text": "可读镜头"}]})
+    damaged_id = damaged["id"]
+    damaged_route = f"/api/projects/{damaged_id}"
+    stored_project = server.store.load(damaged_id)
+    raw = stored_project.snapshot()
+    raw["previous_version_metadata"] = {"keep_in_backup": True}
+    raw["shots"][0]["previous_mirror_field"] = "历史字段"
+    raw["shots"].append(None)
+    serialized = json.dumps(raw, ensure_ascii=False)
+    with server.store.connect() as connection:
+        connection.execute("UPDATE projects SET data=? WHERE id=?", (serialized, damaged_id))
+
+    detail = client.get(damaged_route).raise_for_status().json()["project"]
+    listed = next(item for item in client.get("/api/projects").raise_for_status().json()["projects"] if item["id"] == damaged_id)
+    warning = "shots[1] 不是有效镜头"
+    assert detail["structure_repair_required"] and detail["data_warning"] == warning
+    assert listed["shot_count"] == len(detail["shots"]) == 1 and listed["export_blockers"] == [warning]
+    aborted = result(client, client.post(damaged_route + "/export", json={"draft_root": str(root / "damaged-export")}), "failed")
+    assert aborted["error"] == warning and not (root / "damaged-export").exists()
+    assert client.put(damaged_route, json={"title": "无意进行修复"}).status_code == 400
+    with server.store.connect() as connection:
+        assert connection.execute("SELECT data FROM projects WHERE id=?", (damaged_id,)).fetchone()["data"] == serialized
+
+    repaired = client.put(damaged_route, json={
+        "updated": detail["updated"], "shots": detail["shots"], "confirm_structure_repair": True,
+    }).raise_for_status().json()["project"]
+    assert not repaired.get("structure_repair_required") and repaired["shots"][0]["text"] == "可读镜头"
+    [backup] = server.store.project_dir(stored_project).glob("project.recovery-*.json")
+    assert json.loads(backup.read_text(encoding="utf-8")) == raw
+    print("PASS: damaged project list and detail agree, export blocks, and explicit repair preserves the original snapshot")
+
     current_speed = client.get(uri).raise_for_status().json()["project"]
     baseline_speed = current_speed["speed"]
     for payload, expected in (

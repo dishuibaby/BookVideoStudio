@@ -25,7 +25,7 @@ from urllib.parse import quote, urlsplit
 import core_bridge as bridge
 import httpx
 from project_copy import import_project_copy
-from project_validation import ProjectDataError, project_issues
+from project_validation import ProjectDataError, decode_project_snapshot, project_issues
 from studio_cover import (
     CoverImageAPI,
     CoverStyle,
@@ -369,7 +369,7 @@ def _project_payload(p: Project) -> dict[str, Any]:
     snap.update(width=w, height=h)
     if invalid_canvas:
         snap["data_warning"] = "项目画布数据有误，请重新选择比例并保存"
-    issues = [*getattr(p, "_structure_warnings", []), *project_issues(p)]
+    issues = project_issues(p)
     if issues:
         snap["data_warning"] = "；".join(issues)
         snap["structure_repair_required"] = bool(getattr(p, "_structure_warnings", []))
@@ -664,23 +664,23 @@ def api_list_projects() -> dict[str, Any]:
         ).fetchall()
     for r in db_rows:
         try:
-            data = json.loads(r["data"] or "{}")
-            if not isinstance(data, dict):
-                data = {}
-        except Exception:
-            data = {}
-        shots = data.get("shots") if isinstance(data.get("shots"), list) else []
-        img_done = sum(1 for s in shots if isinstance(s, dict) and _file_exists(s.get("image")))
-        audio_done = sum(1 for s in shots if isinstance(s, dict) and _file_exists(s.get("audio")))
+            raw = json.loads(r["data"])
+        except (TypeError, ValueError):
+            raw = None
+        data = raw if isinstance(raw, dict) else {}
+        shots = []
+        try:
+            project = decode_project_snapshot(raw, r["id"])
+            shots = project.shots
+            blockers = _draft_blockers(project)
+        except (TypeError, ValueError, AttributeError, KeyError):
+            blockers = ["项目数据格式异常"]
+        img_done = sum(1 for shot in shots if _file_exists(shot.image))
+        audio_done = sum(1 for shot in shots if _file_exists(shot.audio))
         w, h, invalid_canvas = _canvas_dimensions(data)
         ratio_val = str(data.get("ratio") or ("16:9" if w > h else "9:16"))
         title_val = str(data.get("title") or r["title"] or "未命名作品")
         upd_val = str(r["updated"] or data.get("updated") or "")
-        try:
-            project = Project.from_dict(data)
-            blockers = _draft_blockers(project)
-        except (TypeError, ValueError, AttributeError, KeyError):
-            blockers = ["项目数据格式异常"]
         rows.append(
             {
                 "id": r["id"],
@@ -2939,7 +2939,7 @@ async def api_project_export(pid: str, payload: dict[str, Any] = Body(default_fa
         proj = store.load(pid)
         if not draft_root:
             raise ValueError("请先在系统设置中配置剪映草稿根目录")
-        if issues := [*getattr(proj, "_structure_warnings", []), *project_issues(proj)]:
+        if issues := project_issues(proj):
             raise ProjectDataError("；".join(issues))
         if bridge.stale_materials(proj):
             raise ValueError("部分镜头素材对应的输入已变更，请先确认沿用或重新生成")
