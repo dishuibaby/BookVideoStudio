@@ -127,6 +127,7 @@ from app.subtitle_style import (
     SUBTITLE_FONT_OPTIONS,
     layout_subtitles,
     overlay_subtitle,
+    split_caption_text,
 )
 from app.title_results import (
     TITLE_OUTPUT_CONTRACT,
@@ -2682,6 +2683,23 @@ def api_choose_cover(pid: str, payload: dict[str, Any] = Body(...)):
 # ─────────────────────────────────────────────────────────────────────────────
 
 
+def _split_timed_cues(text: str, start_us: int, end_us: int, limit: int, provenance: str) -> list[dict[str, Any]]:
+    parts = split_caption_text(text, limit) or [text]
+    duration = end_us - start_us
+    if duration < len(parts) * 1000:
+        parts = [text]
+    total_chars = sum(map(len, parts))
+    consumed_chars = 0
+    offset = start_us
+    cues = []
+    for index, part in enumerate(parts):
+        consumed_chars += len(part)
+        end = end_us if index == len(parts) - 1 else start_us + round(duration * consumed_chars / total_chars)
+        cues.append({"id": uid(), "start_us": offset, "end_us": end, "text": part, "provenance": provenance})
+        offset = end
+    return cues
+
+
 @app.post("/api/projects/{pid}/audio/tts")
 async def api_project_tts(pid: str, payload: dict[str, Any] = Body(default_factory=dict)) -> dict[str, Any]:
     initial = _load_project_or_404(pid)
@@ -2768,29 +2786,10 @@ async def api_project_tts(pid: str, payload: dict[str, Any] = Body(default_facto
                 audio_path, duration_us, audio_hash = info["path"], info["duration_us"], info["input_hash"]
                 subs = info.get("subtitles") or []
                 if not subs and s.text.strip():
-                    from app.whisper_asr import split_caption_text
-                    parts = split_caption_text(s.text.strip(), max(6, int(proj.subtitle_max_chars or 9)))
                     if duration_us <= 0:
                         raise ValueError("配音时长无效")
-                    if duration_us < len(parts) * 1000:
-                        parts = [s.text.strip()]
-                    total_chars = max(1, sum(len(pt) for pt in parts))
-                    cur_us = 0
-                    consumed_chars = 0
-                    subs = []
-                    for idx_pt, pt in enumerate(parts):
-                        consumed_chars += len(pt)
-                        ed_us = duration_us if idx_pt == len(parts) - 1 else round(duration_us * consumed_chars / total_chars)
-                        subs.append(
-                            {
-                                "id": uid(),
-                                "start_us": cur_us,
-                                "end_us": ed_us,
-                                "text": pt,
-                                "provenance": "tts_auto",
-                            }
-                        )
-                        cur_us = ed_us
+                    limit = max(6, int(proj.subtitle_max_chars or 9))
+                    subs = _split_timed_cues(s.text.strip(), 0, duration_us, limit, "tts_auto")
                 proj.shots[i] = replace(
                     s, audio=audio_path, duration_us=duration_us, subtitles=subs, audio_hash=audio_hash,
                     audio_history=[*s.audio_history, {**info, "source": "tts"}], status="配音已完成",
@@ -4664,8 +4663,6 @@ async def api_tools_subtitle_calibrate(payload: dict[str, Any] = Body(...)) -> d
 
 @app.post("/api/tools/subtitle/resegment")
 def api_subtitle_resegment(payload: dict[str, Any] = Body(...)):
-    from app.subtitle_style import split_caption_text
-
     rows = payload.get("cues")
     if not isinstance(rows, list) or not rows:
         raise HTTPException(status_code=400, detail="没有可重新断句的字幕")
@@ -4691,18 +4688,8 @@ def api_subtitle_resegment(payload: dict[str, Any] = Body(...)):
                 continue
         groups.append((a, b, text))
     cues = []
-    for a, b, text in groups:
-        parts = split_caption_text(text, limit) or [text]
-        if b - a < len(parts) * 1000:
-            parts = [text]
-        offset = a
-        weights = sum(map(len, parts))
-        used = 0
-        for part in parts:
-            used += len(part)
-            end = a + round((b - a) * used / weights)
-            cues.append({"id": uid(), "start_us": offset, "end_us": end, "text": part, "provenance": "resegmented"})
-            offset = end
+    for start_us, end_us, text in groups:
+        cues.extend(_split_timed_cues(text, start_us, end_us, limit, "resegmented"))
     return {"cues": cues}
 
 

@@ -807,6 +807,26 @@ with TestClient(server.app, base_url="http://127.0.0.1") as client:
     assert subtitles[-1]["end_us"] == 100_000
     print("PASS: short TTS fallback stays within its declared duration (local double)")
 
+    start_us = 65_432
+    comparison_cues = client.post("/api/tools/subtitle/resegment", json={
+        "max_chars": max(6, int(short["subtitle_max_chars"] or 9)),
+        "cues": [{"start_us": start_us, "end_us": start_us + 100_000, "text": short["shots"][0]["text"]}],
+    }).raise_for_status().json()["cues"]
+    assert [(cue["start_us"] - start_us, cue["end_us"] - start_us, cue["text"]) for cue in comparison_cues] == [
+        (cue["start_us"], cue["end_us"], cue["text"]) for cue in subtitles
+    ]
+    assert all(cue["provenance"] == "resegmented" for cue in comparison_cues)
+    assert all(cue["provenance"] == "tts_auto" for cue in subtitles)
+
+    punctuation_project = create(client, {"working_text": "！？", "shots": [{"text": "！？"}]})
+    with patch.object(server, "get_tts_profile", lambda *_: {}), patch.object(
+        server.API, "__init__", lambda *a, **k: None
+    ), patch.object(server.API, "synthesize", short_audio):
+        punctuation_job = result(client, client.post(f"/api/projects/{punctuation_project['id']}/audio/tts"))
+    [punctuation_cue] = punctuation_job["result"]["project"]["shots"][0]["subtitles"]
+    assert (punctuation_cue["start_us"], punctuation_cue["end_us"], punctuation_cue["text"]) == (0, 100_000, "！？")
+    print("PASS: estimated timing matches across subtitle routes and keeps punctuation-only cues")
+
     # A rejected render may change status, but must leave all prior media fields intact.
     short_route = f"/api/projects/{short['id']}"
     saved_audio_fields = ("audio", "duration_us", "subtitles", "audio_hash", "audio_history")
