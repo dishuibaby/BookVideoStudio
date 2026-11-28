@@ -91,6 +91,7 @@ def preserve_task_candidate(project, shot_id=None) -> bool:
 
 
 _COMMENT_TEMPLATE_KEY = "comment_guide_templates"
+_COPY_REVIEW_SETTING = "studio_copy_review"
 
 
 def _comment_template_list(read_setting, defaults):
@@ -236,6 +237,18 @@ class StudioStore(Store):
 
     def project_llm_spec(self, project_id: str):
         return self.setting(self._project_llm_setting_key(project_id), "")
+
+    def copy_review(self, project_id: str, text: str) -> dict[str, Any]:
+        review = self.setting(f"{_COPY_REVIEW_SETTING}:{project_id}", {})
+        if isinstance(review, dict) and review.get("hash") == digest(text):
+            return review
+        return {}
+
+    def save_copy_review(self, project: Project, text: str, similarity: float | None) -> None:
+        project._pending_studio_settings = {
+            _COPY_REVIEW_SETTING: {"hash": digest(text), "similarity": similarity, "confirmed": now()},
+        }
+        self.save(project)
 
     def save(self, project, *, preserve_conflict=True):
         if warnings := getattr(project, "_structure_warnings", []):

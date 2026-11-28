@@ -360,8 +360,7 @@ def _project_payload(p: Project) -> dict[str, Any]:
     snap["bgm_options"] = [{"path": str(path), "name": path.name.partition("-")[2] or path.name}
                            for path in bgm_folder.glob("*") if path.is_file() and path.suffix.lower() in BGM_EXTENSIONS
                            and path.resolve().is_relative_to(bgm_folder.resolve())]
-    copy_review = store.setting("studio_copy_review:" + p.id, {})
-    snap["copy_review"] = copy_review if isinstance(copy_review, dict) and copy_review.get("hash") == digest((p.working_text or p.original_text).strip()) else {}
+    snap["copy_review"] = store.copy_review(p.id, _copy_text_for_review(p))
     title_text = _video_title_text(p)
     snap["video_titles_stale"] = bool(title_text and (p.hook_title.strip() or p.person_name.strip())
                                       and p.title_source_hash != digest(title_text))
@@ -1884,28 +1883,31 @@ def api_apply_copy_candidate(pid: str, payload: dict[str, Any] = Body(...)):
     return {"project": _project_payload(project)}
 
 
+def _copy_text_for_review(project: Project, override: Any = None) -> str:
+    return str(override or project.working_text or project.original_text or "").strip()
+
+
 @app.post("/api/projects/{pid}/copy/confirm")
 def api_confirm_copy(pid: str, payload: dict[str, Any] = Body(...)):
     project = _load_project_or_404(pid)
     if payload.get("updated") != project.updated:
         raise bridge.ProjectConflict()
-    text = (project.working_text or project.original_text).strip()
+    text = _copy_text_for_review(project)
     if not text:
         raise HTTPException(status_code=400, detail="请先填写口播文案")
     similarity = payload.get("similarity")
     if similarity is not None and (type(similarity) not in (float, int) or not 0 <= similarity <= 100):
         raise HTTPException(status_code=400, detail="相似度须为 0 至 100 的百分数")
-    project._pending_studio_settings = {"studio_copy_review": {"hash": digest(text), "similarity": similarity, "confirmed": now()}}
-    store.save(project)
+    store.save_copy_review(project, text, similarity)
     return {"project": _project_payload(project)}
 
 
 @app.post("/api/projects/{pid}/split")
 async def api_project_split(pid: str, payload: dict[str, Any] = Body(default_factory=dict)) -> dict[str, Any]:
     initial = _load_project_or_404(pid)
-    requested = str(payload.get("text") or initial.working_text or initial.original_text or "").strip()
-    confirmed = store.setting("studio_copy_review:" + pid, {})
-    if requested and (not isinstance(confirmed, dict) or confirmed.get("hash") != digest(requested)):
+    initial_text = _copy_text_for_review(initial)
+    requested = _copy_text_for_review(initial, payload.get("text"))
+    if requested and not store.copy_review(pid, requested):
         raise HTTPException(status_code=409, detail="请先确认当前口播稿，再开始拆分分镜")
     mode = str(payload.get("mode") or "ai").strip()
     raw_min = payload.get("min_shots")
@@ -1918,10 +1920,8 @@ async def api_project_split(pid: str, payload: dict[str, Any] = Body(default_fac
     async def work(token, update):
         proj = _load_project_or_404(pid)
         replacing = bool(proj.shots)
-        text = str(payload.get("text") or proj.working_text or proj.original_text or "").strip()
-        confirmed = store.setting("studio_copy_review:" + pid, {})
-        current = (proj.working_text or proj.original_text).strip()
-        if current != (initial.working_text or initial.original_text).strip() or not isinstance(confirmed, dict) or confirmed.get("hash") != digest(text):
+        text = _copy_text_for_review(proj, payload.get("text"))
+        if _copy_text_for_review(proj) != initial_text or not store.copy_review(pid, text):
             raise ValueError("口播稿已修改，请确认后重新提交拆分")
         if not text:
             raise ValueError("请先输入文案后再分镜")

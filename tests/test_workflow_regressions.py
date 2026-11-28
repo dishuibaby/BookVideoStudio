@@ -613,8 +613,34 @@ with TestClient(server.app, base_url="http://127.0.0.1") as client:
     old_id = applied["shots"][0]["id"]
     assert client.post(uri + "/shots/split", json={"mode": "paragraph"}).status_code == 409
     changed = client.put(uri, json={"working_text": "分镜候选文案。"}).raise_for_status().json()["project"]
-    client.post(uri + "/copy/confirm", json={"updated": changed["updated"], "similarity": 42}).raise_for_status()
-    planned = result(client, client.post(uri + "/shots/split", json={"mode": "paragraph", "text": "分镜候选文案。"}))
+    confirmation_key = "studio_copy_review:" + project["id"]
+    server.store.set_setting(confirmation_key, ["历史异常记录"])
+    assert client.get(uri).raise_for_status().json()["project"]["copy_review"] == {}
+    assert client.post(uri + "/shots/split", json={"mode": "paragraph"}).status_code == 409
+    confirmed = client.post(uri + "/copy/confirm", json={"updated": changed["updated"], "similarity": 42}).raise_for_status().json()["project"]
+    review = server.store.setting(confirmation_key)
+    assert review == confirmed["copy_review"] and review["similarity"] == 42 and review["confirmed"]
+    assert client.post(uri + "/shots/split", json={"mode": "paragraph", "text": "未经确认的稿件"}).status_code == 409
+
+    submit_split = server.tasks.submit
+
+    def submit_with_copy_edit(kind, work, **options):
+        async def edit_and_run(token, update):
+            latest = server.store.load(project["id"])
+            latest.working_text = "在拆镜启动前保存的稿件"
+            server.store.save(latest)
+            return await work(token, update)
+
+        return submit_split(kind, edit_and_run, **options)
+
+    with patch.object(server.tasks, "submit", side_effect=submit_with_copy_edit):
+        failed = result(client, client.post(uri + "/shots/split", json={"mode": "paragraph"}), "failed")
+    assert "口播稿已修改" in failed["error"]
+    assert client.get(uri).raise_for_status().json()["project"]["copy_review"] == {}
+
+    restored = client.put(uri, json={"working_text": "分镜候选文案。"}).raise_for_status().json()["project"]
+    assert restored["copy_review"] == review
+    planned = result(client, client.post(uri + "/shots/split", json={"mode": "paragraph", "text": "  分镜候选文案。  "}))
     assert client.get(uri).json()["project"]["shots"][0]["id"] == old_id
     current = client.post(uri + "/shots/apply-split", json={"task_id": planned["id"]}).raise_for_status().json()["project"]
     assert current["shots"][0]["id"] != old_id
