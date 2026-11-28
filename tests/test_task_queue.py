@@ -159,8 +159,33 @@ async def verify_terminal_record_retry():
     print("PASS: a transient task-journal lock is retried and the complete result survives restart")
 
 
+def verify_legacy_task_recovery():
+    from app.core import now, uid
+
+    history = root / "legacy-recovery-journal"
+    fixtures = {}
+    for status in (["broken-status"], "PENDING", "pending", "queued", "RUNNING", "cancelling", "SUCCESS"):
+        record = {"id": uid(), "status": status, "created": now(), "message": "historical record"}
+        fixtures[record["id"]] = record
+        core_bridge.atomic_json(history / f"{record['id']}.json", record)
+
+    tasks = TaskManager(history)
+    tasks.recover()
+    restored = TaskManager(history)
+    for task_id, previous in fixtures.items():
+        record = restored.get(task_id)
+        if previous["status"] == ["broken-status"] or previous["status"] == "SUCCESS":
+            assert record == previous
+        else:
+            assert record["status"] == "interrupted"
+            assert record["created"] == previous["created"]
+            assert "手动重试" in record["message"]
+    print("PASS: legacy active tasks recover without losing terminal or malformed journal records")
+
+
 if __name__ == "__main__":
     asyncio.run(verify_queue_contract())
     asyncio.run(verify_failed_exception_formatting())
     asyncio.run(verify_serializable_task_results())
     asyncio.run(verify_terminal_record_retry())
+    verify_legacy_task_recovery()

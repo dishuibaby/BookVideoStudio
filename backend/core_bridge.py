@@ -695,6 +695,7 @@ class CancelToken:
 
 EXECUTING_TASK_STATUSES = frozenset({"running", "cancelling"})
 ACTIVE_TASK_STATUSES = EXECUTING_TASK_STATUSES | {"queued"}
+RECOVERABLE_TASK_STATUSES = ACTIVE_TASK_STATUSES | {"pending"}
 
 
 class TaskManager:
@@ -735,7 +736,10 @@ class TaskManager:
     def recover(self) -> None:
         for path in self._journal_dir.glob("*.json"):
             record = self._read_record(path.stem)
-            if record and record.get("status") in ACTIVE_TASK_STATUSES:
+            if record is None:
+                continue
+            status = record.get("status")
+            if isinstance(status, str) and status.lower() in RECOVERABLE_TASK_STATUSES:
                 record.update(status="interrupted", message="工作台已重启，请核对结果后手动重试", updated=now())
                 self._persist_progress(record)
 
