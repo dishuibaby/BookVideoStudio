@@ -444,6 +444,7 @@ with TestClient(server.app, base_url="http://127.0.0.1") as client:
     assert [(c["start_us"], c["end_us"]) for c in aligned["shots"][0]["subtitles"]] == [(1_500_000, 2_000_000)]
     assert [(c["start_us"], c["end_us"]) for c in aligned["shots"][1]["subtitles"]] == [(0, 500_000), (1_000_000, 2_000_000)]
     assert aligned["shots"][2]["subtitles"] == []
+    assert aligned["working_text"] == "\n".join(row["text"] for row in cue_rows)
     response = client.post("/api/tools/subtitle/match-project", data={"project_id": timeline["id"], "cues": json.dumps([{ "text": "超时", "start_us": 5_000_000, "end_us": 7_000_000}])})
     assert response.status_code == 400
     assert client.get(f"/api/projects/{timeline['id']}").json()["project"]["updated"] == aligned["updated"]
@@ -517,6 +518,35 @@ with TestClient(server.app, base_url="http://127.0.0.1") as client:
     assert matched_task["phases"] == ["match", "write"]
     assert matched_task["result"]["project"]["shots"][0]["subtitles"][0]["text"] == "后台匹配字幕"
     print("PASS: audio import and subtitle matching expose real processing and write phases")
+
+    merge_started = threading.Event()
+    finish_merge = threading.Event()
+    align_audio = server.apply_alignment_plan_to_project
+
+    def wait_for_storyboard_edit(*args, **kwargs):
+        merge_started.set()
+        assert finish_merge.wait(5)
+        return align_audio(*args, **kwargs)
+
+    with patch.object(server, "apply_alignment_plan_to_project", wait_for_storyboard_edit):
+        with sample_wav.open("rb") as audio:
+            queued = client.post("/api/tools/subtitle/match-project", files={"file": ("sample.wav", audio, "audio/wav")}, data={
+                "project_id": matched["id"], "background": "true",
+                "cues": json.dumps([{"start_us": 0, "end_us": 200_000, "text": "并发匹配"}]),
+            })
+        assert merge_started.wait(5)
+        try:
+            marker_edit = server.store.load(matched["id"])
+            marker_edit.storyboard_mode = "economy_paragraph"
+            marker_edit.storyboard_text_hash = server.digest("更新过的分镜标记")
+            server.store.save(marker_edit)
+        finally:
+            finish_merge.set()
+        merged = result(client, queued)["result"]["project"]
+    assert merged["storyboard_mode"] == marker_edit.storyboard_mode
+    assert merged["storyboard_text_hash"] == marker_edit.storyboard_text_hash
+    assert merged["shots"][0]["audio_source"] == "whisper_local"
+    print("PASS: matching audio merges cues without overwriting an unrelated storyboard update")
 
     # Both old and new alignment routes must reject invalid plans before slicing.
     before = server.store.load(matched["id"]).updated

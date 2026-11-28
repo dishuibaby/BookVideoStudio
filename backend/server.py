@@ -3198,6 +3198,27 @@ def api_whisper_align_preview(payload: dict[str, Any] = Body(...)) -> dict[str, 
     return {"create_new": create_new, "plan": plan}
 
 
+_RECORDING_TEXT_FIELDS = ("original_text", "working_text", "storyboard_text_hash", "storyboard_mode")
+
+
+def _recording_text_snapshot(project: Project) -> dict[str, str]:
+    return {field: getattr(project, field) for field in _RECORDING_TEXT_FIELDS}
+
+
+def _merge_recording_result(
+    latest: Project, prepared: Project, original_shots: list[Shot], original_text: dict[str, str]
+) -> None:
+    if original_shots:
+        for target, source, baseline in zip(latest.shots, prepared.shots, original_shots):
+            _copy_shot_result(target, source, baseline, AUDIO_RESULT_FIELDS)
+    else:
+        latest.shots = prepared.shots
+    for field, previous in original_text.items():
+        value = getattr(prepared, field)
+        if value != previous:
+            setattr(latest, field, value)
+
+
 def _alignment_input(project):
     return digest([
         project.original_text, project.working_text,
@@ -3264,6 +3285,7 @@ async def _submit_alignment(payload, preview_input=None):
 
         check_input(proj)
         original = copy.deepcopy(proj.shots)
+        original_text = _recording_text_snapshot(proj)
 
         step_cb = _alignment_step_progress(update, len(plan))
 
@@ -3283,13 +3305,7 @@ async def _submit_alignment(payload, preview_input=None):
 
         def apply(latest):
             check_input(latest)
-            if original:
-                for target, source, baseline in zip(latest.shots, proj.shots, original):
-                    _copy_shot_result(target, source, baseline, AUDIO_RESULT_FIELDS)
-            else:
-                latest.shots = proj.shots
-                for field in ("original_text", "working_text", "storyboard_text_hash", "storyboard_mode"):
-                    setattr(latest, field, getattr(proj, field))
+            _merge_recording_result(latest, proj, original, original_text)
 
         update(f"已切分 {applied} 镜，正在写入音频和字幕", phase="write", work=(applied, len(plan), "镜"))
         try:
@@ -4750,6 +4766,7 @@ async def api_tools_subtitle_match_project(
         if _alignment_input(proj) != expected_input:
             raise HTTPException(status_code=409, detail="分镜或配音已变化，请重新匹配字幕")
         original = copy.deepcopy(proj.shots)
+        original_text = _recording_text_snapshot(proj)
         token.check()
         if saved_path is not None:
             update("正在读取音频和字幕时长", phase="audio_process")
@@ -4815,13 +4832,7 @@ async def api_tools_subtitle_match_project(
         def apply(latest):
             if _alignment_input(latest) != expected_input:
                 raise HTTPException(status_code=409, detail="分镜或配音已变化，请重新匹配字幕")
-            if latest.shots:
-                for target, source, baseline in zip(latest.shots, proj.shots, original):
-                    _copy_shot_result(target, source, baseline, AUDIO_RESULT_FIELDS)
-            else:
-                latest.shots = proj.shots
-            for field in ("original_text", "working_text", "storyboard_text_hash", "storyboard_mode"):
-                setattr(latest, field, getattr(proj, field))
+            _merge_recording_result(latest, proj, original, original_text)
 
         saved = _save_scoped_result(project_id, apply)
         update("字幕已写入分镜", phase="write")
