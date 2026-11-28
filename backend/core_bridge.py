@@ -45,7 +45,7 @@ from app.providers import (  # noqa: E402
     profile_supports_kind,
     retired_profile_reason,
 )
-from project_validation import ProjectDataError, decode_project_snapshot, project_issues
+from project_validation import decode_project_snapshot, require_valid_project
 
 logger = logging.getLogger(__name__)
 active_task = ContextVar("studio_task", default=None)
@@ -232,8 +232,7 @@ class StudioStore(Store):
         self.save(project)
 
     def save(self, project, *, preserve_conflict=True):
-        if issues := project_issues(project):
-            raise ProjectDataError("；".join(issues))
+        require_valid_project(project)
         remember_material_inputs(project)
         prior = getattr(project, "_stored_update", None)
         with self.connect() as connection:

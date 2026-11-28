@@ -700,6 +700,7 @@ with TestClient(server.app, base_url="http://127.0.0.1") as client:
     for manifest_data, missing in (
         (broken_copy, "missing-narration.wav"),
         ({**broken_copy, "shots": broken_copy["shots"][:1], "bgm": "missing-bgm.wav"}, "missing-bgm.wav"),
+        ({**broken_copy, "shots": broken_copy["shots"][:1], "width": -1}, "width 必须是正整数"),
     ):
         source_manifest.write_text(json.dumps(manifest_data, ensure_ascii=False), encoding="utf-8")
         refused = client.post("/api/projects/import-copy", json={"project_path": str(incomplete)})
@@ -707,6 +708,20 @@ with TestClient(server.app, base_url="http://127.0.0.1") as client:
         assert {path.name for path in (server.store.root / "projects").iterdir()} == project_folders
         assert set(incomplete.iterdir()) == {source_image, source_manifest}
         assert json.loads(source_manifest.read_text(encoding="utf-8")) == manifest_data
+
+    history_copy = {**broken_copy, "shots": [{
+        **broken_copy["shots"][0], "image_history": [None, {"path": "missing-old-image.png"}, {
+            "path": source_image.name, "source": "legacy", "metadata": {"kept": True},
+        }],
+    }]}
+    source_manifest.write_text(json.dumps(history_copy, ensure_ascii=False), encoding="utf-8")
+    imported_history = client.post("/api/projects/import-copy", json={"project_path": str(incomplete)})
+    [copied_shot] = imported_history.raise_for_status().json()["project"]["shots"]
+    [copied_entry] = copied_shot["image_history"]
+    assert copied_entry["path"] == copied_shot["image"] and copied_entry["source"] == "legacy"
+    assert copied_entry["metadata"] == {"kept": True} and copied_entry["studio_input_hash"]
+    assert Path(copied_shot["image"]).read_bytes() == source_image.read_bytes()
+    assert json.loads(source_manifest.read_text(encoding="utf-8")) == history_copy
     export = result(client, client.post(uri + "/export/jianying", json={"draft_root": str(root / "drafts")}))
     latest = client.get(uri).raise_for_status().json()["project"]["latest_export"]
     assert latest == {"path": export["result"]["export_path"], "exists": True, "stale": False}

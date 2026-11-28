@@ -33,6 +33,11 @@ def decode_project_snapshot(raw: object, project_id: str) -> Project:
     return project
 
 
+def require_valid_project(project: Project) -> None:
+    if issues := project_issues(project):
+        raise ProjectDataError("；".join(issues))
+
+
 def _number(value):
     return type(value) in (int, float) and math.isfinite(value)
 

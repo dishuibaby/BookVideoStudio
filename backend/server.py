@@ -25,7 +25,7 @@ from urllib.parse import quote, urlsplit
 import core_bridge as bridge
 import httpx
 from project_copy import import_project_copy
-from project_validation import ProjectDataError, decode_project_snapshot, project_issues
+from project_validation import ProjectDataError, decode_project_snapshot, project_issues, require_valid_project
 from studio_cover import (
     CoverImageAPI,
     CoverStyle,
@@ -2939,8 +2939,7 @@ async def api_project_export(pid: str, payload: dict[str, Any] = Body(default_fa
         proj = store.load(pid)
         if not draft_root:
             raise ValueError("请先在系统设置中配置剪映草稿根目录")
-        if issues := project_issues(proj):
-            raise ProjectDataError("；".join(issues))
+        require_valid_project(proj)
         if bridge.stale_materials(proj):
             raise ValueError("部分镜头素材对应的输入已变更，请先确认沿用或重新生成")
         cover, export_hash = _studio_draft_inputs(proj, _cover_state(proj))
