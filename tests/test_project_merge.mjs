@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mergeProjectEdit, applyProjectValue, rebaseProjectEdit, resolveProjectEdit, saveProjectOnce, updateProjectLocal } from '../frontend/src/projectMerge.js';
+import { mergeProjectEdit, applyProjectValue, isCurrentProjectSnapshot, rebaseProjectEdit, resolveProjectEdit, saveProjectOnce, updateProjectLocal } from '../frontend/src/projectMerge.js';
 
 const original = { title: 'old', book_name: 'existing', shots: [{ id: 's1', text: 'old narration', image: 'old.png' }] };
 const editor = { ...original, title: 'my title', book_name: 'my book', shots: [{ ...original.shots[0], text: 'my narration' }] };
@@ -66,6 +66,11 @@ const resolved = rebaseProjectEdit(stillPending, converged);
 assert.deepEqual(resolved.conflicts, []);
 assert.equal(resolved.local, converged);
 assert.equal(rebaseProjectEdit(resolved, pending.base), resolved);
+assert.equal(rebaseProjectEdit(resolved, { id: converged.id }), resolved);
+assert.equal(rebaseProjectEdit(resolved, { ...converged, id: 'other-project' }), resolved);
+assert.equal(isCurrentProjectSnapshot(converged, stillPending.base), true);
+assert.equal(isCurrentProjectSnapshot(stillPending.base, converged), false);
+assert.equal(isCurrentProjectSnapshot(null, null), false);
 console.log('PASS: conflicts remain active only while local and remote values differ');
 
 

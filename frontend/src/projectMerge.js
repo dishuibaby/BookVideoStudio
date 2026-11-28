@@ -65,8 +65,13 @@ export function saveProjectOnce(pending, snapshot, submit) {
   return request;
 }
 
+export function isCurrentProjectSnapshot(fresh, current) {
+  return Boolean(fresh?.id && fresh.id === current?.id && typeof fresh.updated === 'string'
+    && fresh.updated && !(fresh.updated < current.updated));
+}
+
 export function rebaseProjectEdit(state, fresh, sent = null) {
-  if (fresh?.id !== state.base?.id || fresh?.updated < state.base?.updated) return state;
+  if (!isCurrentProjectSnapshot(fresh, state.base)) return state;
   if (!sent && fresh?.updated === state.base?.updated) return state;
   const merged = mergeProjectEdit(sent || state.base, state.local, fresh);
   const previous = sent ? [] : state.conflicts.map((item) => ({

@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   CheckCircle2,
@@ -24,6 +24,7 @@ import {
 } from 'lucide-react';
 import { api, pollTask, mediaUrl } from './api';
 import { providerModelOptions } from './providerModels';
+import { isCurrentProjectSnapshot } from './projectMerge';
 import { Toast } from './components/UiKit';
 import { getTaskOutcome, isActiveTaskListStatus } from './taskStatus';
 import HomePage from './pages/HomePage';
@@ -179,6 +180,7 @@ export default function App() {
   const [projects, setProjects] = useState([]);
   const [projectsLoading, setProjectsLoading] = useState(false);
   const [activeProject, setActiveProject] = useState(null);
+  const projectNavigation = useRef(0);
   const [projectDirty, setProjectDirty] = useState(false);
 
   const [settings, setSettings] = useState(null);
@@ -327,18 +329,28 @@ export default function App() {
   const artStyles = useMemo(() => stylesList, [stylesList]);
   const allPromptsAndStyles = useMemo(() => [...prompts, ...stylesList], [prompts, stylesList]);
 
+  const showProject = (project, request) => {
+    if (request !== projectNavigation.current || !project?.id) return;
+    setActiveProject((current) => {
+      if (current?.id !== project.id) return project;
+      return isCurrentProjectSnapshot(project, current) ? project : current;
+    });
+    setNav('studio');
+  };
+
   const handleOpenProject = async (projectId) => {
+    const request = ++projectNavigation.current;
     try {
       const res = await api.get(`/api/projects/${projectId}`);
-      setActiveProject(res?.project || res);
-      setNav('studio');
+      showProject(res?.project || res, request);
     } catch (err) {
-      notify(err.message || '打开项目失败', 'error');
+      if (request === projectNavigation.current) notify(err.message || '打开项目失败', 'error');
     }
   };
 
   const handleCreateProject = async () => {
     if (!mayLeaveStudio()) return;
+    const request = ++projectNavigation.current;
     try {
       const res = await api.post('/api/projects', {
         title: `新图书项目 ${new Date().toLocaleDateString('zh-CN')}`,
@@ -348,8 +360,7 @@ export default function App() {
         resolution: '2K',
       });
       await loadProjects();
-      setActiveProject(res?.project || res);
-      setNav('studio');
+      showProject(res?.project || res, request);
       notify('已创建新项目', 'success');
     } catch (err) {
       notify(err.message || '创建项目失败', 'error');
@@ -359,11 +370,11 @@ export default function App() {
   const handleImportProjectCopy = async () => {
     const path = window.prompt('填写旧项目目录或其中的 project.json 路径。素材将复制到新版。');
     if (!path?.trim()) return;
+    const request = ++projectNavigation.current;
     try {
       const result = await api.post('/api/projects/import-copy', { project_path: path.trim() });
       await loadProjects();
-      setActiveProject(result.project);
-      setNav('studio');
+      showProject(result.project, request);
       notify('已导入项目副本', 'success');
     } catch (err) {
       notify(err.message || '导入项目副本失败', 'error');
@@ -384,6 +395,7 @@ export default function App() {
   };
 
   const handleMatchSubtitlesToProject = async (projectId, cues, file, { onTask, onUploadProgress } = {}) => {
+    const request = ++projectNavigation.current;
     try {
       const form = new FormData();
       form.append('project_id', projectId);
@@ -393,7 +405,7 @@ export default function App() {
       const response = await api.post('/api/tools/subtitle/match-project', form, { onUploadProgress: file ? onUploadProgress : undefined });
       if (response.task) onTask?.(response.task);
       if (response.task_id) await pollTask(response.task_id, onTask);
-      await handleOpenProject(projectId);
+      if (request === projectNavigation.current) await handleOpenProject(projectId);
       notify('字幕已匹配到当前项目', 'success');
       return response;
     } catch (err) {
@@ -403,6 +415,7 @@ export default function App() {
   };
 
   const handleCreateProjectFromSubtitles = async (cues, name) => {
+    const request = ++projectNavigation.current;
     try {
       const text = cues.map((c) => c.text).join('');
       const created = await api.post('/api/projects', {
@@ -427,8 +440,7 @@ export default function App() {
         }
       }
       await loadProjects();
-      setActiveProject(proj);
-      setNav('studio');
+      showProject(proj, request);
       notify('已根据字幕创建新项目并自动分段', 'success');
     } catch (err) {
       notify(err.message || '创建项目失败', 'error');
@@ -467,7 +479,9 @@ export default function App() {
                 key={item.id}
                 type="button"
                 onClick={() => {
-                  if (item.id !== nav && mayLeaveStudio()) setNav(item.id);
+                  if (item.id === nav || !mayLeaveStudio()) return;
+                  projectNavigation.current += 1;
+                  setNav(item.id);
                 }}
                 title={item.label}
                 className={`flex w-full items-center rounded-xl border transition ${
@@ -848,7 +862,7 @@ export default function App() {
             project={activeProject}
             onDirtyChange={setProjectDirty}
             onProjectUpdated={(updated) => {
-              setActiveProject((current) => current?.id === updated?.id && !(updated.updated < current.updated) ? updated : current);
+              setActiveProject((current) => isCurrentProjectSnapshot(updated, current) ? updated : current);
               loadProjects();
             }}
             settings={settings}
