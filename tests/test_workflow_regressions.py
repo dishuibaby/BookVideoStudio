@@ -1905,20 +1905,40 @@ with TestClient(server.app, base_url="http://127.0.0.1") as client:
         queued = client.post(route + "/cover/generate", json={"main_title": "封面并发候选", "ratio": "9:16"})
         assert invoked.wait(5)
         edit = client.put(route, json={"book_name": "等待封面时修改", "updated": restored["updated"]}).raise_for_status().json()["project"]
-        release.set()
-        job = result(client, queued, "failed")
+        cover_task_id = queued.json()["task_id"]
+        write_json = server.bridge.atomic_json
+
+        def fail_after_candidate_saved(path, record):
+            if path.parent == journal_dir and path.stem == cover_task_id and record.get("unadopted"):
+                raise OSError("fixture task journal failed after cover candidate was saved")
+            write_json(path, record)
+
+        with patch.object(server.bridge, "atomic_json", side_effect=fail_after_candidate_saved):
+            release.set()
+            job = result(client, queued, "failed")
         assert job["unadopted"]
+    recovered = server.bridge.TaskManager(journal_dir)
+    recovered.recover()
+    recovered_task = recovered.get(cover_task_id)
+    assert recovered_task["status"] == "interrupted" and not recovered_task.get("unadopted")
     candidate_file = server.store.root / "studio-candidates" / f"{job['id']}.json"
     journal_entry = json.loads(candidate_file.read_text(encoding="utf-8"))
     candidate_state = journal_entry["settings"]["studio_cover"]
     candidate_state["history"][:0] = [None, {"id": candidate_state["active"], "path": False}]
     server.atomic_json(candidate_file, journal_entry)
     candidate_reads.clear()
-    with patch.object(Path, "read_text", read_with_candidate_count):
-        options = client.get(route + "/unadopted-media").raise_for_status().json()["items"]
-    [cover_option] = [entry for entry in options if entry["kind"] == "cover"]
-    assert candidate_reads.count(cover_option["task_id"]) == 1, candidate_reads
-    latest = client.post(route + "/unadopted-media", json={**cover_option, "updated": edit["updated"]}).raise_for_status().json()["project"]
+    with patch.object(server, "tasks", recovered):
+        with patch.object(Path, "read_text", read_with_candidate_count):
+            options = client.get(route + "/unadopted-media").raise_for_status().json()["items"]
+        [cover_option] = [entry for entry in options if entry["kind"] == "cover"]
+        assert candidate_reads.count(cover_option["task_id"]) == 1, candidate_reads
+        adoption = {**cover_option, "updated": edit["updated"]}
+        unrelated = {**journal_entry, "candidate": {**journal_entry["candidate"], "id": server.uid()}}
+        server.atomic_json(candidate_file, unrelated)
+        assert client.get(route + "/unadopted-media").raise_for_status().json()["items"] == []
+        assert client.post(route + "/unadopted-media", json=adoption).status_code == 404
+        server.atomic_json(candidate_file, journal_entry)
+        latest = client.post(route + "/unadopted-media", json=adoption).raise_for_status().json()["project"]
     assert latest["cover_image"] == cover_option["path"] and latest["book_name"] == "等待封面时修改"
     print("PASS: concurrent cover result retained and explicitly adopted without replacing edits")
 

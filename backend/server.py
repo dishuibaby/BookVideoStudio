@@ -4021,17 +4021,13 @@ async def api_cancel_task(tid: str) -> dict[str, Any]:
     return {**rec, "task": rec}
 
 
-def _candidate_shot_media(project: Project, data: dict):
-    raw_project = data.get("candidate")
-    raw_before = data.get("before", {})
-    if not isinstance(raw_project, dict) or not isinstance(raw_before, dict):
+def _candidate_shot_media(project: Project, raw_project: dict, raw_before: Any):
+    if not isinstance(raw_before, dict):
         return []
     try:
         candidate = Project.from_dict(raw_project)
         before = {item["id"]: item for item in raw_before.get("shots", [])}
     except (OSError, ValueError, TypeError, KeyError):
-        return []
-    if candidate.id != project.id:
         return []
     folder = store.project_dir(project).resolve()
     current = {shot.id: shot for shot in project.shots}
@@ -4067,13 +4063,16 @@ def _candidate_cover(project: Project, data: dict):
 
 
 def _task_candidates(project: Project, task: dict | None):
-    if not task or task.get("project_id") != project.id or not task.get("unadopted"):
+    if not task or task.get("project_id") != project.id:
         return {}
     data = store.read_task_candidate(task["id"])
+    raw_project = data.get("candidate")
+    if not isinstance(raw_project, dict) or raw_project.get("id") != project.id:
+        return {}
     candidates = {}
     if task.get("type") == "cover_generate" and (cover := _candidate_cover(project, data)):
         candidates["cover", "", cover["path"]] = cover
-    for shot, kind, path in _candidate_shot_media(project, data):
+    for shot, kind, path in _candidate_shot_media(project, raw_project, data.get("before", {})):
         candidates[kind, shot.id, path] = shot
     return candidates
 
@@ -4083,7 +4082,7 @@ def api_unadopted_media(pid: str):
     project = _load_project_or_404(pid)
     entries = []
     candidates = (tasks.get(task_id) for task_id in store.candidate_task_ids())
-    project_tasks = (task for task in candidates if task and task.get("project_id") == pid and task.get("unadopted"))
+    project_tasks = (task for task in candidates if task and task.get("project_id") == pid)
     for task in sorted(project_tasks, key=lambda item: item["created"], reverse=True):
         for (kind, shot_id, path), source in _task_candidates(project, task).items():
             text = source.get("config", {}).get("main_title", "封面") if kind == "cover" else source.text
