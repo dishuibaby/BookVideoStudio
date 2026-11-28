@@ -745,6 +745,24 @@ with TestClient(server.app, base_url="http://127.0.0.1") as client:
     }).raise_for_status().json()["profile"]
     assert provider["declared_models"]["unclassified"] == []
     prepared = client.put(route, json={"image_model": provider["id"] + "::cover-mock"}).raise_for_status().json()["project"]
+    cover_profile = server.get_profile_by_id(provider["id"])
+    cover_without_text = {**cover_profile, "model_capabilities": {"cover-mock": ["image"], "unclassified": []}}
+    preview_uri = route + "/cover/prompt-preview"
+    with patch.object(server.bridge, "list_profiles", side_effect=[[cover_profile], [cover_without_text]]) as read:
+        client.post(preview_uri, json={"main_title": "配置快照"}).raise_for_status()
+        assert read.call_count == 1
+    with patch.object(server.bridge, "list_profiles", return_value=[cover_without_text, cover_profile]) as read:
+        blocked = client.post(preview_uri, json={"main_title": "能力已关闭"})
+        assert blocked.status_code == 400 and "未声明带字封面能力" in blocked.json()["detail"]
+        assert read.call_count == 1
+    automatic = create(client, {"title": "默认封面模型"})
+    auto_preview = f"/api/projects/{automatic['id']}/cover/prompt-preview"
+    second_cover = {**cover_profile, "id": "second-cover"}
+    with patch.object(server.bridge, "list_profiles", return_value=[cover_without_text, second_cover]) as read:
+        blocked = client.post(auto_preview, json={})
+        assert blocked.status_code == 400 and "未声明带字封面能力" in blocked.json()["detail"]
+        assert read.call_count == 1
+    print("PASS: cover model and text capability use one provider snapshot")
     calls = []
 
     async def cover_transport(_api, method, endpoint, **kwargs):

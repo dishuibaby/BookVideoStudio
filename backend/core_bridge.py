@@ -315,34 +315,48 @@ def get_profile_by_id(pid: str, expected_kind: str | None = None) -> dict[str, A
     raise ValueError("API 配置不存在，请在系统设置中重新选择")
 
 
+_ModelSelection = tuple[dict[str, Any], list[str]]
+
+
 def get_profile(kind: str) -> dict[str, Any]:
+    return resolve_model(kind)
+
+
+def _default_model_selection(kind: str) -> _ModelSelection:
     active_id = str(store.setting("active_" + kind, "") or "").strip()
     if active_id:
         model_key = "audio_model" if kind == "tts" else kind + "_model"
         model = str(store.setting(model_key, "") or "").strip()
-        return resolve_model(kind, f"{active_id.partition('::')[0]}::{model}" if model else active_id)
-    profile = first_available_profile(kind, list_profiles())
-    if profile is None:
+        spec = f"{active_id.partition('::')[0]}::{model}" if model else active_id
+        return _resolve_model_selection(kind, spec)
+    selection = first_available_model(kind, list_profiles())
+    if selection is None:
         raise ValueError(f"未找到可用的 {kind} 配置，请先在系统设置中配置")
-    return profile
+    return selection
 
 
-def first_available_profile(kind: str, profiles: list[dict[str, Any]]) -> dict[str, Any] | None:
+def first_available_model(kind: str, profiles: list[dict[str, Any]]) -> _ModelSelection | None:
     for raw in profiles:
         if not profile_supports_kind(raw, kind):
             continue
-        choices = [model for model, kinds in declared_models(raw).items() if kind in kinds]
+        declared = declared_models(raw)
+        choices = [model for model, kinds in declared.items() if kind in kinds]
         if choices:
             profile = profile_for_kind(raw, kind)
             if profile.get("model") not in choices:
                 profile["model"] = choices[0]
-            return profile
+            return profile, declared[profile["model"]]
     return None
 
 
 def resolve_model(kind: str, spec: str = "") -> dict[str, Any]:
+    profile, _ = _resolve_model_selection(kind, spec)
+    return profile
+
+
+def _resolve_model_selection(kind: str, spec: str) -> _ModelSelection:
     if not spec:
-        return get_profile(kind)
+        return _default_model_selection(kind)
     pid, _, model = spec.partition("::")
     raw = get_profile_by_id(pid.strip())
     profile = _profile_for_required_kind(raw, "llm" if kind == "vision" else kind)
@@ -350,9 +364,10 @@ def resolve_model(kind: str, spec: str = "") -> dict[str, Any]:
         raise ValueError("所选供应商已停用，请重新选择")
     if model.strip():
         profile["model"] = model.strip()
-    if kind not in declared_models(raw).get(profile.get("model", ""), []):
+    capabilities = declared_models(raw).get(profile.get("model", ""), [])
+    if kind not in capabilities:
         raise ValueError("此模型未启用对应能力，请在供应商设置中确认用途")
-    return profile
+    return profile, capabilities
 
 
 def declared_models(profile):
@@ -381,8 +396,12 @@ def declared_models(profile):
     return result
 
 
-def get_image_profile(project: Project | None = None) -> dict[str, Any]:
-    return resolve_model("image", str(project.image_profile_id or "") if project else "")
+def get_image_profile(project: Project | None = None, *, require_text: bool = False) -> dict[str, Any]:
+    spec = str(project.image_profile_id or "") if project else ""
+    profile, capabilities = _resolve_model_selection("image", spec)
+    if require_text and "image_text" not in capabilities:
+        raise ValueError("当前绘图模型未声明带字封面能力，请在供应商设置中选择支持该能力的模型")
+    return profile
 
 
 def get_tts_profile(project: Project | None = None) -> dict[str, Any]:

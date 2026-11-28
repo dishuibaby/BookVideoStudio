@@ -2582,9 +2582,7 @@ def _cover_generation_options(proj, payload):
         scene_desc = f"围绕主题「{eff_title.replace(chr(10), ' ')}」打造极具视觉冲击力的电影级大片场景，细节契合内容：{snippet}"
     base_prompt = prompt_text or _build_cover_prompt(proj, scene_desc, style_key, eff_title, subtitle, episode_tag)
 
-    cfg = get_image_profile(proj)
-    if "image_text" not in bridge.declared_models(get_profile_by_id(cfg["id"])).get(cfg.get("model"), []):
-        raise ValueError("当前绘图模型未声明带字封面能力，请在供应商设置中选择支持该能力的模型")
+    cfg = get_image_profile(proj, require_text=True)
     style_prefix = str(project_style(proj, prompts, store).get("prefix") or "").strip()
     prompt = cover_request_prompt(f"{base_prompt}\n视觉质感参考：{style_prefix}" if style_prefix else base_prompt)
     preview = {"prompt": prompt, "negative_prompt": COVER_NEGATIVE_PROMPT}
@@ -3336,10 +3334,11 @@ def api_get_settings() -> dict[str, Any]:
         saved_model = str(store.setting(model_key, "") or "")
         if active_id:
             return active_id, _default_model_for(active_id, saved_model)
-        fallback = bridge.first_available_profile(kind, selectable)
+        fallback = bridge.first_available_model(kind, selectable)
         if fallback is None:
             return "", saved_model
-        return str(fallback["id"]), saved_model or fallback["model"]
+        profile, _ = fallback
+        return str(profile["id"]), saved_model or profile["model"]
 
     active_llm, llm_model = _selection("llm", "llm_model")
     active_image, image_model = _selection("image", "image_model")
