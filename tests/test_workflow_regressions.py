@@ -1516,6 +1516,47 @@ with TestClient(server.app, base_url="http://127.0.0.1") as client:
     assert client.get(candidate_route + "/unadopted-media").json()["items"] == []
     print("PASS: all conflict candidates retained and bulk adoption commits atomically")
 
+    mode_project = create(client, {"working_text": "等待生图时会切换分镜方式。", "shots": [
+        {"text": "等待生图时会切换分镜方式。", "image_prompt": "测试画面"}
+    ]})
+    mode_route = f"/api/projects/{mode_project['id']}"
+    started.clear()
+    release.clear()
+    with patch.object(server.API, "__init__", lambda *a, **k: None), patch.object(server.API, "image", candidate_fixture):
+        submitted = client.post(mode_route + "/shots/batch-images", json={})
+        assert started.wait(5)
+        client.put(mode_route, json={"split_mode": "paragraph"}).raise_for_status()
+        release.set()
+        outcome = result(client, submitted)["result"]
+    assert outcome["generated"] == 0 and outcome["retained"] == [1]
+    assert outcome["project"]["split_mode"] == "paragraph" and not outcome["project"]["shots"][0]["image"]
+    assert len(client.get(mode_route + "/unadopted-media").raise_for_status().json()["items"]) == 1
+    projects = client.get("/api/projects").raise_for_status().json()["projects"]
+    listed = next(row for row in projects if row["id"] == mode_project["id"])
+    rejected = result(client, client.post(mode_route + "/shots/prompts", json={}), "failed")
+    assert rejected["error"].startswith("分镜方式或省图预算已变更")
+    assert listed["export_blockers"][0] == rejected["error"]
+
+    prompt_project = create(client, {"working_text": "等待提示词时也会切换分镜方式。", "shots": [
+        {"text": "等待提示词时也会切换分镜方式。"}
+    ]})
+    prompt_route = f"/api/projects/{prompt_project['id']}"
+
+    async def render_prompt_after_mode_change(_api, _cfg, _system, _request, project_id, _format):
+        latest = server.store.load(project_id)
+        latest.split_mode = "paragraph"
+        server.store.save(latest)
+        return json.dumps([{"id": 1, "desc_prompt": "生成的画面"}])
+
+    with patch.object(server.API, "__init__", lambda *a, **k: None), patch.object(
+        server, "structured_llm", side_effect=render_prompt_after_mode_change
+    ) as renderer:
+        rejected = result(client, client.post(prompt_route + "/shots/prompts", json={}), "failed")
+    assert renderer.call_count == 1 and rejected["error"] == listed["export_blockers"][0]
+    saved = client.get(prompt_route).raise_for_status().json()["project"]
+    assert saved["split_mode"] == "paragraph" and not saved["shots"][0]["prompt"]
+    print("PASS: a change in storyboard mode retains rendered images as candidates and blocks new generation")
+
     # Per-shot adapter and storage failures must not obscure successful writes from the same batch.
     mixed_images = create(client, {"working_text": manuscript, "shots": [
         {"text": value, "image_prompt": f"画面{i}"} for i, value in enumerate(text, 1)

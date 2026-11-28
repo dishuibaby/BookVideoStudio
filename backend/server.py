@@ -713,6 +713,12 @@ def _draft_bgm_issues(project: Project) -> tuple[bool, bool]:
     return custom and not _file_exists(project.bgm), music_enabled and project.bgm_volume == 0
 
 
+def _require_storyboard(project: Project, *, stale_message: str = "文案已修改，请先重新分镜") -> None:
+    require_current_storyboard(project)
+    if project.storyboard_text_hash and project.storyboard_text_hash != digest(project.working_text):
+        raise ValueError(stale_message)
+
+
 def _draft_blockers(project):
     if issues := project_issues(project):
         return issues
@@ -720,9 +726,7 @@ def _draft_blockers(project):
         return ["没有分镜"]
     blockers = []
     try:
-        require_current_storyboard(project)
-        if project.storyboard_text_hash and project.storyboard_text_hash != digest(project.working_text):
-            raise ValueError("文案已修改，请更新分镜")
+        _require_storyboard(project, stale_message="文案已修改，请更新分镜")
     except ValueError as exc:
         blockers.append(str(exc))
     if bridge.stale_materials(project):
@@ -2100,12 +2104,6 @@ def api_apply_video_titles(pid: str, payload: dict[str, Any] = Body(...)) -> dic
     return {"project": _project_payload(project)}
 
 
-def _require_storyboard(proj: Project) -> None:
-    require_current_storyboard(proj)
-    if proj.storyboard_text_hash and proj.storyboard_text_hash != digest(proj.working_text):
-        raise ValueError("文案已修改，请先重新分镜")
-
-
 async def _prepare_image_prompts(project, indices, token, update, *, narration=None, reuse=True):
     if not indices:
         return
@@ -2137,6 +2135,7 @@ async def _prepare_image_prompts(project, indices, token, update, *, narration=N
         token.check()
 
         def apply(latest):
+            _require_storyboard(latest)
             if (latest.working_text, latest.storyboard_text_hash, latest.category,
                 tuple(shot.id for shot in latest.shots)) != storyboard:
                 raise bridge.ProjectConflict()
@@ -2277,6 +2276,10 @@ async def api_project_images(pid: str, payload: dict[str, Any] = Body(default_fa
                 original = baseline[shot.id]
 
                 def apply(latest, source):
+                    try:
+                        _require_storyboard(latest)
+                    except ValueError as exc:
+                        raise bridge.ProjectConflict() from exc
                     target = next((item for item in latest.shots if item.id == shot.id), None)
                     if (target is None or (latest.working_text, latest.storyboard_text_hash) != storyboard_input
                             or bridge.input_fingerprint(target, "image", bridge.material_inputs(latest))
