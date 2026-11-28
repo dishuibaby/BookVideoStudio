@@ -104,11 +104,11 @@ const FIELD_LABELS = {
   art_style: '视觉画风',
   llm_model: 'LLM 文本模型',
   llm_profile_id: 'LLM 文本模型',
-  image_model: '生图模型',
-  audio_model: '配音模型',
+  image_profile_id: '生图模型',
+  tts_profile_id: '配音模型',
   voice: '配音音色',
   voice_id: '配音音色',
-  speech_speed: '配音语速',
+  speed: '配音语速',
   shots: '分镜列表（结构变更）',
   narration: '旁白口播',
   text: '分镜文本',
@@ -1430,6 +1430,7 @@ export default function StudioPage({
     .sort(([, left], [, right]) => Date.parse(right.created) - Date.parse(left.created)).slice(0, 3);
   const taskCards = [...runningCards, ...activeCards.map((task) => [task.id, task]), ...finishedCards];
 
+  const speechSpeed = Number(localProj.speed) || Number(localProj.speech_speed) || 1;
   const intake = localProj.intake || {};
   const latestExport = exportResult?.project?.latest_export || localProj.latest_export;
 
@@ -2179,7 +2180,7 @@ export default function StudioPage({
                   <label className="mb-1 block text-xs font-semibold text-slate-600">视觉画风</label>
                   <select
                     value={localProj.style_id || localProj.art_style || artStyles[0]?.id || 'realistic'}
-                    onChange={(e) => updateField({ style_id: e.target.value, art_style: e.target.value })}
+                    onChange={(e) => updateField({ style_id: e.target.value })}
                     className="wb-select w-full"
                   >
                     {(artStyles.length
@@ -2213,8 +2214,8 @@ export default function StudioPage({
                   <div>
                     <label className="mb-1 block text-xs font-semibold text-slate-600">生图模型</label>
                     <select
-                      value={localProj.image_model || ''}
-                      onChange={(e) => updateField({ image_model: e.target.value })}
+                      value={localProj.image_profile_id ?? localProj.image_model ?? ''}
+                      onChange={(e) => updateField({ image_profile_id: e.target.value })}
                       className="wb-select w-full text-xs"
                     >
                       <option value="">跟随系统默认</option>
@@ -2228,8 +2229,8 @@ export default function StudioPage({
                   <div>
                     <label className="mb-1 block text-xs font-semibold text-slate-600">配音模型</label>
                     <select
-                      value={localProj.audio_model || ''}
-                      onChange={(e) => updateField({ audio_model: e.target.value })}
+                      value={localProj.tts_profile_id ?? localProj.audio_model ?? ''}
+                      onChange={(e) => updateField({ tts_profile_id: e.target.value })}
                       className="wb-select w-full text-xs"
                     >
                       <option value="">跟随系统默认</option>
@@ -2247,7 +2248,7 @@ export default function StudioPage({
                     <label className="mb-1 block text-xs font-semibold text-slate-600">配音音色（原项目内置）</label>
                     <select
                       value={localProj.voice_id || localProj.voice || (settings?.voice_options?.[0]?.value || 'male-qn-qingse')}
-                      onChange={(e) => updateField({ voice: e.target.value, voice_id: e.target.value })}
+                      onChange={(e) => updateField({ voice_id: e.target.value })}
                       className="wb-select w-full text-xs"
                     >
                       {(settings?.voice_options?.length
@@ -2269,15 +2270,15 @@ export default function StudioPage({
                   </div>
                   <div>
                     <label className="mb-1 block text-xs font-semibold text-slate-600">
-                      语速 ({Number(localProj.speech_speed || 1.0).toFixed(2)}x)
+                      语速 ({speechSpeed.toFixed(2)}x)
                     </label>
                     <input
                       type="range"
                       min="0.6"
                       max="1.5"
                       step="0.05"
-                      value={Number(localProj.speech_speed || 1.0)}
-                      onChange={(e) => updateField({ speech_speed: parseFloat(e.target.value) })}
+                      value={speechSpeed}
+                      onChange={(e) => updateField({ speed: Number(e.target.value) })}
                       className="mt-2.5 w-full accent-[#0D9488]"
                     />
                   </div>

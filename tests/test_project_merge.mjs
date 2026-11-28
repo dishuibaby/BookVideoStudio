@@ -15,3 +15,20 @@ const replaced = mergeProjectEdit(original, editor, { ...task, shots: [{ id: 'ot
 assert.equal(replaced.project.shots[0].id, 's1');
 assert(replaced.conflicts.some(({ path }) => path.length === 1 && path[0] === 'shots'));
 console.log('PASS: concurrent field merge, explicit conflict resolution and no position-based storyboard overwrite');
+
+const modelBase = { style_id: 'old-style', art_style: 'old-style', speed: 1, speech_speed: 1, speech_rate: 1 };
+const modelEdit = { ...modelBase, style_id: 'editor-style', speed: 1.2 };
+const modelRemote = {
+  style_id: 'saved-style', art_style: 'saved-style', speed: 1.4, speech_speed: 1.4, speech_rate: 1.4,
+};
+const modelMerge = mergeProjectEdit(modelBase, modelEdit, modelRemote);
+assert.equal(modelMerge.project.style_id, 'editor-style');
+assert.equal(modelMerge.project.speed, 1.2);
+assert.deepEqual(modelMerge.conflicts, [
+  { path: ['style_id'], remote: 'saved-style' },
+  { path: ['speed'], remote: 1.4 },
+]);
+const resolvedModels = modelMerge.conflicts.reduce((project, item) =>
+  applyProjectValue(project, item.path, item.remote), modelMerge.project);
+assert.deepEqual(resolvedModels, modelRemote);
+console.log('PASS: canonical edits produce one conflict per setting even when the server echoes aliases');
