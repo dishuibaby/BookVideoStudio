@@ -388,7 +388,7 @@ with TestClient(server.app, base_url="http://127.0.0.1") as client:
             time.sleep(.025)
         raise AssertionError("等待条件超时")
 
-    with patch.object(server.API, "__init__", lambda *a, **k: None), patch.object(server.API, "image", image_fixture), patch.object(server, "transcribe_local_whisper", recognition_fixture):
+    with patch.object(server.API, "__init__", lambda *a, **k: None), patch.object(server.API, "image", image_fixture), patch.object(server, "transcribe_local_whisper_chunked", recognition_fixture):
         batch = client.post(parallel_path + "/shots/batch-images", json={"concurrency": 2})
         assert batch.json()["status"] == "running" and started.wait(5)
         single, second, cancelled = [

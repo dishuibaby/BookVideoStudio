@@ -2299,7 +2299,7 @@ async def api_project_images(pid: str, payload: dict[str, Any] = Body(default_fa
                         pass
                     errors.append(f"第 {i+1} 镜：{exc}")
                     return
-
+                else:
                     info.update(
                         style_snapshot=copy.deepcopy(style), prompt=shot.prompt,
                         ratio=proj.ratio, resolution=proj.resolution,
