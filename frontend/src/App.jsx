@@ -24,6 +24,7 @@ import {
 } from 'lucide-react';
 import { api, pollTask, mediaUrl } from './api';
 import { Toast } from './components/UiKit';
+import { ACTIVE_TASK_STATES } from './components/TaskProgress';
 import HomePage from './pages/HomePage';
 import StudioPage from './pages/StudioPage';
 import SubtitleToolPage from './pages/SubtitleToolPage';
@@ -41,7 +42,7 @@ const NAV_ITEMS = [
   { id: 'settings', label: '设置', icon: Settings },
 ];
 
-const QUEUE_ACTIVE_STATUSES = new Set(['queued', 'running', 'cancelling', 'pending']);
+const QUEUE_ACTIVE_STATUSES = new Set([...ACTIVE_TASK_STATES, 'pending']);
 const THREE_DAYS_MS = 3 * 24 * 60 * 60 * 1000;
 const TASK_TYPE_LABELS = {
   intake: '视频抓取与转写',

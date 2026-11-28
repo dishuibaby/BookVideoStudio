@@ -332,11 +332,15 @@ with TestClient(server.app, base_url="http://127.0.0.1") as client:
     assert json.loads(mirror.read_text(encoding="utf-8"))["id"] == gap_project["id"]
     assert any(entry.read_bytes() == b"unfinished mirror\n" for entry in mirror.parent.glob("project.recovery-*.json"))
     prior_tasks = server.store.root / "isolated-task-journal"
-    task_id = server.uid()
-    server.atomic_json(prior_tasks / f"{task_id}.json", {"id": task_id, "created": server.now(), "status": "running"})
+    task_ids = {status: server.uid() for status in ("queued", "running", "cancelling", "succeeded", "cancelled")}
+    for status, task_id in task_ids.items():
+        server.atomic_json(prior_tasks / f"{task_id}.json", {"id": task_id, "created": server.now(), "status": status})
     journal = server.bridge.TaskManager(prior_tasks)
     journal.recover()
-    assert journal.get(task_id)["status"] == "interrupted"
+    assert {status: journal.get(task_id)["status"] for status, task_id in task_ids.items()} == {
+        "queued": "interrupted", "running": "interrupted", "cancelling": "interrupted",
+        "succeeded": "succeeded", "cancelled": "cancelled",
+    }
     print("PASS: preserve and reconcile a corrupt mirror; interrupted task is not retried")
 
     # A known cover image exercises the local first-frame export with no provider request.

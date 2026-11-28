@@ -535,6 +535,10 @@ class CancelToken:
         self.event.set()
 
 
+EXECUTING_TASK_STATUSES = frozenset({"running", "cancelling"})
+ACTIVE_TASK_STATUSES = EXECUTING_TASK_STATUSES | {"queued"}
+
+
 class TaskManager:
     """Run tasks in this process and retain their records across restarts."""
 
@@ -571,7 +575,7 @@ class TaskManager:
     def recover(self) -> None:
         for path in self._journal_dir.glob("*.json"):
             record = self._read_record(path.stem)
-            if record and record.get("status") in {"queued", "running", "cancelling"}:
+            if record and record.get("status") in ACTIVE_TASK_STATUSES:
                 record.update(status="interrupted", message="工作台已重启，请核对结果后手动重试", updated=now())
                 self._persist_progress(record)
 
@@ -594,7 +598,7 @@ class TaskManager:
                 if entry["project_id"] == project_id
                 and entry["type"] == task_type
                 and entry.get("operation") == operation
-                and entry["status"] in {"queued", "running", "cancelling"}
+                and entry["status"] in ACTIVE_TASK_STATUSES
             ]
             if matching:
                 if policy == "replace":
@@ -717,7 +721,7 @@ class TaskManager:
         return copy.deepcopy(record)
 
     def _start_ready(self) -> None:
-        busy = [entry for entry in self._tasks.values() if entry["status"] in {"running", "cancelling"}]
+        busy = [entry for entry in self._tasks.values() if entry["status"] in EXECUTING_TASK_STATUSES]
         for tid, run in list(self._pending.items()):
             entry = self._tasks[tid]
             project_id, lane = entry["project_id"], entry["lane"]
@@ -760,10 +764,10 @@ class TaskManager:
     def active_for_project(self, project_id: str) -> list[dict[str, Any]]:
         with self._lock:
             return [copy.deepcopy(record) for record in self._tasks.copy().values()
-                    if record["project_id"] == project_id and record["status"] in {"queued", "running", "cancelling"}]
+                    if record["project_id"] == project_id and record["status"] in ACTIVE_TASK_STATUSES]
 
     def project_busy(self, project_id: str) -> bool:
-        return any(record["project_id"] == project_id and record["status"] in {"queued", "running", "cancelling"}
+        return any(record["project_id"] == project_id and record["status"] in ACTIVE_TASK_STATUSES
                    for record in self._tasks.copy().values())
 
     def cancel(self, tid: str) -> dict[str, Any] | None:
