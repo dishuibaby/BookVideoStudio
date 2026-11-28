@@ -42,6 +42,6 @@
 
 ## 当前验证入口
 
-在已有新版运行依赖的 Windows 环境中，先按前端 lockfile 执行 `npm --prefix frontend ci`。之后运行 `pwsh -File tests/run_offline.ps1`，可用 `-PythonExe` 指定本机 Python。命令会构建工作台，分进程运行接口、四阶段、完整工作流和编辑合并测试。
+在已有新版运行依赖的 Windows 环境中，先按前端 lockfile 执行 `npm --prefix frontend ci`。之后运行 `pwsh -File tests/run_offline.ps1`，可用 `-PythonExe` 指定本机 Python。命令会先执行后端依赖检查，再构建工作台并分进程运行接口、四阶段、完整工作流和编辑合并测试。
 
 完整工作流会在 `tmp/` 生成离线图片、18 秒 WAV 和导入清单。需要验证已有项目副本时，仍可向 `tests/test_workflow_regressions.py` 传入 `project.json` 和 WAV 两个本地路径。外部供应商请求和凭证写入继续被拦截。

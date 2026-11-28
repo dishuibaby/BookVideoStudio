@@ -18,6 +18,7 @@ function Invoke-Check([string]$Command, [string[]]$CommandArgs) {
 Push-Location -LiteralPath $studioRoot
 try {
     New-Item -ItemType Directory -Path tmp -Force | Out-Null
+    Invoke-Check $PythonExe @('-B', 'tests/check_backend_architecture.py')
     Invoke-Check 'npm' @('--prefix', 'frontend', 'run', 'build', '--', '--no-emptyOutDir')
 
     foreach ($test in @('test_api_alignment.py', 'test_four_stage_fixes.py', 'test_workflow_regressions.py')) {
