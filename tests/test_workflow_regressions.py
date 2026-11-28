@@ -943,6 +943,43 @@ with TestClient(server.app, base_url="http://127.0.0.1") as client:
             assert version["data"][field] == text
     print("PASS: concurrent prompt and style overrides keep current versions and histories")
 
+    # The text being rendered and its provenance must survive a concurrent catalog refresh.
+    prompt_path = "/api/prompts/fixture-snapshot"
+    client.put(prompt_path, json={"raw_text": "第一版正文"}).raise_for_status()
+    first_version = client.get(prompt_path + "/versions").raise_for_status().json()["versions"][0]["version"]
+    rendered = threading.Event()
+    resume = threading.Event()
+    base_get = server.bridge.PromptLibrary.get
+
+    def pause_after_render(library, pid, **variables):
+        result = base_get(library, pid, **variables)
+        if pid == "fixture-snapshot":
+            rendered.set()
+            assert resume.wait(5)
+        return result
+
+    def render_and_read_provenance():
+        task = {"id": "fixture-task"}
+        marker = server.bridge.active_task.set(task)
+        try:
+            return server.prompts.get("fixture-snapshot"), task["prompt_versions"]
+        finally:
+            server.bridge.active_task.reset(marker)
+
+    with patch.object(server.bridge.PromptLibrary, "get", pause_after_render), ThreadPoolExecutor(max_workers=1) as pool:
+        pending_read = pool.submit(render_and_read_provenance)
+        try:
+            assert rendered.wait(5)
+            client.put(prompt_path, json={"raw_text": "第二版正文"}).raise_for_status()
+            catalog = client.get("/api/prompts").raise_for_status().json()["prompts"]
+            assert next(item for item in catalog if item["id"] == "fixture-snapshot")["raw_text"] == "第二版正文"
+        finally:
+            resume.set()
+        actual_text, provenance = pending_read.result(timeout=5)
+    assert actual_text == "第一版正文"
+    assert provenance == [{"kind": "prompt", "id": "fixture-snapshot", "version": first_version}], provenance
+    print("PASS: a concurrent catalog refresh cannot change the version of rendered prompt text")
+
     # Versioned prompt history is linked to the real task and the modified text remains a candidate.
     client.put("/api/prompts/37", json={"raw_text": "测试版本一"}).raise_for_status()
     client.put("/api/prompts/37", json={"raw_text": "测试版本二"}).raise_for_status()

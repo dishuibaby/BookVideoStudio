@@ -286,9 +286,16 @@ class StudioPromptLibrary(PromptLibrary):
             if usage not in task.setdefault("prompt_versions", []):
                 task["prompt_versions"].append(usage)
 
+    def prompt_catalog(self):
+        reader = copy.copy(self)
+        reader.sync_overrides()
+        return reader.data
+
     def get(self, pid, **variables):
-        text = super().get(pid, **variables)
-        self.record("prompt", self.data[str(pid)], pid)
+        # The inherited renderer refreshes its data in place. Keep that refresh local to this read.
+        reader = copy.copy(self)
+        text = PromptLibrary.get(reader, pid, **variables)
+        self.record("prompt", reader.data[str(pid)], pid)
         return text
 
     def style(self, sid, custom=None):

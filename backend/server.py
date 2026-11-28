@@ -612,7 +612,6 @@ def _jianying_options() -> dict[str, list[dict[str, str]]]:
 
 @app.get("/api/meta")
 def api_meta() -> dict[str, Any]:
-    prompts.sync_overrides()
     categories = [{"key": k, "name": v[0]} for k, v in CATEGORIES.items()]
     custom_styles = store.setting("custom_styles", []) or []
     styles = list(custom_styles) + list(prompts.styles)
@@ -3741,11 +3740,11 @@ def _classify_prompt_metadata(pid: str, title: str) -> dict[str, Any]:
 
 @app.get("/api/prompts")
 def api_get_prompts() -> dict[str, Any]:
-    prompts.sync_overrides()
+    catalog = prompts.prompt_catalog()
     custom_styles = [s for s in (store.setting("custom_styles", []) or []) if isinstance(s, dict)]
     custom_by_id = {str(s.get("id") or ""): s for s in custom_styles if s.get("id")}
     prompt_list: list[dict[str, Any]] = []
-    for pid, item in prompts.data.items():
+    for pid, item in catalog.items():
         if not isinstance(item, dict):
             continue
         raw_text = str(item.get("raw_text") or "")
