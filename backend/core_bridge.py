@@ -353,28 +353,39 @@ def list_profiles(*, include_retired: bool = False) -> list[dict[str, Any]]:
     return [p for p in profiles if new_selectable_profile(p)]
 
 
-def remove_profile(pid: str) -> bool:
+@contextmanager
+def edit_profile_registry():
     with store.connect() as connection:
         connection.execute("BEGIN IMMEDIATE")
         profiles, deleted = _read_profile_registry(connection=connection)
+        previous_profiles = copy.deepcopy(profiles)
+        previous_deleted = deleted.copy()
+        yield profiles, deleted
+        changes = {}
+        if deleted != previous_deleted:
+            changes["deleted_profile_ids"] = deleted
+        if profiles != previous_profiles:
+            changes["profiles"] = profiles
+        store.write_settings(changes, connection=connection)
+
+
+def remove_profile(pid: str) -> bool:
+    with edit_profile_registry() as (profiles, deleted):
         remaining = [profile for profile in profiles if profile.get("id") != pid]
         if len(remaining) == len(profiles):
             return False
         deleted.append(pid)
-        store.write_settings({"deleted_profile_ids": deleted, "profiles": remaining}, connection=connection)
+        profiles[:] = remaining
     return True
 
 
 def save_discovered_models(source: dict[str, Any], models: list[str]) -> bool:
     connection_fields = ("provider", "base_url", "secret_ref", "proxy_mode")
-    with store.connect() as connection:
-        connection.execute("BEGIN IMMEDIATE")
-        profiles, _ = _read_profile_registry(connection=connection)
+    with edit_profile_registry() as (profiles, _):
         target = next((profile for profile in profiles if profile.get("id") == source["id"]), None)
         if target is None or any(target.get(key) != source.get(key) for key in connection_fields):
             return False
         target["available_models"] = models
-        store.write_settings({"profiles": profiles}, connection=connection)
     return True
 
 

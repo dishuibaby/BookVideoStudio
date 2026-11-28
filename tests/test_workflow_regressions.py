@@ -413,14 +413,14 @@ with TestClient(server.app, base_url="http://127.0.0.1") as client:
     gate = threading.Barrier(2, timeout=5)
     connection_factory = server.store.connect
 
-    def concurrent_write_connection():
+    def concurrent_write_connection(settings_key="comment_guide_templates"):
         connection = connection_factory()
         started_write = False
 
         def trace(sql):
             nonlocal started_write
             if not started_write and (sql == "BEGIN IMMEDIATE" or
-                                      (sql.startswith("INSERT OR REPLACE INTO settings") and "comment_guide_templates" in sql)):
+                                      (sql.startswith("INSERT OR REPLACE INTO settings") and settings_key in sql)):
                 started_write = True
                 gate.wait()
 
@@ -439,6 +439,32 @@ with TestClient(server.app, base_url="http://127.0.0.1") as client:
     saved_ids = [item["id"] for item in client.get(template_path).json()["templates"]]
     assert saved_ids.count(new_template["id"]) == 1 and set(distinct_ids).issubset(saved_ids)
     print("PASS: concurrent template writes reject duplicate IDs and preserve distinct templates")
+
+    provider_endpoints = ["/api/providers", "/api/settings/profiles"]
+    left_id, right_id = "concurrent-provider-left", "concurrent-provider-right"
+    new_provider = {"name": "Concurrent provider", "kinds": ["llm"], "model": "fixture"}
+    with patch.object(server.store, "connect", side_effect=lambda: concurrent_write_connection("profiles")), ThreadPoolExecutor(max_workers=2) as pool:
+        replies = [pool.submit(client.post, endpoint, json={**new_provider, "id": pid})
+                   for endpoint, pid in zip(provider_endpoints, (left_id, right_id))]
+        for reply in replies:
+            reply.result(timeout=10).raise_for_status()
+        provider_ids = {profile["id"] for profile in client.get("/api/providers").json()["providers"]}
+        assert {left_id, right_id}.issubset(provider_ids)
+
+        duplicate_id = "concurrent-provider-duplicate"
+        replies = [pool.submit(client.post, endpoint, json={**new_provider, "id": duplicate_id})
+                   for endpoint in provider_endpoints]
+        assert sorted(reply.result(timeout=10).status_code for reply in replies) == [200, 400]
+
+        replies = [pool.submit(client.put, f"{endpoint}/{left_id}", json=patch_data)
+                   for endpoint, patch_data in zip(provider_endpoints, ({"name": "Renamed"}, {"reasoning_effort": "low"}))]
+        for reply in replies:
+            reply.result(timeout=10).raise_for_status()
+    assert not gate.broken
+    final_provider = server.get_profile_by_id(left_id)
+    assert final_provider["name"] == "Renamed" and final_provider["reasoning_effort"] == "low"
+
+    print("PASS: legacy and current provider mutations preserve concurrent edits")
 
     # Unconfigured settings should describe the same selectable defaults as runtime.
     fixture_profiles = [

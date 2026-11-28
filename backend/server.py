@@ -3537,10 +3537,7 @@ def _normalize_profile_kinds(raw_kinds: Any, fallback_kind: str = "llm") -> list
 
 @app.post("/api/settings/profiles")
 def api_create_profile(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
-    all_profiles = list_profiles(include_retired=True)
     new_id = str(payload.get("id") or f"custom-{uid()[:8]}").strip()
-    if any(p.get("id") == new_id for p in all_profiles):
-        raise HTTPException(status_code=400, detail="配置 ID 已存在")
     data = dict(payload)
     api_key = str(data.pop("api_key", "") or "").strip()
     kinds = _normalize_profile_kinds(data.get("kinds"), str(data.get("kind") or "llm"))
@@ -3564,59 +3561,60 @@ def api_create_profile(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
     for extra in ("models", "available_models", "enabled_models", "model_capabilities", "quality", "app_id", "reasoning_effort"):
         if extra in data:
             profile[extra] = data[extra]
-    if api_key:
-        Secrets.set(profile["secret_ref"], api_key)
-    all_profiles.append(profile)
-    store.set_setting("profiles", all_profiles)
+    with bridge.edit_profile_registry() as (profiles, _):
+        if any(existing.get("id") == new_id for existing in profiles):
+            raise HTTPException(status_code=400, detail="配置 ID 已存在")
+        if api_key:
+            Secrets.set(profile["secret_ref"], api_key)
+        profiles.append(profile)
     return {"profile": sanitize_profile_for_client(profile)}
 
 
 @app.put("/api/settings/profiles/{pid}")
 def api_update_profile(pid: str, payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
-    all_profiles = list_profiles(include_retired=True)
-    target = next((p for p in all_profiles if p.get("id") == pid), None)
-    if target is None:
-        raise HTTPException(status_code=404, detail="API 配置不存在")
-    data = dict(payload)
-    api_key = str(data.pop("api_key", "") or "").strip()
-    if "base_url" in data and _endpoint_origin(str(data["base_url"])) != _endpoint_origin(str(target.get("base_url") or "")):
-        if not api_key and Secrets.get(target.get("secret_ref") or pid):
-            raise HTTPException(status_code=400, detail="修改供应商域名时请重新填写密钥")
-    if "kinds" in data and data["kinds"] is not None:
-        norm_kinds = _normalize_profile_kinds(data["kinds"], str(target.get("kind") or "llm"))
-        data["kinds"] = norm_kinds
-        if "kind" not in data or not data.get("kind"):
-            if str(target.get("kind") or "") not in norm_kinds:
-                data["kind"] = norm_kinds[0]
-    if "kind" in data and data["kind"] == "audio":
-        data["kind"] = "tts"
-    for key in (
-        "name",
-        "base_url",
-        "model",
-        "models",
-        "kinds",
-        "kind",
-        "provider",
-        "proxy_mode",
-        "quality",
-        "app_id",
-        "available_models",
-        "enabled_models",
-        "model_capabilities",
-        "reasoning_effort",
-    ):
-        if key in data and data[key] is not None:
-            target[key] = data[key]
-    enabled_models = target.get("enabled_models")
-    if isinstance(enabled_models, list) and enabled_models:
-        if not str(target.get("model") or "").strip() or str(target.get("model")) not in enabled_models:
-            target["model"] = str(enabled_models[0]).strip()
-    secret_ref = str(target.get("secret_ref") or pid)
-    target["secret_ref"] = secret_ref
-    if api_key:
-        Secrets.set(secret_ref, api_key)
-    store.set_setting("profiles", all_profiles)
+    with bridge.edit_profile_registry() as (profiles, _):
+        target = next((p for p in profiles if p.get("id") == pid), None)
+        if target is None:
+            raise HTTPException(status_code=404, detail="API 配置不存在")
+        data = dict(payload)
+        api_key = str(data.pop("api_key", "") or "").strip()
+        if "base_url" in data and _endpoint_origin(str(data["base_url"])) != _endpoint_origin(str(target.get("base_url") or "")):
+            if not api_key and Secrets.get(target.get("secret_ref") or pid):
+                raise HTTPException(status_code=400, detail="修改供应商域名时请重新填写密钥")
+        if "kinds" in data and data["kinds"] is not None:
+            norm_kinds = _normalize_profile_kinds(data["kinds"], str(target.get("kind") or "llm"))
+            data["kinds"] = norm_kinds
+            if "kind" not in data or not data.get("kind"):
+                if str(target.get("kind") or "") not in norm_kinds:
+                    data["kind"] = norm_kinds[0]
+        if "kind" in data and data["kind"] == "audio":
+            data["kind"] = "tts"
+        for key in (
+            "name",
+            "base_url",
+            "model",
+            "models",
+            "kinds",
+            "kind",
+            "provider",
+            "proxy_mode",
+            "quality",
+            "app_id",
+            "available_models",
+            "enabled_models",
+            "model_capabilities",
+            "reasoning_effort",
+        ):
+            if key in data and data[key] is not None:
+                target[key] = data[key]
+        enabled_models = target.get("enabled_models")
+        if isinstance(enabled_models, list) and enabled_models:
+            if not str(target.get("model") or "").strip() or str(target.get("model")) not in enabled_models:
+                target["model"] = str(enabled_models[0]).strip()
+        secret_ref = str(target.get("secret_ref") or pid)
+        target["secret_ref"] = secret_ref
+        if api_key:
+            Secrets.set(secret_ref, api_key)
     return {"profile": sanitize_profile_for_client(target)}
 
 
