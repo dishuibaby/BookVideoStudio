@@ -230,6 +230,13 @@ class StudioStore(Store):
         project._stored_snapshot = project.snapshot()
         return project
 
+    @staticmethod
+    def _project_llm_setting_key(project_id: str) -> str:
+        return f"project_llm:{project_id}"
+
+    def project_llm_spec(self, project_id: str):
+        return self.setting(self._project_llm_setting_key(project_id), "")
+
     def save(self, project, *, preserve_conflict=True):
         if warnings := getattr(project, "_structure_warnings", []):
             raise ProjectDataError("；".join(warnings))
@@ -254,7 +261,7 @@ class StudioStore(Store):
             if hasattr(project, "_pending_llm_model"):
                 connection.execute(
                     "INSERT OR REPLACE INTO settings(key,value) VALUES(?,?)",
-                    ("project_llm:" + project.id, json.dumps(project._pending_llm_model, ensure_ascii=False)),
+                    (self._project_llm_setting_key(project.id), json.dumps(project._pending_llm_model, ensure_ascii=False)),
                 )
             for key, value in getattr(project, "_pending_studio_settings", {}).items():
                 connection.execute("INSERT OR REPLACE INTO settings(key,value) VALUES(?,?)",

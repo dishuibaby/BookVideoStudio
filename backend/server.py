@@ -373,7 +373,7 @@ def _project_payload(p: Project) -> dict[str, Any]:
     if issues:
         snap["data_warning"] = "；".join(issues)
         snap["structure_repair_required"] = bool(getattr(p, "_structure_warnings", []))
-    snap["llm_profile_id"] = store.setting("project_llm:" + p.id, "")
+    snap["llm_profile_id"] = store.project_llm_spec(p.id)
     for item in reversed(p.exports or []):
         saved_path = item.get("path") if isinstance(item, dict) else ""
         if isinstance(saved_path, str) and saved_path and Path(saved_path).is_absolute():
@@ -953,9 +953,12 @@ def _apply_project_updates(p: Project, payload: dict[str, Any]) -> None:
 
 
 def _prepare_project_llm(project: Project, payload: dict[str, Any]) -> None:
-    if "llm_profile_id" in payload or "llm_model" in payload:
-        value = payload.get("llm_profile_id", payload.get("llm_model"))
-        project._pending_llm_model = str(value or "").strip()
+    if "llm_profile_id" not in payload and "llm_model" not in payload:
+        return
+    value = None
+    if "llm_profile_id" not in payload or payload["llm_profile_id"] is not None:
+        _, value = _resolve_alias_value(payload, "llm_model", "llm_profile_id", store.project_llm_spec(project.id))
+    project._pending_llm_model = str(value or "").strip()
 
 
 @app.post("/api/projects")
@@ -1179,7 +1182,7 @@ def _load_jianying_presets() -> list[dict[str, Any]]:
 
 
 def _get_project_llm_profile(proj: Project | None = None, override_spec: str = "") -> dict[str, Any]:
-    saved = store.setting("project_llm:" + proj.id, "") if proj else ""
+    saved = store.project_llm_spec(proj.id) if proj else ""
     return bridge.resolve_model("llm", str(override_spec or saved or "").strip())
 
 

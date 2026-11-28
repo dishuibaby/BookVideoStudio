@@ -200,6 +200,7 @@ export default function StudioPage({
   const [step, setStep] = useState(1);
   const [editState, setEditState] = useState({ local: project, base: project, conflicts: [] });
   const { local: localProj, base: savedProject, conflicts } = editState;
+  const selectedLlm = localProj.llm_profile_id ?? localProj.llm_model ?? '';
   const setLocalProj = (update) => setEditState((prev) => ({
     ...prev, local: typeof update === 'function' ? update(prev.local) : update,
   }));
@@ -474,7 +475,7 @@ export default function StudioPage({
         ai_calibrate: aiCalibrate,
         step: stepMode,
         force_fetch: forceFetch,
-        llm_model: localProj.llm_model || '',
+        llm_model: selectedLlm,
       });
       const taskId = res?.task_id || res?.id;
       if (taskId) {
@@ -746,7 +747,7 @@ export default function StudioPage({
     try {
       const res = await api.post(`/api/projects/${localProj.id}/copy/format-paragraphs`, {
         text: raw,
-        llm_model: localProj.llm_model || '',
+        llm_model: selectedLlm,
       });
       if (res?.text) {
         updateField({ source_text: res.text });
@@ -2197,8 +2198,8 @@ export default function StudioPage({
                 <div>
                   <label className="mb-1 block text-xs font-semibold text-slate-600">LLM 文本模型（文案 / 分镜 / 校准）</label>
                   <select
-                    value={localProj.llm_model || localProj.llm_profile_id || ''}
-                    onChange={(e) => updateField({ llm_model: e.target.value, llm_profile_id: e.target.value })}
+                    value={selectedLlm}
+                    onChange={(e) => updateField({ llm_profile_id: e.target.value })}
                     className="wb-select w-full text-xs"
                   >
                     <option value="">跟随系统默认</option>

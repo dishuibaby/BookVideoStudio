@@ -269,6 +269,18 @@ with TestClient(server.app, base_url="http://127.0.0.1") as client:
     assert server._get_project_llm_profile(server.store.load(p["id"]))["model"] == "second-2"
     print("PASS: preferences, templates, project and default model resolution")
 
+    legacy_selection = profiles[0]["id"] + "::first-1"
+    aliased_selection = client.put(uri, json={"llm_profile_id": spec, "llm_model": legacy_selection}).raise_for_status().json()
+    assert aliased_selection["project"]["llm_profile_id"] == legacy_selection
+    assert server._get_project_llm_profile(server.store.load(p["id"]))["model"] == "first-1"
+    canon_selection = client.put(uri, json={"llm_profile_id": spec, "llm_model": legacy_selection}).raise_for_status().json()
+    assert canon_selection["project"]["llm_profile_id"] == spec
+    assert server._get_project_llm_profile(server.store.load(p["id"]))["model"] == "second-2"
+    cleared = client.put(uri, json={"llm_profile_id": "", "llm_model": spec}).raise_for_status().json()
+    assert cleared["project"]["llm_profile_id"] == ""
+    client.put(uri, json={"llm_profile_id": spec}).raise_for_status()
+    print("PASS: project LLM aliases preserve legacy edits, canonical changes and reset")
+
     catalog_profile = {
         "id": profiles[0]["id"], "kind": "llm", "kinds": ["llm"], "provider": "openai",
         "name": "Offline catalog snapshot", "model": "catalog-model",
