@@ -3945,14 +3945,14 @@ async def api_cancel_task(tid: str) -> dict[str, Any]:
     return {**rec, "task": rec}
 
 
-def _task_media_candidates(project: Project, tid: str):
-    task = tasks.get(tid)
-    if not task or task.get("project_id") != project.id or not task.get("unadopted"):
+def _candidate_shot_media(project: Project, data: dict):
+    raw_project = data.get("candidate")
+    raw_before = data.get("before", {})
+    if not isinstance(raw_project, dict) or not isinstance(raw_before, dict):
         return []
     try:
-        data = json.loads((store.root / "studio-candidates" / f"{tid}.json").read_text(encoding="utf-8"))
-        candidate = Project.from_dict(data["candidate"])
-        before = {item["id"]: item for item in data.get("before", {}).get("shots", [])}
+        candidate = Project.from_dict(raw_project)
+        before = {item["id"]: item for item in raw_before.get("shots", [])}
     except (OSError, ValueError, TypeError, KeyError):
         return []
     if candidate.id != project.id:
@@ -3966,7 +3966,7 @@ def _task_media_candidates(project: Project, tid: str):
             continue
         for kind in ("image", "audio"):
             file = getattr(shot, kind)
-            if not file or file == getattr(current_shot, kind) or file == before.get(shot.id, {}).get(kind):
+            if not isinstance(file, str) or not file or file == getattr(current_shot, kind) or file == before.get(shot.id, {}).get(kind):
                 continue
             if any(isinstance(entry, dict) and entry.get("path") == file for entry in getattr(current_shot, f"{kind}_history")):
                 continue
@@ -3976,12 +3976,8 @@ def _task_media_candidates(project: Project, tid: str):
     return items
 
 
-def _task_cover_candidate(project: Project, tid: str):
-    task = tasks.get(tid)
-    if not task or task.get("type") != "cover_generate" or task.get("project_id") != project.id or not task.get("unadopted"):
-        return None
+def _candidate_cover(project: Project, data: dict):
     try:
-        data = json.loads((store.root / "studio-candidates" / f"{tid}.json").read_text(encoding="utf-8"))
         candidate = data["settings"]["studio_cover"]
         cover = next((entry for entry in candidate["history"] if entry["id"] == candidate["active"]), None)
         if not cover or any(entry["id"] == cover["id"] for entry in _cover_state(project)["history"]):
@@ -3994,44 +3990,54 @@ def _task_cover_candidate(project: Project, tid: str):
     return None
 
 
+def _task_candidates(project: Project, task: dict | None):
+    if not task or task.get("project_id") != project.id or not task.get("unadopted"):
+        return {}
+    try:
+        data = json.loads((store.root / "studio-candidates" / f"{task['id']}.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    candidates = {}
+    if task.get("type") == "cover_generate" and (cover := _candidate_cover(project, data)):
+        candidates["cover", "", cover["path"]] = cover
+    for shot, kind, path in _candidate_shot_media(project, data):
+        candidates[kind, shot.id, path] = shot
+    return candidates
+
+
 @app.get("/api/projects/{pid}/unadopted-media")
 def api_unadopted_media(pid: str):
     project = _load_project_or_404(pid)
     entries = []
     for task in tasks.list_all(limit=100, project_id=pid):
-        if cover := _task_cover_candidate(project, task["id"]):
-            entries.append({"task_id": task["id"], "shot_id": "", "kind": "cover", "path": cover["path"],
-                            "url": _media_url_for(cover["path"]), "text": cover.get("config", {}).get("main_title", "封面")})
-        for shot, kind, path in _task_media_candidates(project, task["id"]):
-            entries.append({"task_id": task["id"], "shot_id": shot.id, "kind": kind,
-                            "path": path, "url": _media_url_for(path), "text": shot.text})
+        for (kind, shot_id, path), source in _task_candidates(project, task).items():
+            text = source.get("config", {}).get("main_title", "封面") if kind == "cover" else source.text
+            entries.append({"task_id": task["id"], "shot_id": shot_id, "kind": kind,
+                            "path": path, "url": _media_url_for(path), "text": text})
     return {"items": entries}
 
 
-def _apply_media_candidate(project, item):
-    task_id = str(item.get("task_id") or "")
-    if item.get("kind") == "cover":
-        cover = _task_cover_candidate(project, task_id)
-        if not cover or cover["path"] != item.get("path"):
+def _apply_media_candidate(project, kind, path, source):
+    if kind == "cover":
+        if source is None:
             raise HTTPException(status_code=404, detail="找不到可采用的封面")
         state = _cover_state(project)
-        state["history"].append(cover)
-        state["active"] = cover["id"]
+        state["history"].append(source)
+        state["active"] = source["id"]
         project._pending_studio_settings = {"studio_cover": state}
         return
 
-    for source, kind, path in _task_media_candidates(project, task_id):
-        if (source.id, kind, path) != (item.get("shot_id"), item.get("kind"), item.get("path")):
-            continue
-        target = next(shot for shot in project.shots if shot.id == source.id)
-        fields = ("image", "image_hash", "style_snapshot") if kind == "image" else ("audio", "audio_hash", "duration_us", "subtitles")
-        for field in fields:
-            setattr(target, field, copy.deepcopy(getattr(source, field)))
-        previous = getattr(target, f"{kind}_history")
-        adopted = [copy.deepcopy(entry) for entry in getattr(source, f"{kind}_history") if entry.get("path") == path]
-        previous.extend(entry for entry in adopted if entry not in previous)
-        return
-    raise HTTPException(status_code=404, detail="找不到此镜头可采用的素材")
+    if source is None:
+        raise HTTPException(status_code=404, detail="找不到此镜头可采用的素材")
+    target = next(shot for shot in project.shots if shot.id == source.id)
+    fields = ("image", "image_hash", "style_snapshot") if kind == "image" else ("audio", "audio_hash", "duration_us", "subtitles")
+    for field in fields:
+        setattr(target, field, copy.deepcopy(getattr(source, field)))
+    previous = getattr(target, f"{kind}_history")
+    adopted = [copy.deepcopy(entry) for entry in getattr(source, f"{kind}_history") if entry.get("path") == path]
+    previous.extend(entry for entry in adopted if entry not in previous)
 
 
 @app.post("/api/projects/{pid}/unadopted-media")
@@ -4043,6 +4049,7 @@ def api_adopt_media(pid: str, payload: dict[str, Any] = Body(...)):
     if not isinstance(items, list) or not items or any(not isinstance(item, dict) for item in items):
         raise HTTPException(status_code=400, detail="请先选择待采纳素材")
     slots = set()
+    candidates_by_task = {}
     for item in items:
         kind, shot_id = item.get("kind"), item.get("shot_id")
         if kind not in ("cover", "image", "audio") or (kind != "cover" and not isinstance(shot_id, str)):
@@ -4051,7 +4058,12 @@ def api_adopt_media(pid: str, payload: dict[str, Any] = Body(...)):
         if slot in slots:
             raise HTTPException(status_code=400, detail="同一镜头的同类素材只能采用一份")
         slots.add(slot)
-        _apply_media_candidate(project, item)
+        task_id = str(item.get("task_id") or "")
+        if task_id not in candidates_by_task:
+            candidates_by_task[task_id] = _task_candidates(project, tasks.get(task_id))
+        path = item.get("path")
+        source = candidates_by_task[task_id].get((*slot, path)) if isinstance(path, str) else None
+        _apply_media_candidate(project, kind, path, source)
     store.save(project)
     return {"project": _project_payload(project), "adopted": len(items)}
 

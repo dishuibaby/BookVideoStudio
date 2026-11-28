@@ -714,6 +714,37 @@ with TestClient(server.app, base_url="http://127.0.0.1") as client:
     assert chosen["book_name"] == fresh["book_name"] and chosen["shots"][0]["image"] == option["path"]
     print("PASS: concurrent user edit survives and generated media is explicitly adoptable")
 
+    audio_project_route = f"/api/projects/{short['id']}"
+    invoked.clear()
+    release.clear()
+
+    async def delayed_tts(_api, _text, _voice, _speed, directory, _scope, **_kwargs):
+        invoked.set()
+        assert await asyncio.to_thread(release.wait, 5)
+        path = Path(directory) / "conflict-candidate.wav"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(sample_wav, path)
+        return {**await short_audio(), "path": str(path)}
+
+    with patch.object(server, "get_tts_profile", lambda *_: {}), patch.object(
+        server.API, "__init__", lambda *a, **k: None
+    ), patch.object(server.API, "synthesize", delayed_tts):
+        queued = client.post(audio_project_route + "/audio/tts", json={"shot_ref": short["shots"][0]["id"]})
+        assert invoked.wait(5)
+        edited = client.put(audio_project_route, json={"book_name": "生成配音期间修改"}).raise_for_status().json()["project"]
+        release.set()
+        assert result(client, queued, "failed")["unadopted"]
+    [audio_option] = client.get(audio_project_route + "/unadopted-media").raise_for_status().json()["items"]
+    assert audio_option["kind"] == "audio" and audio_option["shot_id"] == short["shots"][0]["id"]
+    adopted = client.post(audio_project_route + "/unadopted-media", json={
+        **audio_option, "updated": edited["updated"],
+    }).raise_for_status().json()["project"]
+    adopted_shot = adopted["shots"][0]
+    assert adopted["book_name"] == "生成配音期间修改" and adopted_shot["audio"] == audio_option["path"]
+    assert adopted_shot["duration_us"] == 100_000 and adopted_shot["subtitles"]
+    assert adopted_shot["audio_history"][-1]["path"] == audio_option["path"]
+    print("PASS: concurrent TTS candidate is adoptable with its duration, subtitles and history")
+
     # Release one batch image after preview, apply audio while other images are running,
     # then drain the two queued single-shot requests in order.
     text = ["清晨山间起雾。", "午后阳光洒下。", "傍晚人们回家。"]
@@ -878,7 +909,17 @@ with TestClient(server.app, base_url="http://127.0.0.1") as client:
     body = {"updated": current["updated"], "items": [items[0], {**items[1], "path": "missing.png"}]}
     assert client.post(candidate_route + "/unadopted-media", json=body).status_code == 404
     assert client.get(candidate_route).json()["project"]["updated"] == current["updated"]
-    adopted = client.post(candidate_route + "/unadopted-media", json={**body, "items": items}).raise_for_status().json()
+    original_read_text = Path.read_text
+    candidate_reads = []
+
+    def read_with_candidate_count(path, *args, **kwargs):
+        if path.parent.name == "studio-candidates":
+            candidate_reads.append(path.stem)
+        return original_read_text(path, *args, **kwargs)
+
+    with patch.object(Path, "read_text", read_with_candidate_count):
+        adopted = client.post(candidate_route + "/unadopted-media", json={**body, "items": items}).raise_for_status().json()
+    assert candidate_reads == [items[0]["task_id"]], candidate_reads
     assert adopted["adopted"] == 3
     assert all(shot["image_history"] and shot["prompt"] == "后来改过的画面" for shot in adopted["project"]["shots"])
     assert client.get(candidate_route + "/unadopted-media").json()["items"] == []
@@ -1013,8 +1054,11 @@ with TestClient(server.app, base_url="http://127.0.0.1") as client:
         edit = client.put(route, json={"book_name": "等待封面时修改", "updated": restored["updated"]}).raise_for_status().json()["project"]
         release.set()
         assert result(client, queued, "failed")["unadopted"]
-    options = client.get(route + "/unadopted-media").raise_for_status().json()["items"]
+    candidate_reads.clear()
+    with patch.object(Path, "read_text", read_with_candidate_count):
+        options = client.get(route + "/unadopted-media").raise_for_status().json()["items"]
     [cover_option] = [entry for entry in options if entry["kind"] == "cover"]
+    assert candidate_reads.count(cover_option["task_id"]) == 1, candidate_reads
     latest = client.post(route + "/unadopted-media", json={**cover_option, "updated": edit["updated"]}).raise_for_status().json()["project"]
     assert latest["cover_image"] == cover_option["path"] and latest["book_name"] == "等待封面时修改"
     print("PASS: concurrent cover result retained and explicitly adopted without replacing edits")
