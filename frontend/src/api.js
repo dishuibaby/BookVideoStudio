@@ -1,7 +1,7 @@
 const API_BASE = '';
 let sessionPromise;
 
-async function ensureSession() {
+function ensureSession() {
   if (!sessionPromise) {
     sessionPromise = fetch('/api/session', { method: 'POST', headers: { 'X-Studio-Client': 'workbench' } })
       .then((res) => {
@@ -93,13 +93,14 @@ export async function request(url, options = {}) {
     body: fetchBody,
     signal,
   };
-  if (url !== '/api/health') await ensureSession();
+  const initialSession = url === '/api/health' ? null : ensureSession();
+  if (initialSession) await initialSession;
   const send = () => onUploadProgress
     ? sendUpload(`${API_BASE}${url}`, fetchOptions, onUploadProgress)
     : fetch(`${API_BASE}${url}`, fetchOptions);
   let res = await send();
-  if (res.status === 401 && url !== '/api/health') {
-    sessionPromise = null;
+  if (res.status === 401 && initialSession) {
+    if (sessionPromise === initialSession) sessionPromise = null;
     await ensureSession();
     res = await send();
   }
