@@ -3315,18 +3315,10 @@ async def _submit_alignment(payload, preview_input=None):
 
 @app.get("/api/settings")
 def api_get_settings() -> dict[str, Any]:
-    profiles = [sanitize_profile_for_client(p) for p in list_profiles(include_retired=False)]
+    selectable = list_profiles()
+    profiles = [sanitize_profile_for_client(p) for p in selectable]
     by_id = {p["id"]: p for p in profiles}
     intake = get_intake_config(store)
-    active_llm = str(store.setting("active_llm", "") or "")
-    active_image = str(store.setting("active_image", "") or "")
-    active_tts = str(store.setting("active_tts", "") or "")
-    if not active_llm:
-        active_llm = next((p["id"] for p in profiles if "llm" in (p.get("kinds") or [])), "")
-    if not active_image:
-        active_image = next((p["id"] for p in profiles if "image" in (p.get("kinds") or [])), "")
-    if not active_tts:
-        active_tts = next((p["id"] for p in profiles if "audio" in (p.get("kinds") or [])), "")
 
     def _default_model_for(pid: str, saved_model: str) -> str:
         if saved_model:
@@ -3339,9 +3331,19 @@ def api_get_settings() -> dict[str, Any]:
         enabled = prof.get("enabled_models") or []
         return str(enabled[0]) if enabled else ""
 
-    llm_model = _default_model_for(active_llm, str(store.setting("llm_model", "") or ""))
-    image_model = _default_model_for(active_image, str(store.setting("image_model", "") or ""))
-    audio_model = _default_model_for(active_tts, str(store.setting("audio_model", "") or ""))
+    def _selection(kind: str, model_key: str) -> tuple[str, str]:
+        active_id = str(store.setting("active_" + kind, "") or "")
+        saved_model = str(store.setting(model_key, "") or "")
+        if active_id:
+            return active_id, _default_model_for(active_id, saved_model)
+        fallback = bridge.first_available_profile(kind, selectable)
+        if fallback is None:
+            return "", saved_model
+        return str(fallback["id"]), saved_model or fallback["model"]
+
+    active_llm, llm_model = _selection("llm", "llm_model")
+    active_image, image_model = _selection("image", "image_model")
+    active_tts, audio_model = _selection("tts", "audio_model")
     draft_root = str(store.setting("draft_root", "") or (store.root / "drafts"))
     return {
         "active_llm": active_llm,

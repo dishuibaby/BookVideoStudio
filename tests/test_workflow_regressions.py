@@ -160,6 +160,32 @@ with TestClient(server.app, base_url="http://127.0.0.1") as client:
     assert server._get_project_llm_profile(server.store.load(p["id"]))["model"] == "second-2"
     print("PASS: preferences, templates, project and default model resolution")
 
+    # Unconfigured settings should describe the same selectable defaults as runtime.
+    fixture_profiles = [
+        {"id": "no-renderer", "name": "No renderer", "kind": "image", "kinds": ["image"],
+         "provider": "openai", "model": "unclassified", "model_capabilities": {"unclassified": []}},
+        {"id": "mixed-renderer", "name": "Mixed renderer", "kind": "image", "kinds": ["image", "tts"],
+         "provider": "openai", "model": "voice", "enabled_models": ["voice", "scene"],
+         "model_capabilities": {"voice": ["tts"], "scene": ["image"]}},
+    ]
+    stored_setting = server.store.setting
+
+    def fixture_settings(key, default=None):
+        if key == "profiles":
+            return fixture_profiles
+        return stored_setting(key, default)
+
+    with patch.object(server.store, "setting", side_effect=fixture_settings):
+        config = client.get("/api/settings").raise_for_status().json()
+        for prefix, kind, model in (("image", "image", "scene"), ("audio", "tts", "voice")):
+            runtime = server.get_profile(kind)
+            assert (runtime["id"], runtime["model"]) == ("mixed-renderer", model)
+            assert config[f"{prefix}_provider_id"] == runtime["id"]
+            assert config[f"{prefix}_model"] == runtime["model"]
+        providers = client.get("/api/providers").raise_for_status().json()["providers"]
+        assert providers == config["providers"] == config["profiles"]
+    print("PASS: automatic settings and runtime select the same capability-compatible models")
+
     # New link uses new metadata and existing draft waits for confirmation.
     project = create(client, {"original_text": "旧原文", "working_text": "人工工作稿", "shots": [{"text": "人工工作稿"}]})
     uri = f"/api/projects/{project['id']}"

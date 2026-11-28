@@ -319,15 +319,23 @@ def get_profile(kind: str) -> dict[str, Any]:
         model_key = "audio_model" if kind == "tts" else kind + "_model"
         model = str(store.setting(model_key, "") or "").strip()
         return resolve_model(kind, f"{active_id.partition('::')[0]}::{model}" if model else active_id)
-    for p in list_profiles(include_retired=False):
-        if profile_supports_kind(p, kind):
-            choices = [model for model, kinds in declared_models(p).items() if kind in kinds]
-            if choices:
-                profile = profile_for_kind(p, kind)
-                if profile.get("model") not in choices:
-                    profile["model"] = choices[0]
-                return profile
-    raise ValueError(f"未找到可用的 {kind} 配置，请先在系统设置中配置")
+    profile = first_available_profile(kind, list_profiles())
+    if profile is None:
+        raise ValueError(f"未找到可用的 {kind} 配置，请先在系统设置中配置")
+    return profile
+
+
+def first_available_profile(kind: str, profiles: list[dict[str, Any]]) -> dict[str, Any] | None:
+    for raw in profiles:
+        if not profile_supports_kind(raw, kind):
+            continue
+        choices = [model for model, kinds in declared_models(raw).items() if kind in kinds]
+        if choices:
+            profile = profile_for_kind(raw, kind)
+            if profile.get("model") not in choices:
+                profile["model"] = choices[0]
+            return profile
+    return None
 
 
 def resolve_model(kind: str, spec: str = "") -> dict[str, Any]:
