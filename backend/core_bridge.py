@@ -11,7 +11,6 @@ import re
 import sys
 import threading
 import time
-import traceback
 from pathlib import Path
 from typing import Any, Awaitable, Callable
 
@@ -810,9 +809,13 @@ class TaskManager:
             except (Cancelled, asyncio.CancelledError):
                 completion = {"status": "cancelled", "error": "已停止当前任务", "message": "已停止当前任务"}
             except Exception as exc:
-                error = str(getattr(exc, "detail", "") or exc or type(exc).__name__)
+                try:
+                    error = str(getattr(exc, "detail", "") or exc)
+                except Exception:
+                    error = ""
+                error = error or type(exc).__name__
                 completion = {"status": "failed", "error": error, "message": f"失败：{error}"}
-                traceback.print_exc()
+                logger.exception("Task %s (%s) failed", tid, task_type)
             else:
                 completion = {"status": "succeeded", "percent": 100, "progress": 100, "result": result}
             finally:

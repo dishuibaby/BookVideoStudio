@@ -86,5 +86,34 @@ async def verify_queue_contract():
     print("PASS: task queue policies, independent lanes, cooperative cancellation and journal reads")
 
 
+async def verify_failed_exception_formatting():
+    history = root / "failure-journal"
+    tasks = TaskManager(history)
+
+    class BrokenError(Exception):
+        def __str__(self):
+            raise ValueError("fixture formatter failed")
+
+    async def broken(_token, _update):
+        raise BrokenError()
+
+    async def followup(_token, _update):
+        return {"finished": True}
+
+    first = tasks.submit("broken-format", broken, project_id="format-test")
+    queued = tasks.submit("next-task", followup, project_id="format-test")
+    assert queued["status"] == "queued"
+    await asyncio.sleep(0)
+    terminal = tasks.get(first["id"])
+    assert terminal["status"] == "failed" and terminal["error"] == "BrokenError", terminal
+    assert terminal["message"] == "失败：BrokenError"
+    assert TaskManager(history).get(first["id"]) == terminal
+    await asyncio.sleep(0)
+    assert tasks.get(queued["id"])["status"] == "succeeded"
+    assert not tasks.project_busy("format-test")
+    print("PASS: error formatting failure is persisted and releases the task lane")
+
+
 if __name__ == "__main__":
     asyncio.run(verify_queue_contract())
+    asyncio.run(verify_failed_exception_formatting())
