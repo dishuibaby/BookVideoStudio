@@ -397,7 +397,8 @@ def _project_payload(p: Project) -> dict[str, Any]:
     snap["image_model"] = str(snap.get("image_profile_id") or "")
     snap["audio_model"] = str(snap.get("tts_profile_id") or "")
     speed = snap.get("speed")
-    snap["speech_rate"] = speed if type(speed) in (int, float) and math.isfinite(speed) else 1.0
+    display_speed = speed if type(speed) in (int, float) and math.isfinite(speed) else 1.0
+    snap.update(dict.fromkeys(_PROJECT_FIELD_ALIASES["speed"], display_speed))
     snap["updated_at"] = str(snap.get("updated") or "")
 
     raw_shots = snap.get("shots") if isinstance(snap.get("shots"), list) else []
@@ -788,23 +789,22 @@ ALLOWED_PROJECT_FIELDS = {
     "subtitle_layout_version",
 }
 
-PROJECT_ALIAS_PAIRS: list[tuple[str, str]] = [
-    ("name", "title"),
-    ("video_url", "source_url"),
-    ("source_text", "original_text"),
-    ("draft_text", "working_text"),
-    ("aspect_ratio", "ratio"),
-    ("intake", "intake_info"),
-    ("show_person_name", "person_name_enabled"),
-    ("show_disclaimer", "disclaimer_enabled"),
-    ("art_style", "style_id"),
-    ("track", "category"),
-    ("image_model", "image_profile_id"),
-    ("audio_model", "tts_profile_id"),
-    ("voice", "voice_id"),
-    ("speech_speed", "speed"),
-    ("speech_rate", "speed"),
-]
+_PROJECT_FIELD_ALIASES = {
+    "title": ("name",),
+    "source_url": ("video_url",),
+    "original_text": ("source_text",),
+    "working_text": ("draft_text",),
+    "ratio": ("aspect_ratio",),
+    "intake_info": ("intake",),
+    "person_name_enabled": ("show_person_name",),
+    "disclaimer_enabled": ("show_disclaimer",),
+    "style_id": ("art_style",),
+    "category": ("track",),
+    "image_profile_id": ("image_model",),
+    "tts_profile_id": ("audio_model",),
+    "voice_id": ("voice",),
+    "speed": ("speech_speed", "speech_rate"),
+}
 
 
 def _resolve_style_id(val: str) -> str:
@@ -841,18 +841,23 @@ SHOT_ALIAS_PAIRS: list[tuple[str, str]] = [
 SHOT_FIELD_NAMES = set(Shot.__dataclass_fields__.keys())
 
 
-def _resolve_alias_value(payload: dict[str, Any], alias_key: str, canon_key: str, current_val: Any) -> tuple[bool, Any]:
-    has_alias = alias_key in payload and payload[alias_key] is not None
-    has_canon = canon_key in payload and payload[canon_key] is not None
-    if has_alias and has_canon:
-        if payload[alias_key] != current_val and payload[canon_key] == current_val:
-            return True, payload[alias_key]
-        return True, payload[canon_key]
-    if has_alias:
-        return True, payload[alias_key]
-    if has_canon:
-        return True, payload[canon_key]
-    return False, None
+def _resolve_alias_value(
+    payload: dict[str, Any], alias_keys: str | tuple[str, ...], canon_key: str, current_val: Any
+) -> tuple[bool, Any]:
+    canonical = payload.get(canon_key)
+    if canonical is not None and canonical != current_val:
+        return True, canonical
+    keys = (alias_keys,) if isinstance(alias_keys, str) else alias_keys
+    fallback = canonical
+    for key in reversed(keys):
+        value = payload.get(key)
+        if value is None:
+            continue
+        if value != current_val:
+            return True, value
+        if fallback is None:
+            fallback = value
+    return fallback is not None, fallback
 
 
 def _normalize_shot_dict(item: dict[str, Any], existing: Shot | None = None) -> dict[str, Any]:
@@ -882,9 +887,9 @@ def _apply_project_updates(p: Project, payload: dict[str, Any]) -> None:
     normalized = dict(payload)
 
     # Resolve bi-directional field aliases
-    for alias_key, canon_key in PROJECT_ALIAS_PAIRS:
+    for canon_key, aliases in _PROJECT_FIELD_ALIASES.items():
         cur = getattr(p, canon_key, None)
-        found, val = _resolve_alias_value(payload, alias_key, canon_key, cur)
+        found, val = _resolve_alias_value(payload, aliases, canon_key, cur)
         if found:
             normalized[canon_key] = val
 

@@ -139,6 +139,20 @@ with TestClient(server.app, base_url="http://127.0.0.1") as client:
         raise AssertionError("工作任务用旧快照覆盖了新提交")
     print("PASS: schema validation, local boundary, optimistic write")
 
+    current_speed = client.get(uri).raise_for_status().json()["project"]
+    baseline_speed = current_speed["speed"]
+    for payload, expected in (
+        ({"speed": baseline_speed, "speech_speed": 1.35, "speech_rate": baseline_speed}, 1.35),
+        ({"speed": 1.5, "speech_speed": 1.35, "speech_rate": 1.4}, 1.5),
+        ({"speech_speed": 1.1, "speech_rate": 1.5}, 1.1),
+        ({"speech_speed": 1.2, "speech_rate": 1.25}, 1.25),
+    ):
+        current_speed = client.put(uri, json=payload).raise_for_status().json()["project"]
+        assert current_speed["speed"] == expected, current_speed["speed"]
+        assert current_speed["speech_speed"] == current_speed["speech_rate"] == expected
+    assert client.get(uri).raise_for_status().json()["project"]["speech_speed"] == 1.25
+    print("PASS: TTS speed aliases preserve edits and return the same value")
+
     # Legacy task files and provider usage payloads share the records endpoint.
     stamp = server.now()
     task_id, old_task_id = server.uid(), server.uid()
