@@ -89,10 +89,16 @@ else:
 
 def result(client, response, status="succeeded"):
     response.raise_for_status()
-    tid = response.json()["task_id"]
+    submission = response.json()
+    tid = submission["task_id"]
+    assert set(submission) == {"task_id", "status", "task"}
+    assert submission["task"]["id"] == tid
+    assert submission["task"]["status"] == submission["status"]
     deadline = time.monotonic() + 12
     while time.monotonic() < deadline:
-        job = client.get(f"/api/tasks/{tid}").json()
+        job = client.get(f"/api/tasks/{tid}").raise_for_status().json()
+        assert job["task"] == {key: value for key, value in job.items() if key != "task"}
+        assert job["id"] == tid
         if job["status"] not in ("queued", "running", "cancelling"):
             assert job["status"] == status, job["error"]
             return job

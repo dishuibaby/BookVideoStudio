@@ -256,6 +256,10 @@ app.add_middleware(
 # ─────────────────────────────────────────────────────────────────────────────
 
 
+def _task_submission(record: dict[str, Any]) -> dict[str, Any]:
+    return {"task_id": record["id"], "status": record["status"], "task": record}
+
+
 def _load_project_or_404(pid: str) -> Project:
     try:
         return store.load(pid)
@@ -1619,7 +1623,7 @@ async def api_project_intake(pid: str, payload: dict[str, Any] = Body(...)) -> d
         return {"project": _project_payload(proj), "intake_info": info_clean}
 
     rec = tasks.submit("intake", work, project_id=pid, initial_message="正在处理视频链接与口播文案…")
-    return {"task_id": rec["id"], "status": rec["status"], "task": rec}
+    return _task_submission(rec)
 
 
 @app.post("/api/projects/{pid}/copy/format-paragraphs")
@@ -1777,7 +1781,7 @@ async def api_project_rewrite(pid: str, payload: dict[str, Any] = Body(default_f
                                     "rounds_tried": rounds_tried}}
 
     rec = tasks.submit("rewrite", work, project_id=pid, initial_message="正在处理文案…")
-    return {"task_id": rec["id"], "status": rec["status"], "task": rec}
+    return _task_submission(rec)
 
 
 @app.post("/api/projects/{pid}/copy/preflight")
@@ -1828,7 +1832,7 @@ async def api_project_copy_preflight(pid: str, payload: dict[str, Any] = Body(de
         }
 
     rec = tasks.submit("copy_preflight", work, project_id=pid, initial_message="正在进行文案合规预审…")
-    return {"task_id": rec["id"], "status": rec["status"], "task": rec}
+    return _task_submission(rec)
 
 
 def _copy_review_flags(before, after, *known_terms):
@@ -1977,7 +1981,7 @@ async def api_project_split(pid: str, payload: dict[str, Any] = Body(default_fac
         return finish(min_shots)
 
     rec = tasks.submit("split", work, project_id=pid, initial_message="正在拆分分镜…")
-    return {"task_id": rec["id"], "status": rec["status"], "task": rec}
+    return _task_submission(rec)
 
 
 @app.post("/api/projects/{pid}/shots/apply-split")
@@ -2035,7 +2039,7 @@ async def api_video_titles(pid: str) -> dict[str, Any]:
 
     rec = tasks.submit("video_titles", work, project_id=pid, operation=signature,
                        initial_message="正在生成视频标题候选…")
-    return {"task_id": rec["id"], "status": rec["status"], "task": rec}
+    return _task_submission(rec)
 
 
 @app.post("/api/projects/{pid}/video-titles/apply")
@@ -2145,7 +2149,7 @@ async def api_project_prompts(pid: str, payload: dict[str, Any] = Body(default_f
         return {"project": _project_payload(_load_project_or_404(pid)), "prepared": len(indices)}
 
     rec = tasks.submit("prompts", work, project_id=pid, initial_message="正在生成分镜画面提示词…")
-    return {"task_id": rec["id"], "status": rec["status"], "task": rec}
+    return _task_submission(rec)
 
 
 IMAGE_RESULT_FIELDS = ("image", "image_hash", "image_history", "style_snapshot", "prompt")
@@ -2352,7 +2356,7 @@ async def api_project_images(pid: str, payload: dict[str, Any] = Body(default_fa
     dup_policy = str(payload.get("duplicate_policy") or "dedup").strip().lower()
     rec = tasks.submit("images", work, project_id=pid, lane="images", operation=operation, phase="prepare",
                        initial_message="正在生成分镜图片…", duplicate_policy=dup_policy)
-    return {"task_id": rec["id"], "status": rec["status"], "task": rec}
+    return _task_submission(rec)
 
 
 @app.post("/api/projects/{pid}/shots/{shot_ref}/upload-image")
@@ -2443,7 +2447,7 @@ async def api_upload_shot_audio(
     if background:
         rec = tasks.submit("audio_import", work, project_id=pid, lane="audio", operation=original.id,
                            phase="audio_process", initial_message="音频已上传，准备导入本镜…")
-        return {"task_id": rec["id"], "status": rec["status"], "task": rec}
+        return _task_submission(rec)
     return await work(bridge.CancelToken(), lambda *_args, **_kwargs: None)
 
 
@@ -2549,7 +2553,7 @@ async def api_cover_extract(pid: str, payload: dict[str, Any] = Body(default_fac
 
     rec = tasks.submit("cover_extract", work, project_id=pid, lane="cover-extract",
                        initial_message="正在提取副标题和画面内容…")
-    return {"task_id": rec["id"], "status": rec["status"], "task": rec}
+    return _task_submission(rec)
 
 
 COVER_NEGATIVE_PROMPT = (
@@ -2651,7 +2655,7 @@ async def api_cover_generate(pid: str, payload: dict[str, Any] = Body(...)) -> d
     dup_policy = str(payload.get("duplicate_policy") or "dedup").strip().lower()
     rec = tasks.submit("cover_generate", work, project_id=pid, operation="cover",
                        initial_message="正在生成封面图…", duplicate_policy=dup_policy)
-    return {"task_id": rec["id"], "status": rec["status"], "task": rec}
+    return _task_submission(rec)
 
 
 @app.put("/api/projects/{pid}/cover/selection")
@@ -2820,7 +2824,7 @@ async def api_project_tts(pid: str, payload: dict[str, Any] = Body(default_facto
     dup_policy = str(payload.get("duplicate_policy") or "dedup").strip().lower()
     rec = tasks.submit("tts", work, project_id=pid, phase="prepare", operation=shot_ref or "batch",
                        initial_message="正在读取旁白和配音设置…", duplicate_policy=dup_policy)
-    return {"task_id": rec["id"], "status": rec["status"], "task": rec}
+    return _task_submission(rec)
 
 
 @app.post("/api/projects/{pid}/preview-frame")
@@ -2938,7 +2942,7 @@ async def api_project_export(pid: str, payload: dict[str, Any] = Body(default_fa
         return {"export_path": export_path, "project": _project_payload(latest)}
 
     rec = tasks.submit("export", work, project_id=pid, initial_message="正在导出剪映草稿…")
-    return {"task_id": rec["id"], "status": rec["status"], "task": rec}
+    return _task_submission(rec)
 
 
 @app.post("/api/projects/{pid}/bgm")
@@ -3130,7 +3134,7 @@ async def api_whisper_transcribe(
         }
 
     rec = tasks.submit("whisper_transcribe", work, phase="prepare_audio", initial_message="准备本地 Whisper 语音识别…")
-    return {"task_id": rec["id"], "status": rec["status"], "task": rec}
+    return _task_submission(rec)
 
 
 @app.post("/api/whisper/calibrate")
@@ -3174,7 +3178,7 @@ async def api_whisper_calibrate(payload: dict[str, Any] = Body(...)) -> dict[str
         return {"cues": new_cues, "cal_changed": changed, "srt": srt}
 
     rec = tasks.submit("whisper_calibrate", work, phase="calibrate", initial_message="正在校准字幕…")
-    return {"task_id": rec["id"], "status": rec["status"], "task": rec}
+    return _task_submission(rec)
 
 
 @app.post("/api/whisper/align-preview")
@@ -3296,7 +3300,7 @@ async def _submit_alignment(payload, preview_input=None):
         return {"applied": applied, "project": _project_payload(latest)}
 
     rec = tasks.submit("whisper_align_apply", work, project_id=project_id, lane="audio", operation="alignment-apply", phase="cut", initial_message="正在准备逐镜切分…")
-    return {"task_id": rec["id"], "status": rec["status"], "task": rec}
+    return _task_submission(rec)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -3888,7 +3892,7 @@ async def api_lab_image(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
         return info
 
     rec = tasks.submit("lab_image", work, initial_message="正在生成测试图片…")
-    return {"task_id": rec["id"], "status": rec["status"], "task": rec}
+    return _task_submission(rec)
 
 
 @app.post("/api/lab/tts")
@@ -3919,7 +3923,7 @@ async def api_lab_tts(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
         return info
 
     rec = tasks.submit("lab_tts", work, phase="prepare", initial_message="正在合成测试配音…")
-    return {"task_id": rec["id"], "status": rec["status"], "task": rec}
+    return _task_submission(rec)
 
 
 @app.get("/api/lab/history/{kind}")
@@ -4481,7 +4485,7 @@ async def api_project_audio_align_upload(
 
     rec = tasks.submit("audio_align_upload", work, project_id=pid, lane="audio", phase="prepare_audio",
                        initial_message="录音已上传，准备处理音轨…")
-    return {"task_id": rec["id"], "status": rec["status"], "task": rec}
+    return _task_submission(rec)
 
 
 @app.post("/api/projects/{pid}/audio/apply-alignment")
@@ -4828,7 +4832,7 @@ async def api_tools_subtitle_match_project(
     if background:
         rec = tasks.submit("subtitle_match", work, project_id=project_id, lane="audio",
                            phase="match", initial_message="正在准备字幕匹配…")
-        return {"task_id": rec["id"], "status": rec["status"], "task": rec}
+        return _task_submission(rec)
     return await work(bridge.CancelToken(), lambda *_args, **_kwargs: None)
 
 
