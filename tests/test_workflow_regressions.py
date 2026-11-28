@@ -186,6 +186,29 @@ with TestClient(server.app, base_url="http://127.0.0.1") as client:
         assert providers == config["providers"] == config["profiles"]
     print("PASS: automatic settings and runtime select the same capability-compatible models")
 
+    # A concurrent settings change must not mix one provider revision with another's capabilities.
+    original_profile = {
+        "id": "snapshot-provider", "kind": "llm", "kinds": ["llm", "image"],
+        "provider": "openai", "model": "caption", "models": {"image": "paint"},
+        "enabled_models": ["caption", "paint"],
+        "model_capabilities": {"caption": ["llm", "vision"], "paint": ["image"]},
+    }
+    changed_profile = {**original_profile, "model_capabilities": {"caption": ["llm"], "paint": ["image"]}}
+    with patch.object(server.bridge, "list_profiles", side_effect=[[original_profile], [changed_profile]]) as read:
+        selected = server.bridge.resolve_model("vision", "snapshot-provider::caption")
+        assert selected["kind"] == "llm" and selected["model"] == "caption"
+        assert read.call_count == 1
+    with patch.object(server.bridge, "list_profiles", return_value=[original_profile]):
+        assert server.bridge.resolve_model("image", "snapshot-provider")["model"] == "paint"
+        try:
+            server.bridge.resolve_model("image", "snapshot-provider::caption")
+        except ValueError as error:
+            assert "未启用对应能力" in str(error)
+        else:
+            raise AssertionError("a declared model cannot be reused for a different capability")
+    assert original_profile["kind"] == "llm" and original_profile["model"] == "caption"
+    print("PASS: explicit model resolution validates and projects one provider snapshot")
+
     # New link uses new metadata and existing draft waits for confirmation.
     project = create(client, {"original_text": "旧原文", "working_text": "人工工作稿", "shots": [{"text": "人工工作稿"}]})
     uri = f"/api/projects/{project['id']}"

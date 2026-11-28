@@ -301,15 +301,17 @@ def list_profiles(*, include_retired: bool = False) -> list[dict[str, Any]]:
     return [p for p in merged if new_selectable_profile(p)]
 
 
+def _profile_for_required_kind(profile: dict[str, Any], kind: str) -> dict[str, Any]:
+    if not profile_supports_kind(profile, kind):
+        names = {"llm": "文案模型", "image": "绘图服务", "tts": "配音服务"}
+        raise ValueError(f"{names.get(kind, kind)}的配置用途不匹配，请在系统设置中重新选择")
+    return profile_for_kind(profile, kind)
+
+
 def get_profile_by_id(pid: str, expected_kind: str | None = None) -> dict[str, Any]:
-    for p in list_profiles(include_retired=True):
-        if p.get("id") == pid:
-            if expected_kind and not profile_supports_kind(p, expected_kind):
-                names = {"llm": "文案模型", "image": "绘图服务", "tts": "配音服务"}
-                raise ValueError(
-                    f"{names.get(expected_kind, expected_kind)}的配置用途不匹配，请在系统设置中重新选择"
-                )
-            return profile_for_kind(p, expected_kind) if expected_kind else copy.deepcopy(p)
+    for profile in list_profiles(include_retired=True):
+        if profile.get("id") == pid:
+            return _profile_for_required_kind(profile, expected_kind) if expected_kind else copy.deepcopy(profile)
     raise ValueError("API 配置不存在，请在系统设置中重新选择")
 
 
@@ -342,13 +344,13 @@ def resolve_model(kind: str, spec: str = "") -> dict[str, Any]:
     if not spec:
         return get_profile(kind)
     pid, _, model = spec.partition("::")
-    raw = get_profile_by_id(pid.strip(), "llm" if kind == "vision" else kind)
-    profile = raw
+    raw = get_profile_by_id(pid.strip())
+    profile = _profile_for_required_kind(raw, "llm" if kind == "vision" else kind)
     if retired_profile_reason(profile):
         raise ValueError("所选供应商已停用，请重新选择")
     if model.strip():
         profile["model"] = model.strip()
-    if kind not in declared_models(get_profile_by_id(pid.strip())).get(profile.get("model", ""), []):
+    if kind not in declared_models(raw).get(profile.get("model", ""), []):
         raise ValueError("此模型未启用对应能力，请在供应商设置中确认用途")
     return profile
 
