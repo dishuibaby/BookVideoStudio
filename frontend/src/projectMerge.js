@@ -39,6 +39,34 @@ export function mergeProjectEdit(base, local, remote) {
   return { project: same(project, remote) ? remote : project, conflicts };
 }
 
+export function getProjectPathValue(root, path) {
+  return path.reduce((value, key) => Array.isArray(value)
+    ? value.find((item) => item?.id === key) : value?.[key], root);
+}
+
+function unresolvedConflicts(local, conflicts) {
+  return conflicts.filter(({ path, remote }) => !same(remote, getProjectPathValue(local, path)));
+}
+
+export function updateProjectLocal(state, local) {
+  return {
+    ...state,
+    local: same(local, state.base) ? state.base : local,
+    conflicts: unresolvedConflicts(local, state.conflicts),
+  };
+}
+
+export function rebaseProjectEdit(state, fresh, sent = null) {
+  if (fresh?.id !== state.base?.id || fresh?.updated < state.base?.updated) return state;
+  if (!sent && fresh?.updated === state.base?.updated) return state;
+  const merged = mergeProjectEdit(sent || state.base, state.local, fresh);
+  const previous = sent ? [] : state.conflicts.map((item) => ({
+    ...item, remote: getProjectPathValue(fresh, item.path),
+  }));
+  const conflictsByField = new Map([...previous, ...merged.conflicts].map((item) => [JSON.stringify(item.path), item]));
+  return { base: fresh, local: merged.project, conflicts: unresolvedConflicts(merged.project, [...conflictsByField.values()]) };
+}
+
 export function applyProjectValue(root, [key, ...rest], value) {
   if (key === undefined) return value;
   if (Array.isArray(root)) {

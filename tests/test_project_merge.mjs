@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mergeProjectEdit, applyProjectValue } from '../frontend/src/projectMerge.js';
+import { mergeProjectEdit, applyProjectValue, rebaseProjectEdit, updateProjectLocal } from '../frontend/src/projectMerge.js';
 
 const original = { title: 'old', book_name: 'existing', shots: [{ id: 's1', text: 'old narration', image: 'old.png' }] };
 const editor = { ...original, title: 'my title', book_name: 'my book', shots: [{ ...original.shots[0], text: 'my narration' }] };
@@ -51,3 +51,19 @@ assert.deepEqual(conflictingSubtitles.conflicts, [{
   path: ['shots', 'first', 'subtitles'], remote: [cueB, cueA],
 }]);
 console.log('PASS: project merge ignores object key order while preserving ordered cue arrays');
+
+const editBase = { id: 'project', updated: '1', title: '旧标题', comment_guide: '' };
+const editState = { base: editBase, local: { ...editBase, title: '本地标题' }, conflicts: [] };
+const pending = rebaseProjectEdit(editState, { ...editBase, updated: '2', title: '后台标题' });
+assert.deepEqual(pending.conflicts, [{ path: ['title'], remote: '后台标题' }]);
+const stillPending = rebaseProjectEdit(pending, { ...pending.base, updated: '3', comment_guide: '附加引导' });
+assert.deepEqual(stillPending.conflicts, pending.conflicts);
+const alignedLocally = updateProjectLocal(stillPending, { ...stillPending.local, title: '后台标题' });
+assert.deepEqual(alignedLocally.conflicts, []);
+assert.equal(alignedLocally.local, stillPending.base);
+const converged = { ...stillPending.base, updated: '4', title: '本地标题' };
+const resolved = rebaseProjectEdit(stillPending, converged);
+assert.deepEqual(resolved.conflicts, []);
+assert.equal(resolved.local, converged);
+assert.equal(rebaseProjectEdit(resolved, pending.base), resolved);
+console.log('PASS: conflicts remain active only while local and remote values differ');

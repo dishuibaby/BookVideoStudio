@@ -31,7 +31,7 @@ import {
   Download,
 } from 'lucide-react';
 import { api, pollTask, mediaUrl } from '../api';
-import { mergeProjectEdit, applyProjectValue } from '../projectMerge';
+import { applyProjectValue, getProjectPathValue, rebaseProjectEdit, updateProjectLocal } from '../projectMerge';
 import { jianyingOptions } from '../jianyingOptions';
 import {
   SegGroup,
@@ -150,13 +150,6 @@ const FIELD_LABELS = {
   edit_config: '剪辑配置',
 };
 
-function getProjectPathValue(root, path) {
-  return (path || []).reduce(
-    (value, key) => (Array.isArray(value) ? value.find((item) => item?.id === key) : value?.[key]),
-    root
-  );
-}
-
 function formatConflictLabel(path, shots = []) {
   if (!Array.isArray(path) || !path.length) return '项目数据';
   if (path[0] === 'shots') {
@@ -201,21 +194,10 @@ export default function StudioPage({
   const [editState, setEditState] = useState({ local: project, base: project, conflicts: [] });
   const { local: localProj, base: savedProject, conflicts } = editState;
   const selectedLlm = localProj.llm_profile_id ?? localProj.llm_model ?? '';
-  const setLocalProj = (update) => setEditState((prev) => ({
-    ...prev, local: typeof update === 'function' ? update(prev.local) : update,
-  }));
-  const receiveProject = (fresh, sent = null) => setEditState((prev) => {
-    if (fresh?.id !== prev.base?.id || fresh?.updated < prev.base?.updated) return prev;
-    if (!sent && fresh?.updated === prev.base?.updated) return prev;
-    const merged = mergeProjectEdit(sent || prev.base, prev.local, fresh);
-    const previous = sent ? [] : prev.conflicts.map((item) => {
-      const remote = item.path.reduce((value, key) => Array.isArray(value)
-        ? value.find((shot) => shot.id === key) : value?.[key], fresh);
-      return { ...item, remote };
-    });
-    const conflictsByField = new Map([...previous, ...merged.conflicts].map((item) => [JSON.stringify(item.path), item]));
-    return { base: fresh, local: merged.project, conflicts: [...conflictsByField.values()] };
-  });
+  const setLocalProj = (update) => setEditState((prev) => updateProjectLocal(
+    prev, typeof update === 'function' ? update(prev.local) : update,
+  ));
+  const receiveProject = (fresh, sent = null) => setEditState((prev) => rebaseProjectEdit(prev, fresh, sent));
   const [saving, setSaving] = useState(false);
 
   // Step 1: Intake & Comment Guide
