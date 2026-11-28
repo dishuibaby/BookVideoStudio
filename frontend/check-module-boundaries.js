@@ -6,17 +6,26 @@ const pureModules = new Set(['jianyingOptions.js', 'projectMerge.js', 'providerM
 const isPage = (id) => id.startsWith('pages/');
 const isComponent = (id) => id.startsWith('components/');
 
+function dependencyPath(graph, source, forbidden) {
+  const seen = new Set([source]);
+  const paths = [[source]];
+  for (const path of paths) {
+    for (const target of graph.get(path.at(-1)) ?? []) {
+      if (seen.has(target)) continue;
+      const next = [...path, target];
+      if (forbidden(target)) return next;
+      seen.add(target);
+      paths.push(next);
+    }
+  }
+  return null;
+}
+
 export function checkModuleBoundaries(graph) {
   for (const [source, imports] of graph) {
     for (const target of imports) {
       if (entryModules.has(target) && !entryModules.has(source)) {
         throw new Error(`${source} imports application entry ${target}`);
-      }
-      if ((isComponent(source) || source === 'api.js') && isPage(target)) {
-        throw new Error(`${source} imports page ${target}`);
-      }
-      if (pureModules.has(source) && (target === 'api.js' || isComponent(target) || isPage(target))) {
-        throw new Error(`${source} imports UI or transport module ${target}`);
       }
     }
   }
@@ -36,6 +45,16 @@ export function checkModuleBoundaries(graph) {
   }
 
   for (const source of graph.keys()) visit(source);
+  for (const source of graph.keys()) {
+    if (isComponent(source) || source === 'api.js') {
+      const path = dependencyPath(graph, source, isPage);
+      if (path) throw new Error(`${source} imports page: ${path.join(' -> ')}`);
+    }
+    if (pureModules.has(source)) {
+      const path = dependencyPath(graph, source, (target) => target === 'api.js' || isComponent(target) || isPage(target));
+      if (path) throw new Error(`${source} imports UI or transport module: ${path.join(' -> ')}`);
+    }
+  }
 }
 
 export function studioModuleBoundaries() {

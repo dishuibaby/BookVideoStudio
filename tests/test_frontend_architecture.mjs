@@ -21,3 +21,21 @@ test('rejects reverse dependencies and cycles in frontend imports', () => {
     ['components/Second.jsx', ['components/First.jsx']],
   ])), /First\.jsx -> components\/Second\.jsx -> components\/First\.jsx/);
 });
+
+test('rejects forbidden imports reached through intermediate modules', () => {
+  assert.throws(() => checkModuleBoundaries(new Map([
+    ['taskStatus.js', ['observer.js']],
+    ['observer.js', ['api.js']],
+  ])), /taskStatus\.js -> observer\.js -> api\.js/);
+
+  assert.throws(() => checkModuleBoundaries(new Map([
+    ['components/UiKit.jsx', ['sharedNavigation.js']],
+    ['sharedNavigation.js', ['pages/Studio.jsx']],
+  ])), /components\/UiKit\.jsx -> sharedNavigation\.js -> pages\/Studio\.jsx/);
+
+  assert.doesNotThrow(() => checkModuleBoundaries(new Map([
+    ['components/UiKit.jsx', ['api.js']],
+    ['api.js', ['taskStatus.js']],
+    ['taskStatus.js', ['helpers.js']],
+  ])));
+});

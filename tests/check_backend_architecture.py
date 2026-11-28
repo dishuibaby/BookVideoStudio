@@ -9,10 +9,11 @@ from tokenize import open as open_source
 backend = Path(__file__).resolve().parent.parent / "backend"
 domain_helpers = {"project_copy", "project_validation", "studio_cover", "whisper_chunked"}
 entry_modules = {"server", "start_backend"}
+http_infrastructure = {"fastapi", "starlette"}
 
 
-def module_for(path):
-    parts = path.relative_to(backend).with_suffix("").parts
+def module_for(path, root):
+    parts = path.relative_to(root).with_suffix("").parts
     return ".".join(parts[:-1] if parts[-1] == "__init__" else parts)
 
 
@@ -36,8 +37,23 @@ def local_modules(import_name, modules):
             yield prefix
 
 
-def check_backend_imports():
-    paths = {module_for(path): path for path in backend.rglob("*.py")}
+def dependency_path_to_http(graph, source):
+    seen = {source}
+    paths = [(source,)]
+    for path in paths:
+        for target in sorted(graph.get(path[-1], ())):
+            if target in seen:
+                continue
+            next_path = (*path, target)
+            if target in http_infrastructure:
+                return next_path
+            seen.add(target)
+            paths.append(next_path)
+    return None
+
+
+def check_backend_imports(root=backend):
+    paths = {module_for(path, root): path for path in root.rglob("*.py")}
     graph = {}
     for module, path in sorted(paths.items()):
         package = module if path.name == "__init__.py" else module.rpartition(".")[0]
@@ -45,19 +61,20 @@ def check_backend_imports():
             tree = ast.parse(source.read(), filename=str(path))
         imports = set(imported_modules(tree, package))
         dependencies = {name for item in imports for name in local_modules(item, paths)}
-        graph[module] = dependencies - {module}
+        http_imports = {item.partition(".")[0] for item in imports} & http_infrastructure
+        graph[module] = (dependencies - {module}) | http_imports
 
         if module not in entry_modules and dependencies & entry_modules:
             raise AssertionError(f"{module} imports an entry point: {sorted(dependencies & entry_modules)}")
-        if module in domain_helpers:
-            forbidden = {name for name in imports if name.partition(".")[0] in {"fastapi", "starlette"}}
-            if forbidden:
-                raise AssertionError(f"{module} imports HTTP infrastructure: {sorted(forbidden)}")
 
     try:
         tuple(TopologicalSorter(graph).static_order())
     except CycleError as error:
         raise AssertionError(f"Backend import cycle: {' -> '.join(error.args[1])}") from error
+    for source in sorted(domain_helpers & graph.keys()):
+        path = dependency_path_to_http(graph, source)
+        if path:
+            raise AssertionError(f"{source} imports HTTP infrastructure: {' -> '.join(path)}")
     print(f"PASS: backend import directions and cycle check ({len(graph)} modules)")
 
 
