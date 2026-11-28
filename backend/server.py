@@ -15,6 +15,7 @@ import tempfile
 import time
 from contextlib import asynccontextmanager
 from collections import Counter
+from dataclasses import replace
 from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Any
@@ -2754,15 +2755,14 @@ async def api_project_tts(pid: str, payload: dict[str, Any] = Body(default_facto
                         )
                     info["tts_safety_rewritten"] = True
                 update(f"正在整理第 {i + 1} 镜的音频和字幕", phase="audio_process", work=(completed, total, "镜"))
-                s.audio = info["path"]
-                s.duration_us = info["duration_us"]
+                audio_path, duration_us, audio_hash = info["path"], info["duration_us"], info["input_hash"]
                 subs = info.get("subtitles") or []
                 if not subs and s.text.strip():
                     from app.whisper_asr import split_caption_text
                     parts = split_caption_text(s.text.strip(), max(6, int(proj.subtitle_max_chars or 9)))
-                    if s.duration_us <= 0:
+                    if duration_us <= 0:
                         raise ValueError("配音时长无效")
-                    if s.duration_us < len(parts) * 1000:
+                    if duration_us < len(parts) * 1000:
                         parts = [s.text.strip()]
                     total_chars = max(1, sum(len(pt) for pt in parts))
                     cur_us = 0
@@ -2770,7 +2770,7 @@ async def api_project_tts(pid: str, payload: dict[str, Any] = Body(default_facto
                     subs = []
                     for idx_pt, pt in enumerate(parts):
                         consumed_chars += len(pt)
-                        ed_us = s.duration_us if idx_pt == len(parts) - 1 else round(s.duration_us * consumed_chars / total_chars)
+                        ed_us = duration_us if idx_pt == len(parts) - 1 else round(duration_us * consumed_chars / total_chars)
                         subs.append(
                             {
                                 "id": uid(),
@@ -2781,25 +2781,29 @@ async def api_project_tts(pid: str, payload: dict[str, Any] = Body(default_facto
                             }
                         )
                         cur_us = ed_us
-                s.subtitles = subs
-                s.audio_hash = info["input_hash"]
-                s.audio_history.append({**info, "source": "tts"})
-                s.status = "配音已完成"
+                proj.shots[i] = replace(
+                    s, audio=audio_path, duration_us=duration_us, subtitles=subs, audio_hash=audio_hash,
+                    audio_history=[*s.audio_history, {**info, "source": "tts"}], status="配音已完成",
+                )
                 if token.event.is_set():
-                    bridge.remember_material_inputs(proj)
-                    bridge.preserve_task_candidate(proj)
+                    if not project_issues(proj):
+                        bridge.remember_material_inputs(proj)
+                        bridge.preserve_task_candidate(proj)
                     token.check()
                 update(f"正在写入第 {i + 1} 镜配音和字幕", phase="write", work=(completed, total, "镜"))
                 proj.touch()
                 store.save(proj)
-                completed += 1
-                update(f"第 {i + 1} 镜已写入", work=(completed, total, "镜"))
             except (bridge.Cancelled, bridge.ProjectConflict):
                 raise
             except Exception as exc:
+                proj.shots[i] = s
+                token.check()
                 s.status = "配音失败"
-                store.save(proj)
+                store.save(proj, preserve_conflict=False)
                 errors.append(f"第 {i+1} 镜：{exc}")
+            else:
+                completed += 1
+                update(f"第 {i + 1} 镜已写入", work=(completed, total, "镜"))
 
         if len(errors) == total:
             raise ValueError("；".join(errors))

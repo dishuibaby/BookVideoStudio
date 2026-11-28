@@ -544,6 +544,51 @@ with TestClient(server.app, base_url="http://127.0.0.1") as client:
     assert subtitles[-1]["end_us"] == 100_000
     print("PASS: short TTS fallback stays within its declared duration (local double)")
 
+    # A rejected render may change status, but must leave all prior media fields intact.
+    short_route = f"/api/projects/{short['id']}"
+    saved_audio_fields = ("audio", "duration_us", "subtitles", "audio_hash", "audio_history")
+    for incomplete in (
+        {"path": str(sample_wav), "duration_us": 200_000},
+        {"path": str(sample_wav), "duration_us": 200_000, "input_hash": "invalid-cue",
+         "subtitles": [{"start_us": 0, "end_us": 300_000, "text": "越过音频结尾"}]},
+    ):
+        async def bad_audio(*_args, **_kwargs):
+            return incomplete
+
+        with patch.object(server, "get_tts_profile", lambda *_: {}), patch.object(
+            server.API, "__init__", lambda *a, **k: None
+        ), patch.object(server.API, "synthesize", bad_audio):
+            failed_tts = result(client, client.post(short_route + "/audio/tts", json={
+                "shot_ref": tts_shot["id"],
+            }), "failed")
+        assert not failed_tts.get("unadopted")
+        retained = client.get(short_route).raise_for_status().json()["project"]["shots"][0]
+        assert retained["status"] == "配音失败"
+        assert {key: retained[key] for key in saved_audio_fields} == {key: tts_shot[key] for key in saved_audio_fields}
+    write_json = server.bridge.atomic_json
+    failed_tts_writes = []
+
+    def fail_staged_tts_write(path, payload):
+        if path.name == "project.json" and payload["id"] == short["id"] and payload["shots"][0]["audio"] == str(sample_wav):
+            failed_tts_writes.append(path)
+            raise OSError("fixture TTS mirror write failure")
+        write_json(path, payload)
+
+    async def valid_uncommitted_audio(*_args, **_kwargs):
+        return {**await short_audio(), "path": str(sample_wav)}
+
+    with patch.object(server, "get_tts_profile", lambda *_: {}), patch.object(
+        server.API, "__init__", lambda *a, **k: None
+    ), patch.object(server.API, "synthesize", valid_uncommitted_audio), patch.object(
+        server.bridge, "atomic_json", fail_staged_tts_write
+    ):
+        failed_tts = result(client, client.post(short_route + "/audio/tts", json={"shot_ref": tts_shot["id"]}), "failed")
+    assert len(failed_tts_writes) == 1 and "fixture TTS mirror write failure" in failed_tts["error"]
+    preserved = client.get(short_route).raise_for_status().json()["project"]["shots"][0]
+    assert preserved["status"] == "配音失败"
+    assert {key: preserved[key] for key in saved_audio_fields} == {key: tts_shot[key] for key in saved_audio_fields}
+    print("PASS: TTS validation and write failures preserve prior audio, duration, subtitles and history")
+
     # Saved media remains linked until the user confirms adoption or generates new input.
     opened = client.get(f"/api/projects/{imported['id']}").raise_for_status().json()["project"]
     route = f"/api/projects/{opened['id']}"
@@ -721,7 +766,7 @@ with TestClient(server.app, base_url="http://127.0.0.1") as client:
     async def delayed_tts(_api, _text, _voice, _speed, directory, _scope, **_kwargs):
         invoked.set()
         assert await asyncio.to_thread(release.wait, 5)
-        path = Path(directory) / "conflict-candidate.wav"
+        path = Path(directory) / f"{server.uid()}-candidate.wav"
         path.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(sample_wav, path)
         return {**await short_audio(), "path": str(path)}
@@ -744,6 +789,29 @@ with TestClient(server.app, base_url="http://127.0.0.1") as client:
     assert adopted_shot["duration_us"] == 100_000 and adopted_shot["subtitles"]
     assert adopted_shot["audio_history"][-1]["path"] == audio_option["path"]
     print("PASS: concurrent TTS candidate is adoptable with its duration, subtitles and history")
+
+    async def delayed_invalid_tts(*args, **kwargs):
+        return {**await delayed_tts(*args, **kwargs),
+                "subtitles": [{"start_us": 0, "end_us": 200_000, "text": "超出音频"}]}
+
+    for provider, valid in ((delayed_invalid_tts, False), (delayed_tts, True)):
+        invoked.clear()
+        release.clear()
+        with patch.object(server, "get_tts_profile", lambda *_: {}), patch.object(
+            server.API, "__init__", lambda *a, **k: None
+        ), patch.object(server.API, "synthesize", provider):
+            queued = client.post(audio_project_route + "/audio/tts", json={"shot_ref": adopted_shot["id"]})
+            assert invoked.wait(5)
+            task_id = queued.json()["task_id"]
+            client.post(f"/api/tasks/{task_id}/cancel").raise_for_status()
+            release.set()
+            cancelled = result(client, queued, "cancelled")
+        assert bool(cancelled.get("unadopted")) == valid
+        candidates = client.get(audio_project_route + "/unadopted-media").raise_for_status().json()["items"]
+        assert [item["task_id"] for item in candidates] == ([task_id] if valid else [])
+        saved = client.get(audio_project_route).raise_for_status().json()["project"]["shots"][0]
+        assert saved["audio"] == adopted_shot["audio"]
+    print("PASS: cancelled TTS preserves only valid completed media as a candidate")
 
     # Release one batch image after preview, apply audio while other images are running,
     # then drain the two queued single-shot requests in order.
