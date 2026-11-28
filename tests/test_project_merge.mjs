@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mergeProjectEdit, applyProjectValue, rebaseProjectEdit, updateProjectLocal } from '../frontend/src/projectMerge.js';
+import { mergeProjectEdit, applyProjectValue, rebaseProjectEdit, resolveProjectEdit, updateProjectLocal } from '../frontend/src/projectMerge.js';
 
 const original = { title: 'old', book_name: 'existing', shots: [{ id: 's1', text: 'old narration', image: 'old.png' }] };
 const editor = { ...original, title: 'my title', book_name: 'my book', shots: [{ ...original.shots[0], text: 'my narration' }] };
@@ -67,3 +67,30 @@ assert.deepEqual(resolved.conflicts, []);
 assert.equal(resolved.local, converged);
 assert.equal(rebaseProjectEdit(resolved, pending.base), resolved);
 console.log('PASS: conflicts remain active only while local and remote values differ');
+
+
+const initialStoryboard = { id: 'story', updated: '1', shots: [{ id: 'old', text: '原旁白' }] };
+const editingStoryboard = { ...initialStoryboard, shots: [{ id: 'old', text: '手工旁白' }] };
+const storyboardEdit = { base: initialStoryboard, local: editingStoryboard, conflicts: [] };
+const conflictingShot = rebaseProjectEdit(storyboardEdit, {
+  ...initialStoryboard, updated: '2', shots: [{ id: 'old', text: '后台旁白' }],
+});
+assert.deepEqual(conflictingShot.conflicts.map((entry) => entry.path), [['shots', 'old', 'text']]);
+const newStoryboard = { ...initialStoryboard, updated: '3', shots: [{ id: 'new', text: '新分镜' }] };
+const pendingStoryboard = rebaseProjectEdit(conflictingShot, newStoryboard);
+assert.deepEqual(pendingStoryboard.conflicts, [{ path: ['shots'], remote: newStoryboard.shots }]);
+assert.deepEqual(pendingStoryboard.local.shots, editingStoryboard.shots);
+assert.equal(resolveProjectEdit(pendingStoryboard, true, ['shots', 'old', 'text']), pendingStoryboard);
+const keptStoryboard = resolveProjectEdit(pendingStoryboard, false);
+assert.deepEqual(keptStoryboard.local.shots, editingStoryboard.shots);
+assert.deepEqual(keptStoryboard.conflicts, []);
+const acceptedStoryboard = resolveProjectEdit(pendingStoryboard, true);
+assert.equal(acceptedStoryboard.local, newStoryboard);
+assert.deepEqual(acceptedStoryboard.conflicts, []);
+
+const revisedTitle = rebaseProjectEdit(pending, { ...pending.base, updated: '3', title: '后台最新标题' });
+const acceptedTitle = resolveProjectEdit(revisedTitle, true, ['title']);
+assert.equal(acceptedTitle.local, revisedTitle.base);
+assert.equal(acceptedTitle.local.title, '后台最新标题');
+assert.deepEqual(acceptedTitle.conflicts, []);
+console.log('PASS: structural conflicts supersede child conflicts and resolution uses the latest remote value');

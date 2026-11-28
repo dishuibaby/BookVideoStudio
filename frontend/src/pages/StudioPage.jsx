@@ -31,7 +31,7 @@ import {
   Download,
 } from 'lucide-react';
 import { api, pollTask, mediaUrl } from '../api';
-import { applyProjectValue, getProjectPathValue, rebaseProjectEdit, updateProjectLocal } from '../projectMerge';
+import { getProjectPathValue, rebaseProjectEdit, resolveProjectEdit, updateProjectLocal } from '../projectMerge';
 import { jianyingOptions } from '../jianyingOptions';
 import {
   SegGroup,
@@ -1569,23 +1569,14 @@ export default function StudioPage({
               <button
                 type="button"
                 className="wb-btn-secondary py-1 px-2.5 text-[11px]"
-                onClick={() => setEditState((prev) => ({ ...prev, conflicts: [] }))}
+                onClick={() => setEditState((prev) => resolveProjectEdit(prev, false))}
               >
                 全部保留我的修改
               </button>
               <button
                 type="button"
                 className="wb-btn-secondary py-1 px-2.5 text-[11px] border-[#6366F1]/40 text-[#4338CA]"
-                onClick={() =>
-                  setEditState((prev) => ({
-                    ...prev,
-                    local: prev.conflicts.reduce(
-                      (acc, entry) => applyProjectValue(acc, entry.path, entry.remote),
-                      prev.local
-                    ),
-                    conflicts: [],
-                  }))
-                }
+                onClick={() => setEditState((prev) => resolveProjectEdit(prev, true))}
               >
                 全部采用后台版本
               </button>
@@ -1597,11 +1588,7 @@ export default function StudioPage({
               const key = JSON.stringify(item.path);
               const localVal = getProjectPathValue(localProj, item.path);
               const resolve = (useRemote) =>
-                setEditState((prev) => ({
-                  ...prev,
-                  local: useRemote ? applyProjectValue(prev.local, item.path, item.remote) : prev.local,
-                  conflicts: prev.conflicts.filter((entry) => JSON.stringify(entry.path) !== key),
-                }));
+                setEditState((prev) => resolveProjectEdit(prev, useRemote, item.path));
               return (
                 <div
                   key={key}

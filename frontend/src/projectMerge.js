@@ -45,7 +45,9 @@ export function getProjectPathValue(root, path) {
 }
 
 function unresolvedConflicts(local, conflicts) {
-  return conflicts.filter(({ path, remote }) => !same(remote, getProjectPathValue(local, path)));
+  const pending = conflicts.filter(({ path, remote }) => !same(remote, getProjectPathValue(local, path)));
+  return pending.filter(({ path }) => !pending.some(({ path: parent }) =>
+    parent.length < path.length && parent.every((key, index) => key === path[index])));
 }
 
 export function updateProjectLocal(state, local) {
@@ -65,6 +67,16 @@ export function rebaseProjectEdit(state, fresh, sent = null) {
   }));
   const conflictsByField = new Map([...previous, ...merged.conflicts].map((item) => [JSON.stringify(item.path), item]));
   return { base: fresh, local: merged.project, conflicts: unresolvedConflicts(merged.project, [...conflictsByField.values()]) };
+}
+
+export function resolveProjectEdit(state, useRemote, path) {
+  const selected = path ? state.conflicts.filter((item) => same(item.path, path)) : state.conflicts;
+  if (!selected.length) return state;
+  const local = useRemote
+    ? selected.reduce((project, item) => applyProjectValue(project, item.path, item.remote), state.local)
+    : state.local;
+  const conflicts = state.conflicts.filter((item) => !selected.includes(item));
+  return updateProjectLocal({ ...state, conflicts }, local);
 }
 
 export function applyProjectValue(root, [key, ...rest], value) {
