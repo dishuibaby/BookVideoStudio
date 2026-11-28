@@ -993,6 +993,48 @@ with TestClient(server.app, base_url="http://127.0.0.1") as client:
     assert client.get(candidate_route + "/unadopted-media").json()["items"] == []
     print("PASS: all conflict candidates retained and bulk adoption commits atomically")
 
+    # Per-shot adapter and storage failures must not obscure successful writes from the same batch.
+    mixed_images = create(client, {"working_text": manuscript, "shots": [
+        {"text": value, "image_prompt": f"画面{i}"} for i, value in enumerate(text, 1)
+    ]})
+    mixed_route = f"/api/projects/{mixed_images['id']}"
+    invalid_shot_id = mixed_images["shots"][0]["id"]
+    release.set()
+
+    async def mixed_image(_api, prompt, negative, ratio, resolution, directory, scope, **kwargs):
+        info = await candidate_fixture(_api, prompt, negative, ratio, resolution, directory, scope, **kwargs)
+        if scope.endswith("/" + invalid_shot_id):
+            info.pop("input_hash")
+        return info
+
+    write_json = server.bridge.atomic_json
+    image_write_failures = []
+
+    def fail_second_image_write(path, payload):
+        if path.name == "project.json" and payload["id"] == mixed_images["id"]:
+            second_shot = payload["shots"][1]
+            if second_shot["image"] or second_shot["status"] == "生图失败":
+                image_write_failures.append(path)
+                raise OSError("fixture image mirror write failure")
+        write_json(path, payload)
+
+    with patch.object(server.API, "__init__", lambda *a, **k: None), patch.object(
+        server.API, "image", mixed_image
+    ), patch.object(server.bridge, "atomic_json", fail_second_image_write):
+        mixed_job = result(client, client.post(mixed_route + "/shots/batch-images", json={"concurrency": 2}))
+    outcome = mixed_job["result"]
+    assert len(image_write_failures) == 2 and outcome["generated"] == 1 and outcome["retained"] == []
+    assert len(outcome["errors"]) == 2
+    assert any("input_hash" in error for error in outcome["errors"])
+    assert any("fixture image mirror write failure" in error and "未能保存失败状态" in error
+               for error in outcome["errors"])
+    first_failed, second_failed, saved = outcome["project"]["shots"]
+    assert all(not row["image"] and not row["image_history"] for row in (first_failed, second_failed))
+    assert first_failed["status"] == "生图失败"
+    assert second_failed["status"] == mixed_images["shots"][1]["status"]
+    assert saved["image"] and saved["image_history"] and not mixed_job.get("unadopted")
+    print("PASS: image batches report per-shot render and write failures alongside committed images")
+
     # A failed candidate journal write must neither count as retention nor leak via another shot.
     partial = create(client, {"working_text": manuscript, "shots": [
         {"text": value, "image_prompt": f"画面{i}"} for i, value in enumerate(text, 1)

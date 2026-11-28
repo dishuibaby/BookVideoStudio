@@ -11,6 +11,7 @@ import mimetypes
 import re
 import secrets
 import shutil
+import sqlite3
 import tempfile
 import time
 from contextlib import asynccontextmanager
@@ -2238,7 +2239,7 @@ async def api_project_images(pid: str, payload: dict[str, Any] = Body(default_fa
                 neg = style.get("negativePrompt", "")
                 original = baseline[shot.id]
 
-                def apply(latest):
+                def apply(latest, source):
                     target = next((item for item in latest.shots if item.id == shot.id), None)
                     if (target is None or (latest.working_text, latest.storyboard_text_hash) != storyboard_input
                             or bridge.input_fingerprint(target, "image", bridge.material_inputs(latest))
@@ -2246,8 +2247,9 @@ async def api_project_images(pid: str, payload: dict[str, Any] = Body(default_fa
                             or (target.image, target.image_hash, target.image_history)
                             != (original.image, original.image_hash, original.image_history)):
                         raise bridge.ProjectConflict()
-                    _copy_shot_result(target, shot, original, IMAGE_RESULT_FIELDS)
+                    _copy_shot_result(target, source, original, IMAGE_RESULT_FIELDS)
 
+                rendered_prompt = shot.prompt
                 try:
                     try:
                         info = await api.image(
@@ -2285,41 +2287,46 @@ async def api_project_images(pid: str, payload: dict[str, Any] = Body(default_fa
                                 store.project_dir(proj) / "images" / "original", proj.id + "/" + shot.id,
                                 reference=shot.reference, force=True,
                             )
-                        shot.prompt = safe_prompt
+                        rendered_prompt = safe_prompt
                         info["safety_rewritten"] = True
-                except bridge.Cancelled:
-                    raise
-                except Exception as exc:
-                    shot.status = "生图失败"
-                    token.check()
-                    try:
-                        _save_scoped_result(pid, apply)
-                    except bridge.ProjectConflict:
-                        pass
-                    errors.append(f"第 {i+1} 镜：{exc}")
-                    return
-                else:
-                    info.update(
-                        style_snapshot=copy.deepcopy(style), prompt=shot.prompt,
-                        ratio=proj.ratio, resolution=proj.resolution,
-                        studio_input_hash=bridge.input_fingerprint(shot, "image", inputs),
+                    rendered = replace(
+                        shot, image=info["path"], image_hash=info["input_hash"], prompt=rendered_prompt,
+                        style_snapshot=copy.deepcopy(style), status="图片已完成",
                     )
-                    shot.image = info["path"]
-                    info["image_quality"] = image_resolution_metadata(shot.image, proj, shot)
-                    shot.image_hash = info["input_hash"]
-                    shot.style_snapshot = copy.deepcopy(style)
-                    shot.image_history.append(info)
-                    shot.status = "图片已完成"
+                    rendered.image_history = [*shot.image_history, {
+                        **info,
+                        "style_snapshot": copy.deepcopy(style),
+                        "prompt": rendered_prompt,
+                        "ratio": proj.ratio,
+                        "resolution": proj.resolution,
+                        "studio_input_hash": bridge.input_fingerprint(rendered, "image", inputs),
+                        "image_quality": image_resolution_metadata(rendered.image, proj, rendered),
+                    }]
+                    proj.shots[i] = rendered
                     if token.event.is_set():
                         bridge.preserve_task_candidate(proj, shot.id)
                         token.check()
                     try:
-                        _save_scoped_result(pid, apply)
+                        _save_scoped_result(pid, lambda latest: apply(latest, rendered))
                     except bridge.ProjectConflict:
                         if bridge.preserve_task_candidate(proj, shot.id):
                             retained.append(i + 1)
                         else:
                             errors.append(f"第 {i+1} 镜：待采纳素材未登记")
+                except bridge.Cancelled:
+                    raise
+                except Exception as exc:
+                    proj.shots[i] = shot
+                    token.check()
+                    failed = replace(shot, status="生图失败")
+                    message = f"第 {i+1} 镜：{exc}"
+                    try:
+                        _save_scoped_result(pid, lambda latest: apply(latest, failed))
+                    except bridge.ProjectConflict:
+                        pass
+                    except (OSError, sqlite3.Error) as status_error:
+                        message += f"（未能保存失败状态：{status_error}）"
+                    errors.append(message)
                 finally:
                     done_count += 1
                     update(
