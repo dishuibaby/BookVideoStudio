@@ -185,6 +185,37 @@ with TestClient(server.app, base_url="http://127.0.0.1") as client:
     assert server.get_profile("llm")["model"] == "first-2"
     print("PASS: model preferences roll back together when the second setting write fails")
 
+    disposable = client.post("/api/providers", json={
+        "id": "fixture-deletable-provider", "name": "Fixture", "kinds": ["llm"], "model": "fixture",
+    }).raise_for_status().json()["profile"]
+    delete_route = f"/api/providers/{disposable['id']}"
+
+    class FailProviderListWrite(sqlite3.Connection):
+        def execute(self, sql, parameters=()):
+            if sql.startswith("INSERT OR REPLACE INTO settings") and parameters[0] == "profiles":
+                raise sqlite3.OperationalError("fixture provider list write failure")
+            return super().execute(sql, parameters)
+
+    def faulty_profile_connection():
+        connection = sqlite3.connect(server.store.db, timeout=15, factory=FailProviderListWrite)
+        connection.row_factory = sqlite3.Row
+        connection.execute("PRAGMA foreign_keys=ON")
+        return connection
+
+    before_delete = server.store.read_settings("profiles", "deleted_profile_ids")
+    with patch.object(server.store, "connect", side_effect=faulty_profile_connection):
+        try:
+            client.delete(delete_route)
+        except sqlite3.OperationalError as error:
+            assert str(error) == "fixture provider list write failure"
+        else:
+            raise AssertionError("expected the provider list write to fail")
+    assert server.store.read_settings("profiles", "deleted_profile_ids") == before_delete
+    assert server.get_profile_by_id(disposable["id"])["model"] == "fixture"
+    assert client.delete(delete_route).raise_for_status().json() == {"ok": True}
+    assert client.delete(delete_route).status_code == 404
+    print("PASS: provider removal and suppression marker commit and roll back together")
+
     # Both request threads reach SQLite's write path before either can finish.
     gate = threading.Barrier(2, timeout=5)
     connection_factory = server.store.connect
@@ -224,14 +255,15 @@ with TestClient(server.app, base_url="http://127.0.0.1") as client:
          "provider": "openai", "model": "voice", "enabled_models": ["voice", "scene"],
          "model_capabilities": {"voice": ["tts"], "scene": ["image"]}},
     ]
-    stored_setting = server.store.setting
+    read_settings = server.store.read_settings
 
-    def fixture_settings(key, default=None):
-        if key == "profiles":
-            return fixture_profiles
-        return stored_setting(key, default)
+    def fixture_settings(*keys, **options):
+        values = read_settings(*keys, **options)
+        if "profiles" in keys:
+            values["profiles"] = fixture_profiles
+        return values
 
-    with patch.object(server.store, "setting", side_effect=fixture_settings):
+    with patch.object(server.store, "read_settings", side_effect=fixture_settings):
         config = client.get("/api/settings").raise_for_status().json()
         for prefix, kind, model in (("image", "image", "scene"), ("audio", "tts", "voice")):
             runtime = server.get_profile(kind)

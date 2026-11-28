@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 import json
 import logging
@@ -103,18 +103,18 @@ def _comment_template_list(read_setting, defaults):
 
 
 class StudioStore(Store):
-    def read_settings(self, *keys: str) -> dict[str, Any]:
+    def read_settings(self, *keys: str, connection=None) -> dict[str, Any]:
         placeholders = ", ".join("?" for _ in keys)
-        with self.connect() as connection:
-            rows = connection.execute(f"SELECT key,value FROM settings WHERE key IN ({placeholders})", keys)
+        with (self.connect() if connection is None else nullcontext(connection)) as active:
+            rows = active.execute(f"SELECT key,value FROM settings WHERE key IN ({placeholders})", keys)
             return {row["key"]: json.loads(row["value"]) for row in rows}
 
-    def write_settings(self, settings: dict[str, Any]) -> None:
+    def write_settings(self, settings: dict[str, Any], *, connection=None) -> None:
         if not settings:
             return
-        with self.connect() as connection:
+        with (self.connect() if connection is None else nullcontext(connection)) as active:
             for key, value in settings.items():
-                connection.execute(
+                active.execute(
                     "INSERT OR REPLACE INTO settings(key,value) VALUES(?,?)",
                     (key, json.dumps(value, ensure_ascii=False)),
                 )
@@ -309,8 +309,8 @@ COVER_STYLES: tuple[tuple[str, str, str], ...] = (
 )
 
 
-def _merge_builtin_profiles(saved: Any) -> list[dict[str, Any]]:
-    deleted = set(store.setting("deleted_profile_ids", []) or [])
+def _merge_builtin_profiles(saved: Any, deleted_ids: list[str]) -> list[dict[str, Any]]:
+    deleted = set(deleted_ids)
     items: list[dict[str, Any]] = []
     seen_ids: set[str] = set()
     if isinstance(saved, list):
@@ -343,12 +343,30 @@ def _merge_builtin_profiles(saved: Any) -> list[dict[str, Any]]:
     return items
 
 
+def _read_profile_registry(*, connection=None) -> tuple[list[dict[str, Any]], list[str]]:
+    settings = store.read_settings("profiles", "deleted_profile_ids", connection=connection)
+    raw = settings.get("profiles")
+    deleted = list(settings.get("deleted_profile_ids") or [])
+    return _merge_builtin_profiles(raw if isinstance(raw, list) else DEFAULT_PROFILES, deleted), deleted
+
+
 def list_profiles(*, include_retired: bool = False) -> list[dict[str, Any]]:
-    raw = store.setting("profiles", None)
-    merged = _merge_builtin_profiles(raw if isinstance(raw, list) else DEFAULT_PROFILES)
+    profiles, _ = _read_profile_registry()
     if include_retired:
-        return merged
-    return [p for p in merged if new_selectable_profile(p)]
+        return profiles
+    return [p for p in profiles if new_selectable_profile(p)]
+
+
+def remove_profile(pid: str) -> bool:
+    with store.connect() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        profiles, deleted = _read_profile_registry(connection=connection)
+        remaining = [profile for profile in profiles if profile.get("id") != pid]
+        if len(remaining) == len(profiles):
+            return False
+        deleted.append(pid)
+        store.write_settings({"deleted_profile_ids": deleted, "profiles": remaining}, connection=connection)
+    return True
 
 
 def _profile_for_required_kind(profile: dict[str, Any], kind: str) -> dict[str, Any]:

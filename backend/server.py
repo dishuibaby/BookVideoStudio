@@ -3597,15 +3597,8 @@ def api_update_profile(pid: str, payload: dict[str, Any] = Body(...)) -> dict[st
 
 @app.delete("/api/settings/profiles/{pid}")
 def api_delete_profile(pid: str) -> dict[str, Any]:
-    all_profiles = list_profiles(include_retired=True)
-    remaining = [p for p in all_profiles if p.get("id") != pid]
-    if len(remaining) == len(all_profiles):
+    if not bridge.remove_profile(pid):
         raise HTTPException(status_code=404, detail="API 配置不存在")
-    deleted = list(store.setting("deleted_profile_ids", []) or [])
-    if pid not in deleted:
-        deleted.append(pid)
-    store.set_setting("deleted_profile_ids", deleted)
-    store.set_setting("profiles", remaining)
     return {"ok": True}
 
 
