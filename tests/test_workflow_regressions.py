@@ -687,6 +687,26 @@ with TestClient(server.app, base_url="http://127.0.0.1") as client:
     assert Path(imported["shots"][0]["image"]).is_relative_to(server.store.root)
     assert client.get(imported["shots"][0]["image_url"]).status_code == 200
     assert client.get("/api/media", params={"path": str(sample_wav)}).status_code == 404
+    incomplete = root / "incomplete-import"
+    incomplete.mkdir()
+    source_image = incomplete / "first.png"
+    shutil.copy2(imported["shots"][0]["image"], source_image)
+    source_manifest = incomplete / "project.json"
+    broken_copy = {"id": "old-incomplete-project", "title": "缺少录音的旧项目", "shots": [
+        {"text": "先声明一张可用图片", "image": source_image.name},
+        {"text": "再声明一段缺失录音", "audio": "missing-narration.wav"},
+    ]}
+    project_folders = {path.name for path in (server.store.root / "projects").iterdir()}
+    for manifest_data, missing in (
+        (broken_copy, "missing-narration.wav"),
+        ({**broken_copy, "shots": broken_copy["shots"][:1], "bgm": "missing-bgm.wav"}, "missing-bgm.wav"),
+    ):
+        source_manifest.write_text(json.dumps(manifest_data, ensure_ascii=False), encoding="utf-8")
+        refused = client.post("/api/projects/import-copy", json={"project_path": str(incomplete)})
+        assert refused.status_code == 400 and missing in refused.json()["detail"]
+        assert {path.name for path in (server.store.root / "projects").iterdir()} == project_folders
+        assert set(incomplete.iterdir()) == {source_image, source_manifest}
+        assert json.loads(source_manifest.read_text(encoding="utf-8")) == manifest_data
     export = result(client, client.post(uri + "/export/jianying", json={"draft_root": str(root / "drafts")}))
     latest = client.get(uri).raise_for_status().json()["project"]["latest_export"]
     assert latest == {"path": export["result"]["export_path"], "exists": True, "stale": False}

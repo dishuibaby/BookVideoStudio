@@ -26,9 +26,8 @@ def import_project_copy(store, manifest: Path) -> Project:
     project.revision = 0
     project.reviewed_revision = -1
     project.auto_title = False
-    destination = store.project_dir(project)
 
-    def copy_asset(value: str, folder: str, kind: str) -> str:
+    def resolve_asset(value: str) -> Path:
         path = Path(value)
         candidates = [path] if path.is_absolute() else [source / path]
         if old_id in path.parts:
@@ -37,28 +36,35 @@ def import_project_copy(store, manifest: Path) -> Project:
         for candidate in candidates:
             resolved = candidate.resolve()
             if resolved.is_relative_to(source) and resolved.is_file():
-                return managed_copy(resolved, destination / folder, kind=kind)
+                return resolved
         raise ValueError(f"项目目录中缺少素材：{path.name}。请提供包含素材的完整项目目录")
 
+    required_assets = []
     for shot in project.shots:
         for field, folder, kind in (("image", "images", "image"), ("audio", "audio", "audio"), ("reference", "source", "image")):
-            value = getattr(shot, field)
-            if value:
-                setattr(shot, field, copy_asset(value, folder, kind))
+            if value := getattr(shot, field):
+                required_assets.append((shot, field, folder, kind, resolve_asset(value)))
+    if project.bgm:
+        required_assets.append((project, "bgm", "audio", "audio", resolve_asset(project.bgm)))
+
+    destination = store.project_dir(project)
+    for owner, field, folder, kind, asset in required_assets:
+        setattr(owner, field, managed_copy(asset, destination / folder, kind=kind))
+
+    for shot in project.shots:
         for kind, folder in (("image", "images"), ("audio", "audio")):
             history = []
             for item in getattr(shot, f"{kind}_history"):
                 if not isinstance(item, dict) or not item.get("path"):
                     continue
                 try:
-                    entry = {**copy.deepcopy(item), "path": copy_asset(item["path"], folder, kind)}
+                    asset = resolve_asset(item["path"])
+                    entry = {**copy.deepcopy(item), "path": managed_copy(asset, destination / folder, kind=kind)}
                 except ValueError:
                     continue
                 history.append(entry)
             setattr(shot, f"{kind}_history", history)
         shot.image_candidate = {}
-    if project.bgm:
-        project.bgm = copy_asset(project.bgm, "audio", "audio")
     cover = source / "cover" / "cover.png"
     if cover.is_file() and cover.resolve().is_relative_to(source):
         target = destination / "cover" / "cover.png"
