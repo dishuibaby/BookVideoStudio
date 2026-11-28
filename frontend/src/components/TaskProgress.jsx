@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from 'react';
+import { isActiveTaskStatus } from '../taskStatus';
 
 const TASK_NAMES = {
   images: '分镜生图', cover_generate: '封面生成', cover_extract: '封面提取',
@@ -17,8 +18,6 @@ export const PHASE_NAMES = {
   image_render: '生成镜头图片', image_write: '写入分镜图片', cover_render: '生成封面',
   cover_write: '写入封面', cover_extract: '提取副标题和画面内容',
 };
-
-export const ACTIVE_TASK_STATES = ['queued', 'running', 'cancelling'];
 
 export function taskName(task, shots = []) {
   if (task.title) return task.title;
@@ -67,7 +66,7 @@ const STATE_NAMES = {
 
 export function TaskProgressCard({ task, shots = [], action, compact = false }) {
   const [now, setNow] = useState(Date.now);
-  const inFlight = ACTIVE_TASK_STATES.includes(task.status);
+  const inFlight = isActiveTaskStatus(task.status);
   useEffect(() => {
     if (!inFlight) return undefined;
     setNow(Date.now());

@@ -24,7 +24,8 @@ import {
   secondsToMicroseconds,
 } from '../subtitleTiming';
 import { SegGroup } from '../components/UiKit';
-import { ACTIVE_TASK_STATES, TaskProgressCard, taskButtonText, uploadTaskProgress } from '../components/TaskProgress';
+import { TaskProgressCard, taskButtonText, uploadTaskProgress } from '../components/TaskProgress';
+import { isActiveTaskStatus } from '../taskStatus';
 
 const WHISPER_STEPS = ['上传音频', '提取音轨', 'Whisper识别', '断句规则', '文本校准'];
 
@@ -290,7 +291,7 @@ export default function SubtitleToolPage({
             <button
               type="button"
               onClick={() => fileRef.current?.click()}
-              disabled={ACTIVE_TASK_STATES.includes(taskState?.status) || calibrating || matching}
+              disabled={isActiveTaskStatus(taskState?.status) || calibrating || matching}
               className="wb-btn-secondary"
             >
               <Upload className="h-4 w-4 text-[#0D9488]" />
@@ -299,10 +300,10 @@ export default function SubtitleToolPage({
             <button
               type="button"
               onClick={handleStartTranscribe}
-              disabled={!file || ACTIVE_TASK_STATES.includes(taskState?.status) || calibrating || matching}
+              disabled={!file || isActiveTaskStatus(taskState?.status) || calibrating || matching}
               className="wb-btn-primary"
             >
-              {ACTIVE_TASK_STATES.includes(taskState?.status) ? (
+              {isActiveTaskStatus(taskState?.status) ? (
                 <Loader2 className="h-4 w-4 animate-spin" />
               ) : (
                 <Wand2 className="h-4 w-4" />
@@ -388,7 +389,7 @@ export default function SubtitleToolPage({
               <span className="text-xs font-bold text-slate-700">参考文案（用于错别字 / 专有名词校准）</span>
               <button
                 type="button"
-                disabled={calibrating || !cues.length || ACTIVE_TASK_STATES.includes(taskState?.status) || matching}
+                disabled={calibrating || !cues.length || isActiveTaskStatus(taskState?.status) || matching}
                 onClick={handleCalibrateNow}
                 className="inline-flex items-center gap-1 text-xs font-semibold text-[#4338CA] hover:underline disabled:opacity-40"
               >
@@ -409,7 +410,7 @@ export default function SubtitleToolPage({
 
       {/* 5-Step Progress Banner */}
       {taskState ? (
-        <TaskProgressCard task={taskState} action={ACTIVE_TASK_STATES.includes(taskState.status) && taskState.title === '音频转字幕' ? (
+        <TaskProgressCard task={taskState} action={isActiveTaskStatus(taskState.status) && taskState.title === '音频转字幕' ? (
           <button type="button" className="wb-btn-secondary mt-2 py-1 text-xs" onClick={handleCancelTask}>取消任务</button>
         ) : null} />
       ) : null}
@@ -476,7 +477,7 @@ export default function SubtitleToolPage({
                   <button
                     type="button"
                     className="wb-btn-secondary py-1 px-2.5 text-xs"
-                    disabled={ACTIVE_TASK_STATES.includes(taskState?.status) || calibrating || matching || !item.cues?.length}
+                    disabled={isActiveTaskStatus(taskState?.status) || calibrating || matching || !item.cues?.length}
                     onClick={() => {
                       if (!cues.length || window.confirm('载入历史字幕将替换当前编辑器内容，是否继续？')) {
                         setCues(normalizeSubtitleCues(item.cues || []));
@@ -557,7 +558,7 @@ export default function SubtitleToolPage({
             </span>
           </div>
           <div className="flex flex-wrap items-center gap-2">
-            <button type="button" onClick={previewResegment} disabled={!cues.length || calibrating || matching || ACTIVE_TASK_STATES.includes(taskState?.status)} className="wb-btn-secondary py-1.5 text-xs">预览重新断句</button>
+            <button type="button" onClick={previewResegment} disabled={!cues.length || calibrating || matching || isActiveTaskStatus(taskState?.status)} className="wb-btn-secondary py-1.5 text-xs">预览重新断句</button>
             <button type="button" onClick={addCue} className="wb-btn-secondary py-1.5 text-xs">
               <Plus className="h-3.5 w-3.5" />
               新增字幕

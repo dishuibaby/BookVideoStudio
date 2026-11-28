@@ -26,7 +26,7 @@ flowchart LR
 
 | 边界 | 当前实现 | 主要入口与依赖 |
 | --- | --- | --- |
-| 页面与共享界面 | `App.jsx` 管理导航、工作区、配置载入和任务队列。Home、Studio、SubtitleTool、Settings、ExtraPages 对应首页与各工具。UiKit 同时包含通用控件和业务弹窗 | `App` 挂载页面。页面经 `api.js` 访问后端。任务卡使用 `TaskProgress.jsx` |
+| 页面与共享界面 | `App.jsx` 管理导航、工作区、配置载入和任务队列。Home、Studio、SubtitleTool、Settings、ExtraPages 对应首页与各工具。UiKit 同时包含通用控件和业务弹窗 | `App` 挂载页面。页面经 `api.js` 访问后端。任务卡使用 `TaskProgress.jsx`，前端任务列表、进度和轮询使用 `taskStatus.js` 判定状态 |
 | 项目和编辑 | `StudioPage.jsx` 持有编辑表单和工作流交互。 `projectMerge.js` 合并保存基线、本地编辑和后台结果 | 项目及单镜读写路由。镜头兼容稳定 ID 和历史数字下标。前端维护尚未保存的编辑 |
 | 采集与确认 | `server.py` 编排视频号采集、转写、稿件检查与二创、文案确认、拆镜、标题生成 | 采集与各阶段应用接口。候选按项目及其输入失效条件校验。依赖内核的采集、提示词和解析器 |
 | 素材与媒体 | 项目图片、配音、封面、整录音对齐、BGM、试听、预览、草稿导出。独立生图、配音和字幕工具 | `assets/cover-styles.json` 持有内置封面排版目录。封面弹窗在构建时打包该目录，`studio_cover.py` 启动时读取并解析样式标识。 `server.py` 调用该模块、`whisper_chunked.py` 和内核工作流、媒体、模型适配器与草稿生成器 |

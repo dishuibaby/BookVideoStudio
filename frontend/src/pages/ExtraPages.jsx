@@ -21,6 +21,7 @@ import {
 import { api, pollTask, mediaUrl } from '../api';
 import { TaskProgressCard, taskButtonText } from '../components/TaskProgress';
 import { SegGroup } from '../components/UiKit';
+import { isActiveTaskListStatus } from '../taskStatus';
 
 /* -------------------------------------------------------------------------- */
 /* 1. 独立生图实验室 (ImageLabPage)                                            */
@@ -840,7 +841,7 @@ export function RecordsPage({ notify, onOpenProject }) {
     }
   };
 
-  const runningTasks = tasks.filter((t) => ['running', 'cancelling', 'pending', 'queued'].includes(String(t.status || '').toLowerCase()));
+  const runningTasks = tasks.filter((t) => isActiveTaskListStatus(t.status));
   const interruptedTasks = tasks.filter((task) => task.status === 'interrupted');
 
   return (

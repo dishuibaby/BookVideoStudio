@@ -12,6 +12,7 @@ test('rejects reverse dependencies and cycles in frontend imports', () => {
     ['components/UiKit.jsx', 'pages/Studio.jsx', /imports page/],
     ['pages/Studio.jsx', 'App.jsx', /imports application entry/],
     ['projectMerge.js', 'api.js', /imports UI or transport/],
+    ['taskStatus.js', 'components/TaskProgress.jsx', /imports UI or transport/],
   ]) {
     assert.throws(() => checkModuleBoundaries(new Map([[source, [target]]])), reason);
   }

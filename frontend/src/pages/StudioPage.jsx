@@ -42,8 +42,9 @@ import {
 } from '../components/UiKit';
 
 import {
-  ACTIVE_TASK_STATES, TaskProgressCard, taskButtonText, taskName, uploadTaskProgress,
+  TaskProgressCard, taskButtonText, taskName, uploadTaskProgress,
 } from '../components/TaskProgress';
+import { isActiveTaskStatus } from '../taskStatus';
 
 const RECORDING_TRAIL = ['upload', 'prepare_audio', 'recognize', 'audio_process', 'calibrate', 'match', 'confirm', 'cut', 'write'];
 
@@ -332,7 +333,7 @@ export default function StudioPage({
       try {
         const { tasks } = await api.get(`/api/tasks?active_project_id=${encodeURIComponent(id)}`);
         if (stopped) return;
-        const activeTasks = tasks.filter((task) => task.project_id === id && ACTIVE_TASK_STATES.includes(task.status));
+        const activeTasks = tasks.filter((task) => task.project_id === id && isActiveTaskStatus(task.status));
         setRemoteTasks(activeTasks);
         if (previous.some((task) => !activeTasks.some((active) => active.id === task.id))) {
           await refreshProject();
@@ -956,7 +957,7 @@ export default function StudioPage({
         notify?.(duplicate_policy === 'replace' ? '已覆盖上一个排队任务并重新排队' : duplicate_policy === 'wait' ? '已加入队列，等待上一个任务完成' : '本镜已排队', 'info');
       }
       const done = await followTask(key, res, (status) => {
-        if (ACTIVE_TASK_STATES.includes(status)) setRequest(status);
+        if (isActiveTaskStatus(status)) setRequest(status);
       });
       await refreshProject();
       const { generated, retained = [], errors = [] } = done.result || {};
@@ -1424,8 +1425,8 @@ export default function StudioPage({
   const seenTaskIds = new Set(Object.values(trackedTasks).map((task) => task.id));
   const activeCards = remoteTasks.filter((task) => !seenTaskIds.has(task.id));
   const localCards = Object.entries(trackedTasks);
-  const runningCards = localCards.filter(([, task]) => ACTIVE_TASK_STATES.includes(task.status) || task.status === 'waiting_confirmation');
-  const finishedCards = localCards.filter(([, task]) => !ACTIVE_TASK_STATES.includes(task.status) && task.status !== 'waiting_confirmation')
+  const runningCards = localCards.filter(([, task]) => isActiveTaskStatus(task.status) || task.status === 'waiting_confirmation');
+  const finishedCards = localCards.filter(([, task]) => !isActiveTaskStatus(task.status) && task.status !== 'waiting_confirmation')
     .sort(([, left], [, right]) => Date.parse(right.created) - Date.parse(left.created)).slice(0, 3);
   const taskCards = [...runningCards, ...activeCards.map((task) => [task.id, task]), ...finishedCards];
 
@@ -2556,12 +2557,12 @@ export default function StudioPage({
                 <Layers className="h-3.5 w-3.5" />
                 {taskButtonText(batchImageStatus, '批量生图', '批量生图中')}
               </button>
-              <button type="button" disabled={ACTIVE_TASK_STATES.includes(audioTask?.status) || audioTask?.status === 'waiting_confirmation' || applyingAlign || alignConfirmOpen}
+              <button type="button" disabled={isActiveTaskStatus(audioTask?.status) || audioTask?.status === 'waiting_confirmation' || applyingAlign || alignConfirmOpen}
                 onClick={() => fullAudioInputRef.current?.click()} className="wb-btn-secondary py-1.5 text-xs">
                 <FileAudio className="h-3.5 w-3.5" />
                 {taskButtonText(audioTask?.status, '上传配音', '录音处理中')}
               </button>
-              <button type="button" disabled={!shots.length || ((ACTIVE_TASK_STATES.includes(batchAudioTask?.status) || Boolean(activeTaskStatus('tts', 'batch'))) && (activeTaskStatus('tts', 'batch') || batchAudioTask?.status) !== 'queued')}
+              <button type="button" disabled={!shots.length || ((isActiveTaskStatus(batchAudioTask?.status) || Boolean(activeTaskStatus('tts', 'batch'))) && (activeTaskStatus('tts', 'batch') || batchAudioTask?.status) !== 'queued')}
                 onClick={handleBatchTts} className="wb-btn-secondary py-1.5 text-xs">
                 <Mic className="h-3.5 w-3.5" />
                 {taskButtonText(activeTaskStatus('tts', 'batch') || batchAudioTask?.status, 'AI 批量配音', '批量配音中')}
@@ -2650,7 +2651,7 @@ export default function StudioPage({
               ) : null}
             </div>
           ) : null}
-          {shotTask && ACTIVE_TASK_STATES.includes(shotTask.status) && !remoteTasks.some((task) => ['split', 'prompts'].includes(task.type)) ? (
+          {shotTask && isActiveTaskStatus(shotTask.status) && !remoteTasks.some((task) => ['split', 'prompts'].includes(task.type)) ? (
             <p className="shrink-0 rounded bg-slate-50 px-3 py-2 text-xs text-slate-700">{shotTask.message}</p>
           ) : null}
 

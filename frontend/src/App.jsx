@@ -25,7 +25,7 @@ import {
 import { api, pollTask, mediaUrl } from './api';
 import { providerModelOptions } from './providerModels';
 import { Toast } from './components/UiKit';
-import { ACTIVE_TASK_STATES } from './components/TaskProgress';
+import { getTaskOutcome, isActiveTaskListStatus } from './taskStatus';
 import HomePage from './pages/HomePage';
 import StudioPage from './pages/StudioPage';
 import SubtitleToolPage from './pages/SubtitleToolPage';
@@ -43,7 +43,6 @@ const NAV_ITEMS = [
   { id: 'settings', label: '设置', icon: Settings },
 ];
 
-const QUEUE_ACTIVE_STATUSES = new Set([...ACTIVE_TASK_STATES, 'pending']);
 const THREE_DAYS_MS = 3 * 24 * 60 * 60 * 1000;
 const TASK_TYPE_LABELS = {
   intake: '视频抓取与转写',
@@ -261,17 +260,6 @@ export default function App() {
     loadQueueTasks();
   }, [loadProjects, loadConfig, loadQueueTasks]);
 
-  const hasActiveQueueTasks = useMemo(
-    () => queueTasks.some((t) => QUEUE_ACTIVE_STATUSES.has(String(t.status || '').toLowerCase())),
-    [queueTasks]
-  );
-
-  useEffect(() => {
-    const interval = hasActiveQueueTasks ? 2000 : 6000;
-    const timer = setInterval(() => loadQueueTasks(false), interval);
-    return () => clearInterval(timer);
-  }, [hasActiveQueueTasks, loadQueueTasks]);
-
   const projectTitleMap = useMemo(() => {
     const map = {};
     for (const p of projects) {
@@ -285,8 +273,7 @@ export default function App() {
     const active = [];
     const done = [];
     for (const t of queueTasks) {
-      const st = String(t.status || '').toLowerCase();
-      if (QUEUE_ACTIVE_STATUSES.has(st)) {
+      if (isActiveTaskListStatus(t.status)) {
         active.push(t);
       } else {
         const ts = new Date(t.updated || t.created || 0).getTime();
@@ -297,6 +284,12 @@ export default function App() {
     }
     return { activeQueueTasks: active, recentDoneQueueTasks: done };
   }, [queueTasks]);
+  const hasActiveQueueTasks = activeQueueTasks.length > 0;
+  useEffect(() => {
+    const interval = hasActiveQueueTasks ? 2000 : 6000;
+    const timer = setInterval(() => loadQueueTasks(false), interval);
+    return () => clearInterval(timer);
+  }, [hasActiveQueueTasks, loadQueueTasks]);
 
   const handleCancelQueueTask = async (e, taskId) => {
     e.stopPropagation();
@@ -717,9 +710,9 @@ export default function App() {
               ) : (
                 <div className="space-y-1.5">
                   {recentDoneQueueTasks.map((t) => {
-                    const st = String(t.status || '').toLowerCase();
-                    const ok = ['succeeded', 'done', 'completed', 'success'].includes(st);
-                    const cancelled = ['cancelled', 'canceled'].includes(st);
+                    const outcome = getTaskOutcome(t.status);
+                    const ok = outcome === 'succeeded';
+                    const cancelled = outcome === 'cancelled';
                     const projName = t.project_id ? projectTitleMap[t.project_id] : '';
                     const preview = ok ? extractQueuePreview(t) : null;
                     const isExpanded = Boolean(expandedQueueIds[t.id]);

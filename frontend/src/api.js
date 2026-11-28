@@ -1,3 +1,5 @@
+import { getTaskOutcome } from './taskStatus.js';
+
 const API_BASE = '';
 let sessionPromise;
 
@@ -162,17 +164,17 @@ export async function pollTask(taskId, onProgress, options = {}) {
     onConnection?.(true);
     if (onProgress) onProgress(task);
 
-    const status = String(task?.status || '').toLowerCase();
-    if (['done', 'completed', 'succeeded', 'success'].includes(status)) {
+    const outcome = getTaskOutcome(task?.status);
+    if (outcome === 'succeeded') {
       return task;
     }
-    if (['failed', 'error'].includes(status)) {
+    if (outcome === 'failed') {
       throw Object.assign(new Error(task?.error || task?.message || '任务执行失败'), { task });
     }
-    if (['cancelled', 'canceled'].includes(status)) {
+    if (outcome === 'cancelled') {
       throw Object.assign(new Error(task?.message || '任务已取消'), { task });
     }
-    if (status === 'interrupted') throw Object.assign(new Error(task?.message || '工作台已重启，任务中断'), { task });
+    if (outcome === 'interrupted') throw Object.assign(new Error(task?.message || '工作台已重启，任务中断'), { task });
 
     await new Promise((resolve) => setTimeout(resolve, intervalMs));
   }
