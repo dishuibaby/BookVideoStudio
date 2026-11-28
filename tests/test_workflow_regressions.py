@@ -1658,9 +1658,23 @@ with TestClient(server.app, base_url="http://127.0.0.1") as client:
         for shot in candidate_project["shots"]:
             client.put(f"{candidate_route}/shots/{shot['id']}", json={"image_prompt": "后来改过的画面"}).raise_for_status()
         release.set()
-        assert sorted(result(client, batch_conflicts)["result"]["retained"]) == [1, 2, 3]
-    items = client.get(candidate_route + "/unadopted-media").raise_for_status().json()["items"]
-    assert len(items) == 3
+        batch_job = result(client, batch_conflicts)
+        assert sorted(batch_job["result"]["retained"]) == [1, 2, 3]
+    for _ in range(101):
+        later_id = server.uid()
+        server.atomic_json(journal_dir / f"{later_id}.json", {
+            "id": later_id, "created": server.now(), "status": "succeeded", "project_id": candidate_project["id"],
+        })
+    assert batch_job["id"] not in {task["id"] for task in server.tasks.list_all(limit=100, project_id=candidate_project["id"])}
+    with patch.object(server.tasks, "get", wraps=server.tasks.get) as task_lookup:
+        items = client.get(candidate_route + "/unadopted-media").raise_for_status().json()["items"]
+    looked_up = {call.args[0] for call in task_lookup.call_args_list}
+    assert batch_job["id"] in looked_up and later_id not in looked_up
+    assert len(items) == 3 and all(item["task_id"] == batch_job["id"] for item in items)
+    another_project = create(client, {"title": "候选归属校验"})
+    another_route = f"/api/projects/{another_project['id']}/unadopted-media"
+    assert client.get(another_route).raise_for_status().json()["items"] == []
+    assert client.post(another_route, json={**items[0], "updated": another_project["updated"]}).status_code == 404
     current = client.get(candidate_route).json()["project"]
     body = {"updated": current["updated"], "items": [items[0], {**items[1], "path": "missing.png"}]}
     assert client.post(candidate_route + "/unadopted-media", json=body).status_code == 404

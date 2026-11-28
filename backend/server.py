@@ -4069,12 +4069,7 @@ def _candidate_cover(project: Project, data: dict):
 def _task_candidates(project: Project, task: dict | None):
     if not task or task.get("project_id") != project.id or not task.get("unadopted"):
         return {}
-    try:
-        data = json.loads((store.root / "studio-candidates" / f"{task['id']}.json").read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return {}
-    if not isinstance(data, dict):
-        return {}
+    data = store.read_task_candidate(task["id"])
     candidates = {}
     if task.get("type") == "cover_generate" and (cover := _candidate_cover(project, data)):
         candidates["cover", "", cover["path"]] = cover
@@ -4087,7 +4082,9 @@ def _task_candidates(project: Project, task: dict | None):
 def api_unadopted_media(pid: str):
     project = _load_project_or_404(pid)
     entries = []
-    for task in tasks.list_all(limit=100, project_id=pid):
+    candidates = (tasks.get(task_id) for task_id in store.candidate_task_ids())
+    project_tasks = (task for task in candidates if task and task.get("project_id") == pid and task.get("unadopted"))
+    for task in sorted(project_tasks, key=lambda item: item["created"], reverse=True):
         for (kind, shot_id, path), source in _task_candidates(project, task).items():
             text = source.get("config", {}).get("main_title", "封面") if kind == "cover" else source.text
             entries.append({"task_id": task["id"], "shot_id": shot_id, "kind": kind,

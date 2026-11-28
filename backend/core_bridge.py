@@ -81,7 +81,7 @@ def preserve_task_candidate(project, shot_id=None) -> bool:
     before = copy.deepcopy(getattr(project, "_stored_snapshot", {}))
     candidate = project.snapshot()
     settings = getattr(project, "_pending_studio_settings", {})
-    path = store.root / "studio-candidates" / f"{task['id']}.json"
+    path = store._candidate_file(task["id"])
     try:
         if shot_id:
             # A batch may produce several candidates after its inputs change.
@@ -123,6 +123,23 @@ def _prompt_history_key(kind: str, item_id: str) -> str:
 
 
 class StudioStore(Store):
+    @property
+    def _candidate_dir(self) -> Path:
+        return self.root / "studio-candidates"
+
+    def _candidate_file(self, task_id: str) -> Path:
+        return self._candidate_dir / f"{task_id}.json"
+
+    def candidate_task_ids(self) -> Iterator[str]:
+        return (path.stem for path in self._candidate_dir.glob("*.json"))
+
+    def read_task_candidate(self, task_id: str) -> dict[str, Any]:
+        try:
+            data = json.loads(self._candidate_file(task_id).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}
+        return data if isinstance(data, dict) else {}
+
     def read_settings(self, *keys: str, connection=None) -> dict[str, Any]:
         placeholders = ", ".join("?" for _ in keys)
         with (self.connect() if connection is None else nullcontext(connection)) as active:
