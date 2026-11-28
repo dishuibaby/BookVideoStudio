@@ -659,6 +659,33 @@ with TestClient(server.app, base_url="http://127.0.0.1") as client:
         assert client.post(parallel_path + "/audio/apply-alignment", json=alignment).status_code == 409
     print("PASS: live image writes and WAV alignment coexist, preview survives image writes, targeted FIFO/dedup/cancel and stale narration rejection")
 
+    # Editing the cut point in the browser updates both submitted time fields.
+    rebase = create(client, {"working_text": "对齐原文", "shots": [{"text": "对齐原文"}]})
+    rebase_route = f"/api/projects/{rebase['id']}"
+    plan = [{
+        "index": 0, "start_us": 0, "end_us": 4_000_000, "shot_text": "对齐原文",
+        "matched_text": "对齐原文",
+        "cues": [{"start_us": 1_500_000, "end_us": 2_100_000, "text": "对齐原文"}],
+    }]
+    with patch.object(server, "transcribe_local_whisper_chunked", recognition_fixture), patch.object(
+        server, "plan_shot_alignment", return_value=plan
+    ):
+        with sample_wav.open("rb") as audio:
+            uploaded = client.post(rebase_route + "/audio/align-upload",
+                                   files={"file": ("sample.wav", audio, "audio/wav")},
+                                   data={"calibration_mode": "none"})
+        preview_job = result(client, uploaded)
+    original = preview_job["result"]
+    row = {**original["alignments"][0], "start_us": 500_000, "start": 0.5, "confirmed": True}
+    applied = result(client, client.post(rebase_route + "/audio/apply-alignment", json={
+        "session_id": original["session_id"], "preview_task_id": preview_job["id"],
+        "project_updated": original["project_updated"], "alignments": [row],
+    }))["result"]["project"]["shots"][0]
+    assert Path(applied["audio"]).is_file()
+    [cue] = applied["subtitles"]
+    assert (cue["start_us"], cue["end_us"], cue["text"]) == (1_000_000, 1_600_000, "对齐原文"), cue
+    print("PASS: editing a preview cut point preserves the subtitle's original recording position")
+
     # Several images produced under a real prompt conflict are all saved for adoption.
     candidate_project = create(client, {"working_text": manuscript, "shots": [
         {"text": value, "image_prompt": f"原画面{i}"} for i, value in enumerate(text, 1)

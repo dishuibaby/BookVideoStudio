@@ -4499,6 +4499,7 @@ async def api_project_audio_apply_alignment(
     if not isinstance(raw_plan, list):
         raise HTTPException(status_code=400, detail="请提交有效的对齐计划")
     preview_input = None
+    preview_rows = []
     if task_id := payload.get("preview_task_id"):
         task = tasks.get(str(task_id))
         preview = (task.get("result") or {}) if task and task.get("type") == "audio_align_upload" and task.get("project_id") == pid else {}
@@ -4506,7 +4507,8 @@ async def api_project_audio_apply_alignment(
                 or preview.get("project_updated") != payload.get("project_updated") or len(preview["alignments"]) != len(raw_plan)):
             raise HTTPException(status_code=409, detail="对齐方案已失效，请重新识别")
         preview_input = preview.get("alignment_input")
-        for row, original in zip(raw_plan, preview["alignments"]):
+        preview_rows = preview["alignments"]
+        for row, original in zip(raw_plan, preview_rows):
             if not isinstance(row, dict) or row.get("index") != original["index"]:
                 raise HTTPException(status_code=400, detail="对齐镜头顺序已变更，请重新识别")
             if original.get("needs_confirmation") and row.get("confirmed") is not True:
@@ -4538,10 +4540,14 @@ async def api_project_audio_apply_alignment(
         edited_text = str(item.get("subtitle_text") or "").strip()
         if edited_text and edited_text != original_text:
             item["cues"] = [{"start_us": 0, "end_us": item["duration_us"], "text": edited_text, "provenance": "manual"}]
-        elif start_us != old_start:
-            for cue in item.get("cues") or []:
-                cue["start_us"] += old_start - start_us
-                cue["end_us"] += old_start - start_us
+        else:
+            cue_origin = preview_rows[i]["start_us"] if preview_rows else old_start
+            shift = cue_origin - start_us
+            if shift:
+                item["cues"] = [
+                    {**cue, "start_us": cue["start_us"] + shift, "end_us": cue["end_us"] + shift}
+                    for cue in item.get("cues") or []
+                ]
         if "index" not in item:
             item["index"] = i
         norm_plan.append(item)
