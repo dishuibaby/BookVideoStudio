@@ -308,8 +308,7 @@ def _shot_payload(shot_dict: dict[str, Any], idx: int) -> dict[str, Any]:
     s["duration"] = round(dur_us / 1e6, 2) if dur_us else 0.0
     s["history_images"] = s["image_history"] if isinstance(s.get("image_history"), list) else []
     if aud:
-        history = s.get("audio_history")
-        entry = next((item for item in reversed(history) if isinstance(item, dict) and item.get("path") == aud), {}) if isinstance(history, list) else {}
+        entry = bridge.latest_material_entry(s.get("audio_history"), aud) or {}
         cues = s.get("subtitles")
         cues = [cue for cue in cues if isinstance(cue, dict)] if isinstance(cues, list) else []
         source = entry.get("source")
@@ -2376,6 +2375,7 @@ async def api_upload_shot_image(
     shot.image_history.append(
         {
             "path": dest,
+            "input_hash": shot.image_hash,
             "source": "manual_upload",
             "created": now(),
             "image_quality": image_resolution_metadata(dest, p, shot),
@@ -2424,6 +2424,7 @@ async def api_upload_shot_audio(
         shot.audio_history.append(
             {
                 "path": dest,
+                "input_hash": shot.audio_hash,
                 "duration_us": dur_us,
                 "subtitles": copy.deepcopy(shot.subtitles),
                 "source": "manual_upload",
@@ -2461,31 +2462,28 @@ def api_restore_shot_history(
     if not path or not _managed_file(path, "projects"):
         raise HTTPException(status_code=404, detail="历史素材文件不存在")
     shot = p.shots[shot_idx]
-    if kind in ("image", "audio"):
-        history = getattr(shot, kind + "_history")
-        if not any(isinstance(item, dict) and item.get("path") == path for item in history):
-            raise HTTPException(status_code=404, detail="这份素材不在当前镜头的历史中")
+    if kind not in ("image", "audio"):
+        raise HTTPException(status_code=400, detail="kind 必须为 image 或 audio")
+    matched = bridge.latest_material_entry(getattr(shot, f"{kind}_history"), path)
+    if matched is None:
+        raise HTTPException(status_code=404, detail="这份素材不在当前镜头的历史中")
     if kind == "image":
-        matched = next(h for h in reversed(shot.image_history) if isinstance(h, dict) and h.get("path") == path)
         shot.image = path
         shot.image_hash = str(matched.get("input_hash") or "")
         shot.style_snapshot = copy.deepcopy(matched.get("style_snapshot") or {})
         shot.status = "已恢复历史图片"
-    elif kind == "audio":
+    else:
         shot.audio = path
-        matched = next((h for h in reversed(shot.audio_history) if h.get("path") == path), None)
-        if matched and matched.get("duration_us"):
+        if matched.get("duration_us"):
             shot.duration_us = int(matched["duration_us"])
         else:
             shot.duration_us = audio_duration(path)
-        if matched and isinstance(matched.get("subtitles"), list):
+        if isinstance(matched.get("subtitles"), list):
             shot.subtitles = copy.deepcopy(matched["subtitles"])
         else:
             shot.subtitles = []
-        shot.audio_hash = str((matched or {}).get("input_hash") or "")
+        shot.audio_hash = str(matched.get("input_hash") or "")
         shot.status = "已恢复历史配音"
-    else:
-        raise HTTPException(status_code=400, detail="kind 必须为 image 或 audio")
     p.touch()
     store.save(p)
     return {"project": _project_payload(p)}
@@ -3983,7 +3981,7 @@ def _candidate_shot_media(project: Project, data: dict):
             file = getattr(shot, kind)
             if not isinstance(file, str) or not file or file == getattr(current_shot, kind) or file == before.get(shot.id, {}).get(kind):
                 continue
-            if any(isinstance(entry, dict) and entry.get("path") == file for entry in getattr(current_shot, f"{kind}_history")):
+            if bridge.latest_material_entry(getattr(current_shot, f"{kind}_history"), file) is not None:
                 continue
             path = _managed_file(file, "projects")
             if path and path.is_relative_to(folder):

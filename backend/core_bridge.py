@@ -513,12 +513,14 @@ def input_fingerprint(shot, kind, inputs):
     return digest([shot.text, *([shot.prompt, shot.reference] if kind == "image" else []), inputs[kind]])
 
 
-def material_entry(shot, kind):
-    path = getattr(shot, kind)
-    entries = getattr(shot, kind + "_history")
+def latest_material_entry(entries, path):
     if not isinstance(entries, list):
         return None
     return next((entry for entry in reversed(entries) if isinstance(entry, dict) and entry.get("path") == path), None)
+
+
+def material_entry(shot, kind):
+    return latest_material_entry(getattr(shot, f"{kind}_history"), getattr(shot, kind))
 
 
 def remember_material_inputs(project):

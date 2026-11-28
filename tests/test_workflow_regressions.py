@@ -643,6 +643,38 @@ with TestClient(server.app, base_url="http://127.0.0.1") as client:
     route = f"/api/projects/{opened['id']}"
     first = opened["shots"][0]
     assert client.put(f"{route}/shots/{first['id']}", json={"crop": [0, 1, 1, 0]}).status_code == 400
+    manual_media = create(client, {"working_text": "手工素材测试", "shots": [{"text": "手工素材测试"}]})
+    manual_route = f"/api/projects/{manual_media['id']}"
+    manual_shot = manual_route + f"/shots/{manual_media['shots'][0]['id']}"
+    with Path(first["image"]).open("rb") as image:
+        new_image = client.post(manual_shot + "/upload-image", files={"file": ("sample.png", image, "image/png")})
+    expected_image = new_image.raise_for_status().json()["project"]["shots"][0]
+    with sample_wav.open("rb") as audio:
+        new_audio = client.post(manual_shot + "/upload-audio", files={"file": ("sample.wav", audio, "audio/wav")})
+    expected_audio = new_audio.raise_for_status().json()["project"]["shots"][0]
+
+    for kind, expected in (("image", expected_image), ("audio", expected_audio)):
+        restored_media = client.post(manual_shot + "/restore-history", json={
+            "kind": kind, "path": expected[kind],
+        }).raise_for_status().json()["project"]["shots"][0]
+        assert restored_media[kind] == expected[kind]
+        assert restored_media[f"{kind}_hash"] == expected[f"{kind}_hash"]
+        if kind == "audio":
+            assert restored_media["duration_us"] == expected["duration_us"]
+            assert restored_media["subtitles"] == expected["subtitles"]
+    # Existing history may omit optional data or include multiple records for one path.
+    legacy_project = server.store.load(manual_media["id"])
+    legacy_shot = legacy_project.shots[0]
+    legacy_shot.audio_history.append({"path": legacy_shot.audio, "source": "legacy"})
+    server.store.save(legacy_project)
+    legacy_media = client.post(manual_shot + "/restore-history", json={
+        "kind": "audio", "path": expected_audio["audio"],
+    }).raise_for_status().json()["project"]["shots"][0]
+    assert legacy_media["duration_us"] == expected_audio["duration_us"]
+    assert legacy_media["audio_hash"] == "" and legacy_media["subtitles"] == []
+    assert legacy_media["audio_source"] == "legacy"
+    print("PASS: history restores material hashes and keeps fallback for older entries")
+
     stale = client.put(f"{route}/shots/{first['id']}", json={"image_prompt": "新提示词"}).raise_for_status().json()["project"]
     assert stale["stale_materials"][first["id"]] == ["image"] and stale["shots"][0]["image"] == first["image"]
     adopted = client.post(f"{route}/shots/{first['id']}/accept-material", json={"kind": "image", "updated": stale["updated"]}).raise_for_status().json()["project"]
