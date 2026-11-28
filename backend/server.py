@@ -40,7 +40,7 @@ from core_bridge import (
     get_profile,
     get_profile_by_id,
     get_tts_profile,
-    list_llm_choices,
+    llm_choices_for_client,
     list_profiles,
     prompts,
     sanitize_profile_for_client,
@@ -3413,7 +3413,7 @@ def api_get_settings() -> dict[str, Any]:
         "jianying_presets": _load_jianying_presets(),
         **_jianying_options(),
         "voice_options": _load_voice_options(),
-        "llm_choices": list_llm_choices(),
+        "llm_choices": llm_choices_for_client(profiles),
         "intake_config": {
             "has_hhm_key": bool(intake.get("hhm_key")),
             "has_doubao_key": bool(intake.get("doubao_key")),

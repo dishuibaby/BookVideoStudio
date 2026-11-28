@@ -571,18 +571,15 @@ def record_cache_hit(kind, config):
                                                  "model": config.get("model"), "created": now()})
 
 
-def list_llm_choices() -> list[dict[str, Any]]:
+def llm_choices_for_client(profiles: list[dict[str, Any]]) -> list[dict[str, Any]]:
     choices: list[dict[str, Any]] = []
     seen: set[tuple[str, str]] = set()
-    for p in list_profiles(include_retired=False):
-        if not profile_supports_kind(p, "llm"):
-            continue
-        resolved = profile_for_kind(p, "llm")
-        pid = resolved["id"]
-        pname = resolved.get("name") or pid
-        has_key = bool(Secrets.get(resolved.get("secret_ref") or pid))
-        models = [model for model, kinds in declared_models(p).items() if "llm" in kinds]
-        for m in models:
+    for profile in profiles:
+        pid = profile["id"]
+        pname = profile.get("name") or pid
+        for m, capabilities in profile["declared_models"].items():
+            if "llm" not in capabilities:
+                continue
             key = (pid, m)
             if key in seen:
                 continue
@@ -594,7 +591,7 @@ def list_llm_choices() -> list[dict[str, Any]]:
                     "profile_name": pname,
                     "model": m,
                     "label": label,
-                    "has_key": has_key,
+                    "has_key": profile["has_key"],
                 }
             )
     return choices

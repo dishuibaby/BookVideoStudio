@@ -229,6 +229,37 @@ with TestClient(server.app, base_url="http://127.0.0.1") as client:
     assert server._get_project_llm_profile(server.store.load(p["id"]))["model"] == "second-2"
     print("PASS: preferences, templates, project and default model resolution")
 
+    catalog_profile = {
+        "id": profiles[0]["id"], "kind": "llm", "kinds": ["llm"], "provider": "openai",
+        "name": "Offline catalog snapshot", "model": "catalog-model",
+        "enabled_models": ["catalog-model", "excluded-model"],
+        "model_capabilities": {"catalog-model": ["llm"], "excluded-model": []},
+        "secret_ref": "fixture-catalog-secret",
+    }
+    changed_catalog = {**catalog_profile, "name": "Changed catalog", "model": "new-catalog-model",
+                       "enabled_models": ["new-catalog-model"], "model_capabilities": {}}
+    credential_reads = []
+
+    def read_catalog_credential(_cls, ref):
+        if ref != catalog_profile["secret_ref"]:
+            return ""
+        credential_reads.append(ref)
+        return "offline-fixture" if len(credential_reads) == 1 else ""
+
+    with patch.object(server.bridge, "_read_profile_registry", side_effect=[
+        ([catalog_profile], []), ([changed_catalog], []),
+    ]) as registry, patch.object(Secrets, "get", classmethod(read_catalog_credential)):
+        catalog_settings = client.get("/api/settings").raise_for_status().json()
+    assert registry.call_count == 1 and credential_reads == [catalog_profile["secret_ref"]]
+    [client_profile] = catalog_settings["profiles"]
+    assert client_profile["has_key"] and client_profile["declared_models"]["excluded-model"] == []
+    assert catalog_settings["providers"] == catalog_settings["profiles"]
+    assert catalog_settings["llm_choices"] == [{
+        "profile_id": client_profile["id"], "profile_name": client_profile["name"],
+        "model": "catalog-model", "label": "Offline catalog snapshot · catalog-model", "has_key": True,
+    }]
+    print("PASS: settings provider list and LLM choices share the same catalog and credential state")
+
     class FailSecondSetting(sqlite3.Connection):
         def execute(self, sql, parameters=()):
             if sql.startswith("INSERT OR REPLACE INTO settings") and parameters[0] == "llm_model":
