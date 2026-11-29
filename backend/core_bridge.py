@@ -167,6 +167,27 @@ class StudioStore(Store):
                     (key, json.dumps(value, ensure_ascii=False)),
                 )
 
+    def update_settings(
+        self, keys: tuple[str, ...], edit: Callable[[dict[str, Any]], dict[str, Any]],
+    ) -> None:
+        with self.connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            saved = self.read_settings(*keys, connection=connection)
+            self.write_settings(edit(saved), connection=connection)
+
+    def list_project_snapshots(self) -> list[dict[str, Any]]:
+        with self.connect() as connection:
+            rows = connection.execute("SELECT id, title, updated, data FROM projects ORDER BY updated DESC")
+            return [dict(row) for row in rows]
+
+    def recent_attempts(self, cutoff: str, *, limit: int) -> list[dict[str, Any]]:
+        with self.connect() as connection:
+            rows = connection.execute(
+                "SELECT * FROM attempts WHERE created >= ? ORDER BY created DESC LIMIT ?",
+                (cutoff, limit),
+            )
+            return [dict(row) for row in rows]
+
     def comment_templates(self, defaults):
         rows = _comment_template_list(self.read_settings(*_COMMENT_TEMPLATE_KEYS), defaults)
         return visible_comment_templates(rows)

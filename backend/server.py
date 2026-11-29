@@ -667,11 +667,7 @@ def api_media(path: str = Query(..., description="Absolute local path to media f
 @app.get("/api/projects")
 def api_list_projects() -> dict[str, Any]:
     rows: list[dict[str, Any]] = []
-    with store.connect() as c:
-        db_rows = c.execute(
-            "SELECT id, title, updated, data FROM projects ORDER BY updated DESC"
-        ).fetchall()
-    for r in db_rows:
+    for r in store.list_project_snapshots():
         data = {}
         shots = []
         try:
@@ -3431,19 +3427,20 @@ _LOCAL_PREFERENCE_ALIASES = {
 def _save_local_preferences(payload: dict[str, Any]) -> None:
     if not any(payload.get(key) is not None for key in (*_LOCAL_PREFERENCE_KEYS, *_LOCAL_PREFERENCE_ALIASES)):
         return
-    merged = dict(payload)
-    with store.connect() as connection:
-        connection.execute("BEGIN IMMEDIATE")
-        saved = store.read_settings(*_LOCAL_PREFERENCE_ALIASES.values(), connection=connection)
+
+    def edit(saved: dict[str, Any]) -> dict[str, Any]:
+        merged = dict(payload)
         for alias, canonical in _LOCAL_PREFERENCE_ALIASES.items():
             found, value = _resolve_alias_value(payload, alias, canonical, saved.get(canonical, ""))
             if found:
                 merged[canonical] = value
-        store.write_settings({
+        return {
             key: str(merged[key]).strip()
             for key in _LOCAL_PREFERENCE_KEYS
             if key in merged and merged[key] is not None
-        }, connection=connection)
+        }
+
+    store.update_settings(tuple(_LOCAL_PREFERENCE_ALIASES.values()), edit)
 
 
 @app.get("/api/settings")
@@ -4170,16 +4167,8 @@ def api_adopt_media(pid: str, payload: dict[str, Any] = Body(...)):
 def api_get_records(days: int = Query(3, ge=1, le=30)) -> dict[str, Any]:
     from datetime import datetime, timedelta, timezone
     cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
-    with store.connect() as c:
-        rows = [
-            dict(r)
-            for r in c.execute(
-                "SELECT * FROM attempts WHERE created >= ? ORDER BY created DESC LIMIT 100",
-                (cutoff,),
-            ).fetchall()
-        ]
     parsed_rows = []
-    for r in rows:
+    for r in store.recent_attempts(cutoff, limit=100):
         try:
             data = json.loads(r.get("data") or "{}")
             if not isinstance(data, dict):

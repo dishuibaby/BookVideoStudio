@@ -38,6 +38,14 @@ else:
     raise AssertionError("Expected the runtime bridge's HTTP dependency to be rejected")
 
 (workspace / "core_bridge.py").write_text("import project_copy\n", encoding="utf-8")
+(workspace / "server.py").write_text("from core_bridge import store\nstore.connect()\n", encoding="utf-8")
+try:
+    check_backend_imports(workspace)
+except AssertionError as error:
+    assert "server:2 accesses store.connect directly" in str(error)
+else:
+    raise AssertionError("Expected direct database access in server to be rejected")
+
 (workspace / "server.py").write_text("import fastapi\nimport core_bridge\nimport project_copy\n", encoding="utf-8")
 check_backend_imports(workspace)
 print("PASS: helpers cannot reach the runtime bridge or HTTP, while entry points may use both")

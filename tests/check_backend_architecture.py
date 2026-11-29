@@ -60,6 +60,13 @@ def check_backend_imports(root=backend):
         package = module if path.name == "__init__.py" else module.rpartition(".")[0]
         with open_source(path) as source:
             tree = ast.parse(source.read(), filename=str(path))
+        if module == "server":
+            for node in ast.walk(tree):
+                if (
+                    isinstance(node, ast.Attribute) and node.attr == "connect"
+                    and isinstance(node.value, ast.Name) and node.value.id == "store"
+                ):
+                    raise AssertionError(f"{module}:{node.lineno} accesses store.connect directly")
         imports = set(imported_modules(tree, package))
         dependencies = {name for item in imports for name in local_modules(item, paths)}
         http_imports = {item.partition(".")[0] for item in imports} & http_infrastructure
