@@ -356,6 +356,29 @@ with TestClient(server.app, base_url="http://127.0.0.1") as client:
     assert client.put(template_uri, json={"name": "已更新"}).raise_for_status().json()["template"]["name"] == "已更新"
     assert client.delete(template_uri).status_code == 200
     assert client.put("/api/settings/jianying-presets", json={"presets": []}).json()["presets"] == []
+    preset_route = "/api/settings/jianying-presets"
+    save_setting = server.store.set_setting
+    first_preset = {"id": "first-preset", "name": "提交的剪映模板", "dynamics_template": {"animation": ["缩放"]}}
+    later_preset = {"id": "later-preset", "name": "另一请求的模板"}
+
+    def save_with_later_request(key, value):
+        save_setting(key, value)
+        if key == "jianying_presets" and value[0]["id"] == first_preset["id"]:
+            save_setting(key, [later_preset])
+
+    with patch.object(server.store, "set_setting", side_effect=save_with_later_request):
+        submitted = client.put(preset_route, json={"presets": [first_preset]}).raise_for_status().json()["presets"]
+    assert submitted[0]["id"] == first_preset["id"]
+    assert submitted[0]["dynamics_template"] == server._sanitize_dynamics_template(first_preset["dynamics_template"])
+    assert client.get(preset_route).raise_for_status().json()["presets"] == [later_preset]
+
+    invalid_preset = {"id": "invalid-dynamics", "name": "旧模板", "dynamics_template": "not an object"}
+    assert client.put(preset_route, json={"presets": [invalid_preset]}).status_code == 400
+    assert client.get(preset_route).raise_for_status().json()["presets"] == [later_preset]
+    save_setting("jianying_presets", [invalid_preset])
+    assert client.get(preset_route).raise_for_status().json()["presets"][0]["dynamics_template"]["animation"] == ["缩放"]
+    assert server.store.setting("jianying_presets") == [invalid_preset]
+    client.put(preset_route, json={"presets": []}).raise_for_status()
     fresh = client.get("/api/settings").json()
     assert not fresh["intake_config"]["has_hhm_key"]
     profiles = []

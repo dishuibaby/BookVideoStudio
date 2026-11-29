@@ -1192,21 +1192,23 @@ def _render_comment_guide_enhanced(
     return render_comment_guide(txt, book_name=b, title=title, person_name=person_name)
 
 
+def _normalize_jianying_preset(item: dict[str, Any], *, legacy: bool = False) -> dict[str, Any]:
+    preset = copy.deepcopy(item)
+    dynamics = preset.get("dynamics_template")
+    if dynamics is not None:
+        try:
+            preset["dynamics_template"] = _sanitize_dynamics_template(dynamics)
+        except ValueError:
+            if not legacy:
+                raise
+            preset["dynamics_template"] = normalize_dynamics({"animation": ["缩放"], "motion": [], "strength": 1.0})
+    return preset
+
+
 def _load_jianying_presets() -> list[dict[str, Any]]:
     saved = store.setting("jianying_presets", None)
-    items = saved if isinstance(saved, list) else copy.deepcopy(DEFAULT_JIANYING_PRESETS)
-    out: list[dict[str, Any]] = []
-    for item in items:
-        if not isinstance(item, dict):
-            continue
-        cloned = copy.deepcopy(item)
-        if "dynamics_template" in cloned and cloned["dynamics_template"] is not None:
-            try:
-                cloned["dynamics_template"] = _sanitize_dynamics_template(cloned["dynamics_template"])
-            except ValueError:
-                cloned["dynamics_template"] = normalize_dynamics({"animation": ["缩放"], "motion": [], "strength": 1.0})
-        out.append(cloned)
-    return out
+    items = saved if isinstance(saved, list) else DEFAULT_JIANYING_PRESETS
+    return [_normalize_jianying_preset(item, legacy=True) for item in items if isinstance(item, dict)]
 
 
 def _get_project_llm_profile(proj: Project | None = None, override_spec: str = "") -> dict[str, Any]:
@@ -3519,17 +3521,19 @@ def api_save_jianying_presets(payload: dict[str, Any] = Body(...)) -> dict[str, 
     presets = payload.get("presets")
     if not isinstance(presets, list):
         raise HTTPException(status_code=400, detail="presets 必须是数组")
-    cleaned = [p for p in presets if isinstance(p, dict) and str(p.get("name") or "").strip()]
-    for p in cleaned:
-        if not p.get("id"):
-            p["id"] = f"preset_{uid()[:8]}"
-        if "dynamics_template" in p and p["dynamics_template"] is not None:
-            try:
-                p["dynamics_template"] = _sanitize_dynamics_template(p["dynamics_template"])
-            except ValueError as exc:
-                raise HTTPException(status_code=400, detail=str(exc)) from exc
+    cleaned = []
+    for item in presets:
+        if not isinstance(item, dict) or not str(item.get("name") or "").strip():
+            continue
+        try:
+            preset = _normalize_jianying_preset(item)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if not preset.get("id"):
+            preset["id"] = f"preset_{uid()[:8]}"
+        cleaned.append(preset)
     store.set_setting("jianying_presets", cleaned)
-    return {"presets": _load_jianying_presets()}
+    return {"presets": cleaned}
 
 
 @app.post("/api/settings/import-local-keys")
