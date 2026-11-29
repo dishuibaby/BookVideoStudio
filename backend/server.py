@@ -182,6 +182,7 @@ SESSION_COOKIE = "bingvbox_studio_session"
 SESSION_KEY = secrets.token_bytes(32)
 SESSION_SECONDS = 8 * 60 * 60
 BGM_EXTENSIONS = {".mp3", ".wav", ".m4a", ".aac", ".flac", ".ogg"}
+BGM_INCOMING_DIR = "incoming"
 project_mutations = Counter()
 project_deletions = set()
 
@@ -367,7 +368,7 @@ def _project_payload(p: Project) -> dict[str, Any]:
     bgm_folder = store.root / "projects" / p.id / "bgm"
     snap["bgm_options"] = [{"path": str(path), "name": path.name.partition("-")[2] or path.name}
                            for path in bgm_folder.glob("*") if path.is_file() and path.suffix.lower() in BGM_EXTENSIONS
-                           and path.resolve().is_relative_to(bgm_folder.resolve())]
+                           and _is_selectable_bgm(path.resolve(), bgm_folder.resolve())]
     snap["copy_review"] = store.copy_review(p.id, _copy_text_for_review(p))
     title_text = _video_title_text(p)
     snap["video_titles_stale"] = bool(title_text and (p.hook_title.strip() or p.person_name.strip())
@@ -2996,6 +2997,29 @@ async def api_project_export(pid: str, payload: dict[str, Any] = Body(default_fa
     return _task_submission(rec)
 
 
+def _is_selectable_bgm(path: Path, folder: Path) -> bool:
+    return (
+        path.is_relative_to(folder)
+        and not path.is_relative_to(folder / BGM_INCOMING_DIR)
+        and path.suffix.lower() in BGM_EXTENSIONS
+    )
+
+
+def _validate_bgm_audio(path: Path) -> None:
+    try:
+        if audio_duration(str(path)) <= 0:
+            raise ValueError("空音频")
+    except (OSError, ValueError, RuntimeError) as exc:
+        raise HTTPException(status_code=400, detail="背景音乐无法解码") from exc
+
+
+def _select_bgm(project: Project, path: Path) -> dict[str, Any]:
+    project.bgm = str(path)
+    project.bgm_mode = "custom"
+    store.save(project)
+    return {"project": _project_payload(project)}
+
+
 @app.post("/api/projects/{pid}/bgm")
 async def api_upload_project_bgm(pid: str, file: UploadFile = File(...), updated: str = Form(...)):
     project = _load_project_or_404(pid)
@@ -3006,23 +3030,16 @@ async def api_upload_project_bgm(pid: str, file: UploadFile = File(...), updated
     if suffix not in BGM_EXTENSIONS:
         raise HTTPException(status_code=400, detail="请选择 MP3、WAV、M4A、AAC、FLAC 或 OGG 音频")
     folder = store.project_dir(project) / "bgm"
-    received = folder / "incoming"
+    received = folder / BGM_INCOMING_DIR
     received.mkdir(parents=True, exist_ok=True)
     target = folder / f"{uid()}-{filename}"
     partial = received / target.name
     with partial.open("xb") as out:
         while chunk := await file.read(1024 * 1024):
             out.write(chunk)
-    try:
-        if await asyncio.to_thread(audio_duration, str(partial)) <= 0:
-            raise ValueError("空音频")
-    except (OSError, ValueError, RuntimeError) as exc:
-        raise HTTPException(status_code=400, detail="背景音乐无法解码") from exc
+    await asyncio.to_thread(_validate_bgm_audio, partial)
     partial.replace(target)
-    project.bgm = str(target)
-    project.bgm_mode = "custom"
-    store.save(project)
-    return {"project": _project_payload(project)}
+    return _select_bgm(project, target)
 
 
 @app.put("/api/projects/{pid}/bgm")
@@ -3031,17 +3048,11 @@ def api_select_project_bgm(pid: str, payload: dict[str, Any] = Body(...)):
     if payload.get("updated") != project.updated:
         raise bridge.ProjectConflict()
     path = _managed_file(str(payload.get("path") or ""), "projects")
-    if not path or not path.is_relative_to(store.project_dir(project).resolve() / "bgm") or path.suffix.lower() not in BGM_EXTENSIONS:
+    folder = store.project_dir(project).resolve() / "bgm"
+    if not path or not _is_selectable_bgm(path, folder):
         raise HTTPException(status_code=400, detail="请选择本项目上传的可用配乐")
-    try:
-        if audio_duration(str(path)) <= 0:
-            raise ValueError("空音频")
-    except (OSError, ValueError, RuntimeError) as exc:
-        raise HTTPException(status_code=400, detail="背景音乐无法解码") from exc
-    project.bgm = str(path)
-    project.bgm_mode = "custom"
-    store.save(project)
-    return {"project": _project_payload(project)}
+    _validate_bgm_audio(path)
+    return _select_bgm(project, path)
 
 
 # ─────────────────────────────────────────────────────────────────────────────

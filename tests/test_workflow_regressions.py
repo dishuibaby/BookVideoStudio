@@ -1872,6 +1872,21 @@ with TestClient(server.app, base_url="http://127.0.0.1") as client:
     assert muted["bgm"] == music["bgm"]
     reused = client.put(route + "/bgm", json={"path": music["bgm"], "updated": muted["updated"]}).raise_for_status().json()["project"]
     assert reused["bgm_mode"] == "custom" and reused["bgm_options"][0]["path"] == music["bgm"]
+    bgm_folder = Path(music["bgm"]).parent
+    pending_bgm = bgm_folder / "incoming" / "unpublished.wav"
+    shutil.copy2(sample_wav, pending_bgm)
+    pending = client.put(route + "/bgm", json={"path": str(pending_bgm), "updated": reused["updated"]})
+    assert pending.status_code == 400 and "本项目上传" in pending.json()["detail"]
+    corrupt_bgm = bgm_folder / "unreadable.wav"
+    corrupt_bgm.write_bytes(b"this is not audio")
+    bad_choice = client.put(route + "/bgm", json={"path": str(corrupt_bgm), "updated": reused["updated"]})
+    bad_upload = client.post(route + "/bgm", data={"updated": reused["updated"]}, files={
+        "file": ("unreadable.wav", corrupt_bgm.read_bytes(), "audio/wav"),
+    })
+    assert bad_choice.status_code == bad_upload.status_code == 400
+    assert bad_choice.json() == bad_upload.json() == {"detail": "背景音乐无法解码"}
+    unchanged = client.get(route).raise_for_status().json()["project"]
+    assert unchanged["updated"] == reused["updated"] and unchanged["bgm"] == reused["bgm"]
     print("PASS: actual BGM file upload, preview and disabling without losing selection")
 
     # Verify the actual provider adapter payload without generating or fetching an image.
