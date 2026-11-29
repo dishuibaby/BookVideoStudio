@@ -1181,25 +1181,38 @@ with TestClient(server.app, base_url="http://127.0.0.1") as client:
         retained = client.get(short_route).raise_for_status().json()["project"]["shots"][0]
         assert retained["status"] == "配音失败"
         assert {key: retained[key] for key in saved_audio_fields} == {key: tts_shot[key] for key in saved_audio_fields}
-    write_json = server.bridge.atomic_json
+    @contextmanager
+    def fail_project_writes(check):
+        class FaultyProjectConnection(sqlite3.Connection):
+            def execute(self, sql, parameters=()):
+                if sql.startswith("INSERT OR REPLACE INTO projects"):
+                    check(json.loads(parameters[3]))
+                return super().execute(sql, parameters)
+
+        def connection_factory():
+            connection = sqlite3.connect(server.store.db, timeout=15, factory=FaultyProjectConnection)
+            connection.row_factory = sqlite3.Row
+            connection.execute("PRAGMA foreign_keys=ON")
+            return connection
+
+        with patch.object(server.store, "connect", side_effect=connection_factory):
+            yield
+
     failed_tts_writes = []
 
-    def fail_staged_tts_write(path, payload):
-        if path.name == "project.json" and payload["id"] == short["id"] and payload["shots"][0]["audio"] == str(sample_wav):
-            failed_tts_writes.append(path)
-            raise OSError("fixture TTS mirror write failure")
-        write_json(path, payload)
+    def fail_staged_tts_write(payload):
+        if payload["id"] == short["id"] and payload["shots"][0]["audio"] == str(sample_wav):
+            failed_tts_writes.append(payload["id"])
+            raise sqlite3.OperationalError("fixture TTS project write failure")
 
     async def valid_uncommitted_audio(*_args, **_kwargs):
         return {**await short_audio(), "path": str(sample_wav)}
 
     with patch.object(server, "get_tts_profile", lambda *_: {}), patch.object(
         server.API, "__init__", lambda *a, **k: None
-    ), patch.object(server.API, "synthesize", valid_uncommitted_audio), patch.object(
-        server.bridge, "atomic_json", fail_staged_tts_write
-    ):
+    ), patch.object(server.API, "synthesize", valid_uncommitted_audio), fail_project_writes(fail_staged_tts_write):
         failed_tts = result(client, client.post(short_route + "/audio/tts", json={"shot_ref": tts_shot["id"]}), "failed")
-    assert len(failed_tts_writes) == 1 and "fixture TTS mirror write failure" in failed_tts["error"]
+    assert len(failed_tts_writes) == 1 and "fixture TTS project write failure" in failed_tts["error"]
     preserved = client.get(short_route).raise_for_status().json()["project"]["shots"][0]
     assert preserved["status"] == "配音失败"
     assert {key: preserved[key] for key in saved_audio_fields} == {key: tts_shot[key] for key in saved_audio_fields}
@@ -1224,20 +1237,17 @@ with TestClient(server.app, base_url="http://127.0.0.1") as client:
 
     failed_batch_writes = []
 
-    def fail_batch_audio_write(path, payload):
-        if path.name == "project.json" and payload["id"] == mixed_tts["id"]:
+    def fail_batch_audio_write(payload):
+        if payload["id"] == mixed_tts["id"]:
             for index in (1, 3):
                 shot = payload["shots"][index]
                 if shot["audio"] or shot["status"] == "配音失败":
                     failed_batch_writes.append(index)
-                    raise OSError("fixture batch audio mirror write failure")
-        write_json(path, payload)
+                    raise sqlite3.OperationalError("fixture batch audio project write failure")
 
     with patch.object(server, "get_tts_profile", lambda *_: {}), patch.object(
         server.API, "__init__", lambda *a, **k: None
-    ), patch.object(server.API, "synthesize", partial_tts), patch.object(
-        server.bridge, "atomic_json", fail_batch_audio_write
-    ):
+    ), patch.object(server.API, "synthesize", partial_tts), fail_project_writes(fail_batch_audio_write):
         mixed_tts_job = result(client, client.post(mixed_tts_route + "/audio/batch"))
     mixed_outcome = mixed_tts_job["result"]
     assert audio_attempts == audio_parts and failed_batch_writes == [1, 1, 3, 3]
@@ -1309,7 +1319,7 @@ with TestClient(server.app, base_url="http://127.0.0.1") as client:
     assert len(resegmented) > 2 and resegmented[0]["start_us"] == 500_000 and resegmented[-1]["end_us"] == 3_000_000
     print("PASS: SRT-only timeline gaps and separate resegmentation preview")
 
-    # A failed mirror write must leave the project and its settings available for retry.
+    # The API reports the committed project even when the derived mirror is locked.
     baseline = create(client, {"title": "Committed mirror"})
     baseline_id = baseline["id"]
     baseline_route = f"/api/projects/{baseline_id}"
@@ -1317,25 +1327,25 @@ with TestClient(server.app, base_url="http://127.0.0.1") as client:
     saved_mirror = server.store.project_dir(project) / "project.json"
     baseline_bytes = saved_mirror.read_bytes()
     settings_key = f"project_llm:{baseline_id}"
-    project.title = "Retry after mirror lock"
-    project._pending_llm_model = "fixture-model"
     with patch.object(server.bridge, "atomic_json", side_effect=PermissionError("fixture mirror lock")) as write:
-        try:
-            server.store.save(project)
-        except PermissionError as error:
-            assert str(error) == "fixture mirror lock"
-        else:
-            raise AssertionError("expected mirror write to fail")
+        with patch.object(server, "_prepare_project_llm", lambda p, _: setattr(p, "_pending_llm_model", "fixture-model")):
+            pending = client.put(baseline_route, json={"title": "Retry after mirror lock"}).raise_for_status().json()["project"]
     assert write.call_count == 4
     assert saved_mirror.read_bytes() == baseline_bytes
-    assert client.get(baseline_route).raise_for_status().json()["project"] == baseline
-    assert server.store.setting(settings_key) is None
+    assert pending["title"] == "Retry after mirror lock" and pending["mirror_sync_pending"] is True
+    assert client.get(baseline_route).raise_for_status().json()["project"] == pending
+    assert server.store.setting(settings_key) == "fixture-model"
+
+    imported_pending = client.post("/api/projects/import-copy", json={"project_path": str(saved_mirror)})
+    assert imported_pending.raise_for_status().json()["project"]["title"] == "Retry after mirror lock（副本）"
+    project = server.store.load(baseline_id)
     server.store.save(project)
     committed = client.get(baseline_route).raise_for_status().json()["project"]
     assert committed["title"] == "Retry after mirror lock"
     assert json.loads(saved_mirror.read_text(encoding="utf-8"))["updated"] == committed["updated"]
     assert server.store.setting(settings_key) == "fixture-model"
-    print("PASS: mirror write exhaustion rolls back SQLite project and settings, then allows retry")
+    assert not committed.get("mirror_sync_pending")
+    print("PASS: a locked mirror leaves SQLite committed, reports pending, imports the committed snapshot and retries")
 
     # A rollback at transaction exit must leave recovery able to rebuild from SQLite.
     connect = server.store.connect
@@ -1348,24 +1358,61 @@ with TestClient(server.app, base_url="http://127.0.0.1") as client:
 
     project.title = "Uncommitted mirror"
     project._pending_llm_model = "uncommitted-model"
-    with patch.object(server.store, "connect", fail_before_commit):
+    with patch.object(server.store, "connect", fail_before_commit), patch.object(
+        server.store, "_publish_project_mirror", wraps=server.store._publish_project_mirror
+    ) as publish:
         try:
             server.store.save(project)
         except sqlite3.OperationalError as error:
             assert str(error) == "fixture rollback before commit"
         else:
             raise AssertionError("expected transaction rollback")
+        publish.assert_not_called()
     assert client.get(baseline_route).raise_for_status().json()["project"] == committed
     assert server.store.setting(settings_key) == "fixture-model"
-    mirror_before_recovery = saved_mirror.read_bytes()
-    committed_snapshot = server.store.load(baseline_id).snapshot()
+    assert json.loads(saved_mirror.read_text(encoding="utf-8")) == server.store.load(baseline_id).snapshot()
+    first_mirror = saved_mirror.read_bytes()
+    project = server.store.load(baseline_id)
+    project.title = "Committed before interruption"
+    with patch.object(server.store, "_publish_project_mirror"):
+        server.store.save(project)
+    assert saved_mirror.read_bytes() == first_mirror
     server.store.repair_project_mirrors()
-    recovered = json.loads(saved_mirror.read_text(encoding="utf-8"))
-    assert recovered == committed_snapshot
-    if json.loads(mirror_before_recovery) != recovered:
-        assert any(p.read_bytes() == mirror_before_recovery for p in saved_mirror.parent.glob("project.recovery-*.json"))
-        print("OBSERVED: mirror held an uncommitted revision until reconciliation")
-    print("PASS: committed SQLite state survives a transaction-exit failure and rebuilds the mirror")
+    assert json.loads(saved_mirror.read_text(encoding="utf-8")) == project.snapshot()
+    backups = set(saved_mirror.parent.glob("project.recovery-*.json"))
+    server.store.repair_project_mirrors()
+    assert set(saved_mirror.parent.glob("project.recovery-*.json")) == backups
+    print("PASS: rollback does not publish and startup recovery is idempotent")
+
+    publish = server.store._publish_project_mirror
+    started, release_mirror = threading.Event(), threading.Event()
+
+    def delay_old_publish(pid):
+        if threading.current_thread() is not threading.main_thread():
+            started.set()
+            assert release_mirror.wait(5)
+        publish(pid)
+
+    project.title = "Older commit"
+    with patch.object(server.store, "_publish_project_mirror", delay_old_publish), ThreadPoolExecutor(max_workers=1) as pool:
+        older = pool.submit(server.store.save, project)
+        try:
+            assert started.wait(5)
+            newest = server.store.load(baseline_id)
+            newest.title = "Newest commit"
+            server.store.save(newest)
+        finally:
+            release_mirror.set()
+        older.result(timeout=5)
+    assert json.loads(saved_mirror.read_text(encoding="utf-8")) == newest.snapshot()
+    saved_mirror.rename(saved_mirror.with_name("fixture-mirror-backup.json"))
+    imported_missing = client.post("/api/projects/import-copy", json={"project_path": str(saved_mirror)})
+    assert imported_missing.raise_for_status().json()["project"]["title"] == "Newest commit（副本）"
+    server.store.repair_project_mirrors()
+    missing_mirror = server.store.root / "projects" / server.uid() / "project.json"
+    orphan = client.post("/api/projects/import-copy", json={"project_path": str(missing_mirror)})
+    assert orphan.status_code == 400 and "没有已保存" in orphan.json()["detail"]
+    print("PASS: delayed publication, missing-mirror import and refusal of unregistered sources")
 
     # Read-only mirror recovery preserves malformed bytes before rewriting the snapshot.
     mirror = server.store.project_dir(server.store.load(gap_project["id"])) / "project.json"
@@ -1874,26 +1921,24 @@ with TestClient(server.app, base_url="http://127.0.0.1") as client:
             info.pop("input_hash")
         return info
 
-    write_json = server.bridge.atomic_json
     image_write_failures = []
 
-    def fail_second_image_write(path, payload):
-        if path.name == "project.json" and payload["id"] == mixed_images["id"]:
+    def fail_second_image_write(payload):
+        if payload["id"] == mixed_images["id"]:
             second_shot = payload["shots"][1]
             if second_shot["image"] or second_shot["status"] == "生图失败":
-                image_write_failures.append(path)
-                raise OSError("fixture image mirror write failure")
-        write_json(path, payload)
+                image_write_failures.append(payload["id"])
+                raise sqlite3.OperationalError("fixture image project write failure")
 
     with patch.object(server.API, "__init__", lambda *a, **k: None), patch.object(
         server.API, "image", mixed_image
-    ), patch.object(server.bridge, "atomic_json", fail_second_image_write):
+    ), fail_project_writes(fail_second_image_write):
         mixed_job = result(client, client.post(mixed_route + "/shots/batch-images", json={"concurrency": 2}))
     outcome = mixed_job["result"]
     assert len(image_write_failures) == 2 and outcome["generated"] == 1 and outcome["retained"] == []
     assert len(outcome["errors"]) == 2
     assert any("input_hash" in error for error in outcome["errors"])
-    assert any("fixture image mirror write failure" in error and "未能保存失败状态" in error
+    assert any("fixture image project write failure" in error and "未能保存失败状态" in error
                for error in outcome["errors"])
     first_failed, second_failed, saved = outcome["project"]["shots"]
     assert all(not row["image"] and not row["image_history"] for row in (first_failed, second_failed))

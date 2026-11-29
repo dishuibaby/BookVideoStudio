@@ -406,6 +406,7 @@ export default function StudioPage({
           const saved = res?.project || res || payload;
           receiveProject(saved, localProj);
           onProjectUpdated?.(saved);
+          if (saved.mirror_sync_pending) notify?.('项目已保存，副本暂未同步', 'info');
           return saved;
         } catch (err) {
           if (err.status === 409) await refreshProject().catch(() => {});
@@ -413,7 +414,7 @@ export default function StudioPage({
           return null;
         }
       });
-      if (updated && !silent) notify?.('项目已保存', 'success');
+      if (updated && !silent && !updated.mirror_sync_pending) notify?.('项目已保存', 'success');
       return updated;
     } finally {
       setSaving(pending.size > 0);
@@ -1473,6 +1474,12 @@ export default function StudioPage({
             <TaskProgressCard key={key} task={task} shots={shots} compact />
           ))}
         </section>
+      ) : null}
+
+      {savedProject?.mirror_sync_pending ? (
+        <p role="status" className="wb-card px-4 py-2 text-sm">
+          项目已保存，副本暂未同步。下次保存或启动时会自动补写。
+        </p>
       ) : null}
 
       {localProj.data_warning ? (

@@ -335,7 +335,8 @@ export default function App() {
       });
       await loadProjects();
       showProject(res?.project || res, request);
-      notify('已创建新项目', 'success');
+      if (res?.project?.mirror_sync_pending) notify('项目已创建，副本暂未同步', 'info');
+      else notify('已创建新项目', 'success');
     } catch (err) {
       notify(err.message || '创建项目失败', 'error');
     }
@@ -349,7 +350,8 @@ export default function App() {
       const result = await api.post('/api/projects/import-copy', { project_path: path.trim() });
       await loadProjects();
       showProject(result.project, request);
-      notify('已导入项目副本', 'success');
+      if (result.project?.mirror_sync_pending) notify('项目已导入，副本暂未同步', 'info');
+      else notify('已导入项目副本', 'success');
     } catch (err) {
       notify(err.message || '导入项目副本失败', 'error');
     }

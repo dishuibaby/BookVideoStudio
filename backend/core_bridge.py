@@ -10,6 +10,7 @@ import json
 import logging
 import os
 import re
+import sqlite3
 import sys
 import threading
 import time
@@ -134,6 +135,11 @@ def _prompt_history_key(kind: str, item_id: str) -> str:
 
 
 class StudioStore(Store):
+    def __init__(self, root):
+        super().__init__(root)
+        self._mirror_lock = threading.Lock()
+        self._pending_mirrors: set[str] = set()
+
     @property
     def _candidate_dir(self) -> Path:
         return self.root / "studio-candidates"
@@ -226,38 +232,69 @@ class StudioStore(Store):
         with self.connect() as connection:
             ids = [row["id"] for row in connection.execute("SELECT id FROM projects")]
         for pid in ids:
-            if not re.fullmatch(r"[a-f0-9]{32}", pid):
-                continue
+            self._publish_project_mirror(pid, preserve_previous=True)
+
+    def project_mirror_pending(self, pid: str) -> bool:
+        return pid in self._pending_mirrors
+
+    def _publish_project_mirror(self, pid: str, *, preserve_previous: bool = False) -> None:
+        if not re.fullmatch(r"[a-f0-9]{32}", pid):
+            return
+        with self._mirror_lock:
             try:
                 with self.connect() as connection:
+                    # Keep deletion and project commits out until the current snapshot is published.
                     connection.execute("BEGIN IMMEDIATE")
                     row = connection.execute("SELECT data FROM projects WHERE id=?", (pid,)).fetchone()
-                    if row is None:
-                        continue
-                    data = json.loads(row["data"])
-                    if not isinstance(data, dict) or data.get("id") != pid:
-                        continue
-                    folder = self.root / "projects" / pid
-                    if not folder.resolve().is_relative_to(self.root.resolve()):
-                        continue
-                    mirror = folder / "project.json"
-                    if mirror.is_symlink():
-                        continue
-                    if mirror.is_file():
-                        previous = mirror.read_bytes()
-                        try:
-                            if json.loads(previous.decode("utf-8-sig")) == data:
-                                continue
-                        except (UnicodeError, ValueError):
-                            pass
-                        recovered = folder / f"project.recovery-{uid()}.json"
-                        with recovered.open("xb") as backup:
-                            backup.write(previous)
-                            backup.flush()
-                            os.fsync(backup.fileno())
-                    atomic_json(mirror, data)
-            except (OSError, ValueError):
-                logger.exception("Could not repair project mirror for %s", pid)
+                    if row is not None:
+                        data = parse_project_snapshot(row["data"])
+                        if data.get("id") != pid:
+                            raise ValueError("Project snapshot ID does not match")
+                        self._write_project_mirror(pid, data, preserve_previous)
+                self._pending_mirrors.discard(pid)
+            except (OSError, ValueError, sqlite3.Error):
+                self._pending_mirrors.add(pid)
+                logger.exception("Could not publish project mirror for %s", pid)
+
+    def _write_project_mirror(self, pid: str, data: dict[str, Any], preserve_previous: bool) -> None:
+        projects_root = (self.root / "projects").resolve()
+        folder = projects_root / pid
+        mirror = folder / "project.json"
+        if not projects_root.is_relative_to(self.root.resolve()) or folder.resolve() != folder or mirror.is_symlink():
+            raise ValueError("Invalid project mirror path")
+        if mirror.is_file():
+            previous = mirror.read_bytes()
+            try:
+                old_data = parse_project_snapshot(previous.decode("utf-8-sig"))
+                if old_data == data:
+                    return
+            except (UnicodeError, ValueError):
+                old_data = {}
+            if preserve_previous or old_data.get("id") != pid:
+                recovered = folder / f"project.recovery-{uid()}.json"
+                with recovered.open("xb") as backup:
+                    backup.write(previous)
+                    backup.flush()
+                    os.fsync(backup.fileno())
+        _write_json_with_retry(mirror, data)
+
+    def read_copy_snapshot(self, manifest: Path) -> dict[str, Any]:
+        projects_root = (self.root / "projects").resolve()
+        if manifest.parent.is_relative_to(projects_root):
+            pid = manifest.parent.name
+            if manifest.parent.parent != projects_root or not re.fullmatch(r"[a-f0-9]{32}", pid):
+                raise ValueError("请选择有效的本机项目目录")
+            with self.connect() as connection:
+                row = connection.execute("SELECT data FROM projects WHERE id=?", (pid,)).fetchone()
+            if row is None:
+                raise ValueError("本机项目没有已保存的记录")
+            data = parse_project_snapshot(row["data"])
+            if data.get("id") != pid:
+                raise ValueError("本机项目记录与目录不匹配")
+            return data
+        if not manifest.is_file():
+            raise ValueError("请选择旧项目目录或其中的 project.json")
+        return parse_project_snapshot(manifest.read_text(encoding="utf-8-sig"))
 
     def load(self, pid):
         with self.connect() as connection:
@@ -314,11 +351,10 @@ class StudioStore(Store):
             for key, value in getattr(project, "_pending_studio_settings", {}).items():
                 connection.execute("INSERT OR REPLACE INTO settings(key,value) VALUES(?,?)",
                                    (key + ":" + project.id, json.dumps(value, ensure_ascii=False)))
-            mirror = self.project_dir(project) / "project.json"
-            _write_json_with_retry(mirror, data)
         project._stored_update = stamp
         project._stored_snapshot = data
         project._pending_studio_settings = {}
+        self._publish_project_mirror(project.id)
 
 
 store = StudioStore(LIVE_DATA_DIR)

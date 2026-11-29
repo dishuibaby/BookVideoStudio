@@ -357,6 +357,8 @@ def _managed_file(path: str, *folders: str) -> Path | None:
 
 def _project_payload(p: Project) -> dict[str, Any]:
     snap = p.snapshot()
+    if store.project_mirror_pending(p.id):
+        snap["mirror_sync_pending"] = True
     cover_file = store.root / "projects" / p.id / "cover" / "cover.png"
     cover_state = _cover_state(p)
     active_cover = _find_cover(cover_state["history"], cover_state["active"])

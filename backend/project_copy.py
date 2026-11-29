@@ -6,17 +6,14 @@ from pathlib import Path
 from app.core import Project, digest, uid
 from app.media import managed_copy
 from app.paragraph_storyboard import ECONOMY_MODE, lock_paragraph_budget
-from project_validation import parse_project_snapshot, require_valid_project
+from project_validation import require_valid_project
 
 
 def import_project_copy(store, manifest: Path) -> Project:
-    manifest = manifest.resolve()
-    if manifest.is_dir():
-        manifest = manifest / "project.json"
-    if manifest.name != "project.json" or not manifest.is_file():
+    if manifest.name != "project.json" and not manifest.is_dir():
         raise ValueError("请选择旧项目目录或其中的 project.json")
-    source = manifest.parent
-    project = Project.from_dict(parse_project_snapshot(manifest.read_text(encoding="utf-8-sig")))
+    source = (manifest.parent if manifest.name == "project.json" else manifest).resolve()
+    project = Project.from_dict(store.read_copy_snapshot(source / "project.json"))
     old_id = str(project.id)
     project.id = uid()
     project.title += "（副本）"
