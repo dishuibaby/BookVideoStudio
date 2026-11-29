@@ -3485,16 +3485,20 @@ def api_get_settings() -> dict[str, Any]:
 
 def _load_voice_options() -> list[dict[str, str]]:
     from app.hanghai_voices import HANGHAI_VOICES
-    opts: list[dict[str, str]] = []
-    seen: set[str] = set()
-    for name, vid in HANGHAI_VOICES:
-        if vid not in seen:
-            opts.append({"label": f"{name}（原项目推荐）", "value": vid})
-            seen.add(vid)
-    for item in store.setting("cloned_voices", []) or []:
-        if isinstance(item, dict) and item.get("voice_id") and item["voice_id"] not in seen:
-            opts.append({"label": f"{item.get('name') or item['voice_id']}（克隆音色）", "value": str(item["voice_id"])})
-            seen.add(str(item["voice_id"]))
+    labels: dict[str, str] = {}
+    for name, voice_id in HANGHAI_VOICES:
+        labels.setdefault(voice_id, f"{name}（原项目推荐）")
+
+    cloned = store.setting("cloned_voices", [])
+    for item in cloned if isinstance(cloned, list) else ():
+        raw_id = item.get("voice_id") if isinstance(item, dict) else None
+        if not raw_id or type(raw_id) not in (str, int, float):
+            continue
+        if isinstance(raw_id, float) and not math.isfinite(raw_id):
+            continue
+        voice_id = str(raw_id).strip()
+        if voice_id:
+            labels.setdefault(voice_id, f"{item.get('name') or voice_id}（克隆音色）")
     for label, vid in (
         ("青涩男声（MiniMax 默认）", "male-qn-qingse"),
         ("精英男声（MiniMax）", "male-qn-jingying"),
@@ -3502,10 +3506,8 @@ def _load_voice_options() -> list[dict[str, str]]:
         ("甜美女声（MiniMax）", "female-shaonv"),
         ("播音女声（豆包）", "zh_female_vv_uranus_bigtts"),
     ):
-        if vid not in seen:
-            opts.append({"label": label, "value": vid})
-            seen.add(vid)
-    return opts
+        labels.setdefault(vid, label)
+    return [{"label": label, "value": voice_id} for voice_id, label in labels.items()]
 
 
 @app.get("/api/settings/jianying-presets")

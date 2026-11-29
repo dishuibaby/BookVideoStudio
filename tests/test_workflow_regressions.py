@@ -381,6 +381,29 @@ with TestClient(server.app, base_url="http://127.0.0.1") as client:
     client.put(preset_route, json={"presets": []}).raise_for_status()
     fresh = client.get("/api/settings").json()
     assert not fresh["intake_config"]["has_hhm_key"]
+    recommended = fresh["voice_options"][0]
+    original_voices = server.store.setting("cloned_voices", [])
+    try:
+        server.store.set_setting("cloned_voices", 7)
+        assert client.get("/api/settings").raise_for_status().json()["voice_options"] == fresh["voice_options"]
+        old_voices = [
+            None, {"voice_id": ["bad"]}, {"voice_id": "  "},
+            {"voice_id": recommended["value"], "name": "不覆盖推荐音色"},
+            {"voice_id": 345, "name": "历史数字音色"},
+            {"voice_id": "345", "name": "重复字符串音色"},
+            {"voice_id": " fixture-clone ", "name": "本地克隆"},
+        ]
+        server.store.set_setting("cloned_voices", old_voices)
+        options = client.get("/api/settings").raise_for_status().json()["voice_options"]
+        by_id = {item["value"]: item for item in options}
+        assert len(options) == len(by_id) == len(fresh["voice_options"]) + 2
+        assert options[0] == recommended
+        assert by_id["345"]["label"] == "历史数字音色（克隆音色）"
+        assert by_id["fixture-clone"]["label"] == "本地克隆（克隆音色）"
+        assert server.store.setting("cloned_voices") == old_voices
+    finally:
+        server.store.set_setting("cloned_voices", original_voices)
+    print("PASS: voice catalog keeps recommended and valid legacy choices despite malformed or duplicate entries")
     profiles = []
     for name in ("first", "second"):
         profiles.append(client.post("/api/providers", json={
