@@ -355,6 +355,31 @@ with TestClient(server.app, base_url="http://127.0.0.1") as client:
     template_uri = f"/api/comment-guide/templates/{template['id']}"
     assert client.put(template_uri, json={"name": "已更新"}).raise_for_status().json()["template"]["name"] == "已更新"
     assert client.delete(template_uri).status_code == 200
+    stable_template = {"id": "old-usable", "name": "可用模板", "content": "请阅读{book_name}", "legacy_note": "保留"}
+    damaged_templates = [None, {"name": "缺正文的历史模板"}, stable_template, {"id": [], "content": "错误标识"}]
+    server.store.set_setting("comment_guide_templates", damaged_templates)
+    listed_templates = client.get("/api/comment-guide/templates").raise_for_status().json()["templates"]
+    assert listed_templates == [stable_template]
+    assert client.get("/api/settings").raise_for_status().json()["comment_templates"] == listed_templates
+    rendered = client.post("/api/comment-guide/render", json={"book_name": "样书"}).raise_for_status().json()["text"]
+    assert "样书" in rendered
+    updated_template = {**stable_template, "name": "手工修改的模板"}
+    reply = client.put("/api/comment-guide/templates/old-usable", json={"name": updated_template["name"]})
+    assert reply.raise_for_status().json()["templates"] == [updated_template]
+    assert server.store.setting("comment_guide_templates") == [
+        damaged_templates[0], damaged_templates[1], updated_template, damaged_templates[3],
+    ]
+    created_template = client.post("/api/comment-guide/templates", json={
+        "id": "  ", "name": "新增模板", "content": "正文",
+    }).raise_for_status().json()["template"]
+    assert created_template["id"].strip()
+    removed = client.delete("/api/comment-guide/templates/old-usable").raise_for_status().json()
+    assert removed["templates"] == [created_template]
+    assert server.store.setting("comment_guide_templates") == [
+        damaged_templates[0], damaged_templates[1], damaged_templates[3], created_template,
+    ]
+    client.put("/api/settings/comment-templates", json={"templates": []}).raise_for_status()
+    print("PASS: template listing, rendering and single-item edits agree around malformed history")
     assert client.put("/api/settings/jianying-presets", json={"presets": []}).json()["presets"] == []
     preset_route = "/api/settings/jianying-presets"
     save_setting = server.store.set_setting

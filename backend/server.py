@@ -3709,7 +3709,7 @@ def api_save_comment_templates(payload: dict[str, Any] = Body(...)) -> dict[str,
             continue
         fields = _comment_template_fields(item)
         if all(fields.values()):
-            cleaned.append({"id": str(item.get("id") or uid()), **fields})
+            cleaned.append({"id": str(item.get("id") or "").strip() or uid(), **fields})
     store.replace_comment_templates(cleaned)
     return {"comment_templates": cleaned}
 
@@ -4326,34 +4326,37 @@ def api_create_comment_template(payload: dict[str, Any] = Body(...)) -> dict[str
     fields = _comment_template_fields(payload)
     if not all(fields.values()):
         raise HTTPException(status_code=400, detail="请填写模板名称和文案内容")
-    new_tpl = {"id": str(payload.get("id") or uid()).strip(), **fields}
+    new_tpl = {"id": str(payload.get("id") or "").strip() or uid(), **fields}
     with store.edit_comment_templates(ENHANCED_COMMENT_TEMPLATES) as templates:
-        if any(t.get("id") == new_tpl["id"] for t in templates):
+        visible = bridge.visible_comment_templates(templates)
+        if any(t["id"] == new_tpl["id"] for t in visible):
             raise HTTPException(status_code=409, detail="模板 ID 已存在")
         templates.append(new_tpl)
-    return {"template": new_tpl, "templates": templates}
+    return {"template": new_tpl, "templates": [*visible, new_tpl]}
 
 
 @app.put("/api/comment-guide/templates/{tid}")
 def api_update_comment_template(tid: str, payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
     with store.edit_comment_templates(ENHANCED_COMMENT_TEMPLATES) as templates:
-        target = next((t for t in templates if t.get("id") == tid), None)
+        visible = bridge.visible_comment_templates(templates)
+        target = next((t for t in visible if t["id"] == tid), None)
         if target is None:
             raise HTTPException(status_code=404, detail="评论区引导模板不存在")
         for field in ("name", "content"):
             if field in payload and (value := str(payload[field]).strip()):
                 target[field] = value
-    return {"template": target, "templates": templates}
+    return {"template": target, "templates": visible}
 
 
 @app.delete("/api/comment-guide/templates/{tid}")
 def api_delete_comment_template(tid: str) -> dict[str, Any]:
     with store.edit_comment_templates(ENHANCED_COMMENT_TEMPLATES) as templates:
-        remaining = [t for t in templates if t.get("id") != tid]
-        if len(remaining) == len(templates):
+        visible = bridge.visible_comment_templates(templates)
+        targets = [t for t in visible if t["id"] == tid]
+        if not targets:
             raise HTTPException(status_code=404, detail="评论区引导模板不存在")
-        templates[:] = remaining
-    return {"ok": True, "templates": templates}
+        templates[:] = [t for t in templates if t not in targets]
+    return {"ok": True, "templates": [t for t in visible if t["id"] != tid]}
 
 
 # ── Project Copy / Shots / Audio / Cover / Export Aliases ────────────────────

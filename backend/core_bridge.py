@@ -106,15 +106,24 @@ def preserve_task_candidate(project, shot_id=None) -> bool:
 
 
 _COMMENT_TEMPLATE_KEY = "comment_guide_templates"
+_COMMENT_TEMPLATE_KEYS = (_COMMENT_TEMPLATE_KEY, "comment_templates")
 _COPY_REVIEW_SETTING = "studio_copy_review"
 
 
-def _comment_template_list(read_setting, defaults):
-    for key in (_COMMENT_TEMPLATE_KEY, "comment_templates"):
-        stored = read_setting(key)
+def _comment_template_list(settings, defaults):
+    for key in _COMMENT_TEMPLATE_KEYS:
+        stored = settings.get(key)
         if isinstance(stored, list):
             return stored
     return copy.deepcopy(defaults)
+
+
+def visible_comment_templates(rows: list) -> list[dict[str, Any]]:
+    return [
+        item for item in rows
+        if isinstance(item, dict)
+        and all(isinstance(value := item.get(key), str) and value.strip() for key in ("id", "name", "content"))
+    ]
 
 
 _PROMPT_ASSET_SETTINGS = {"prompt": "prompt_overrides", "style": "custom_styles"}
@@ -159,7 +168,8 @@ class StudioStore(Store):
                 )
 
     def comment_templates(self, defaults):
-        return _comment_template_list(self.setting, defaults)
+        rows = _comment_template_list(self.read_settings(*_COMMENT_TEMPLATE_KEYS), defaults)
+        return visible_comment_templates(rows)
 
     def replace_comment_templates(self, templates):
         self.set_setting(_COMMENT_TEMPLATE_KEY, templates)
@@ -169,16 +179,10 @@ class StudioStore(Store):
         with self.connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
 
-            def read_setting(key):
-                row = connection.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
-                return json.loads(row["value"]) if row else None
-
-            templates = _comment_template_list(read_setting, defaults)
+            saved = self.read_settings(*_COMMENT_TEMPLATE_KEYS, connection=connection)
+            templates = _comment_template_list(saved, defaults)
             yield templates
-            connection.execute(
-                "INSERT OR REPLACE INTO settings(key,value) VALUES(?,?)",
-                (_COMMENT_TEMPLATE_KEY, json.dumps(templates, ensure_ascii=False)),
-            )
+            self.write_settings({_COMMENT_TEMPLATE_KEY: templates}, connection=connection)
 
     def update_prompt_asset(
         self, kind: str, item_id: str, edit: Callable[[Any], tuple[dict[str, Any], Any]],
