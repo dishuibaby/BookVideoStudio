@@ -1666,6 +1666,15 @@ with TestClient(server.app, base_url="http://127.0.0.1") as client:
             "id": later_id, "created": server.now(), "status": "succeeded", "project_id": candidate_project["id"],
         })
     assert batch_job["id"] not in {task["id"] for task in server.tasks.list_all(limit=100, project_id=candidate_project["id"])}
+    batch_file = server.store.root / "studio-candidates" / f"{batch_job['id']}.json"
+    retained_snapshot = json.loads(batch_file.read_text(encoding="utf-8"))
+    retained_snapshot["before"]["shots"].append(None)
+    retained_snapshot["candidate"]["shots"].extend([None, {"id": []}])
+    retained_snapshot["candidate"]["legacy_project_field"] = "较早的清单"
+    for saved_shot in retained_snapshot["candidate"]["shots"][:3]:
+        saved_shot["legacy_shot_field"] = "较早的镜头"
+        saved_shot["image_history"].insert(0, None)
+    server.atomic_json(batch_file, retained_snapshot)
     with patch.object(server.tasks, "get", wraps=server.tasks.get) as task_lookup:
         items = client.get(candidate_route + "/unadopted-media").raise_for_status().json()["items"]
     looked_up = {call.args[0] for call in task_lookup.call_args_list}
@@ -1693,7 +1702,8 @@ with TestClient(server.app, base_url="http://127.0.0.1") as client:
     assert adopted["adopted"] == 3
     assert all(shot["image_history"] and shot["prompt"] == "后来改过的画面" for shot in adopted["project"]["shots"])
     assert client.get(candidate_route + "/unadopted-media").json()["items"] == []
-    print("PASS: all conflict candidates retained and bulk adoption commits atomically")
+    assert json.loads(batch_file.read_text(encoding="utf-8")) == retained_snapshot
+    print("PASS: conflict candidates survive malformed journal rows and bulk adoption commits atomically")
 
     mode_project = create(client, {"working_text": "等待生图时会切换分镜方式。", "shots": [
         {"text": "等待生图时会切换分镜方式。", "image_prompt": "测试画面"}

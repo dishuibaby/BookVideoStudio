@@ -4025,20 +4025,24 @@ def _candidate_shot_media(project: Project, raw_project: dict, raw_before: Any):
     if not isinstance(raw_before, dict):
         return []
     try:
-        candidate = Project.from_dict(raw_project)
-        before = {item["id"]: item for item in raw_before.get("shots", [])}
+        candidate = decode_project_snapshot(raw_project, project.id)
+        before = decode_project_snapshot(raw_before, project.id)
     except (OSError, ValueError, TypeError, KeyError):
         return []
     folder = store.project_dir(project).resolve()
-    current = {shot.id: shot for shot in project.shots}
+    current = {shot.id: shot for shot in project.shots if isinstance(shot.id, str)}
+    previous = {shot.id: shot for shot in before.shots if isinstance(shot.id, str)}
     items = []
     for shot in candidate.shots:
+        if not isinstance(shot.id, str):
+            continue
         current_shot = current.get(shot.id)
-        if not current_shot:
+        previous_shot = previous.get(shot.id)
+        if not current_shot or (previous_shot is None and before._structure_warnings):
             continue
         for kind in ("image", "audio"):
             file = getattr(shot, kind)
-            if not isinstance(file, str) or not file or file == getattr(current_shot, kind) or file == before.get(shot.id, {}).get(kind):
+            if not isinstance(file, str) or not file or file == getattr(current_shot, kind) or file == getattr(previous_shot, kind, None):
                 continue
             if bridge.latest_material_entry(getattr(current_shot, f"{kind}_history"), file) is not None:
                 continue
@@ -4108,8 +4112,11 @@ def _apply_media_candidate(project, kind, path, source):
     for field in fields:
         setattr(target, field, copy.deepcopy(getattr(source, field)))
     previous = getattr(target, f"{kind}_history")
-    adopted = [copy.deepcopy(entry) for entry in getattr(source, f"{kind}_history") if entry.get("path") == path]
-    previous.extend(entry for entry in adopted if entry not in previous)
+    history = getattr(source, f"{kind}_history")
+    if isinstance(history, list):
+        for entry in history:
+            if isinstance(entry, dict) and entry.get("path") == path and entry not in previous:
+                previous.append(copy.deepcopy(entry))
 
 
 @app.post("/api/projects/{pid}/unadopted-media")
