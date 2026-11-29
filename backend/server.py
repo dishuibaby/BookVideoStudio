@@ -170,6 +170,7 @@ from app.workflow import (
 
 @asynccontextmanager
 async def lifespan(_app):
+    await asyncio.to_thread(store.recover_project_imports)
     await asyncio.to_thread(store.repair_project_mirrors)
     await asyncio.to_thread(tasks.recover)
     yield
@@ -1010,6 +1011,9 @@ def api_import_project_copy(payload: dict[str, Any] = Body(...)) -> dict[str, An
         raise HTTPException(status_code=400, detail="请填写旧项目目录")
     try:
         project = import_project_copy(store, Path(value))
+    except sqlite3.Error as exc:
+        bridge.logger.exception("Could not commit imported project")
+        raise HTTPException(status_code=503, detail="副本未能登记，请稍后重试") from exc
     except (OSError, TypeError, KeyError, ValueError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     return {"project": _project_payload(project)}

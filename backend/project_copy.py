@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import shutil
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 from app.core import Project, digest, uid
 from app.media import managed_copy
@@ -60,26 +61,41 @@ def import_project_copy(store, manifest: Path) -> Project:
     project.image_profile_id = project.tts_profile_id = ""
     require_valid_project(project)
 
-    destination = store.project_dir(project)
-    for owner, field, folder, kind, asset in required_assets:
-        setattr(owner, field, managed_copy(asset, destination / folder, kind=kind))
+    workspace = store.import_workspace()
+    destination = workspace.parent / project.id
+    with TemporaryDirectory(prefix="copy-", dir=workspace, ignore_cleanup_errors=True) as temp:
+        staged = Path(temp) / "assets"
+        staged.mkdir()
 
-    for shot in project.shots:
-        for kind, folder in (("image", "images"), ("audio", "audio")):
-            history = []
-            for item in getattr(shot, f"{kind}_history"):
-                try:
-                    asset = resolve_asset(item["path"])
-                    entry = {**item, "path": managed_copy(asset, destination / folder, kind=kind)}
-                except ValueError:
-                    continue
-                history.append(entry)
-            setattr(shot, f"{kind}_history", history)
-    cover = source / "cover" / "cover.png"
-    if cover.is_file() and cover.resolve().is_relative_to(source):
-        target = destination / "cover" / "cover.png"
-        target.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(cover, target)
+        def copy_asset(asset: Path, folder: str, kind: str) -> str:
+            copied = Path(managed_copy(asset, staged / folder, kind=kind))
+            return str(destination / copied.relative_to(staged))
 
-    store.save(project)
+        for owner, field, folder, kind, asset in required_assets:
+            setattr(owner, field, copy_asset(asset, folder, kind))
+
+        for shot in project.shots:
+            for kind, folder in (("image", "images"), ("audio", "audio")):
+                history = []
+                for item in getattr(shot, f"{kind}_history"):
+                    try:
+                        asset = resolve_asset(item["path"])
+                        entry = {**item, "path": copy_asset(asset, folder, kind)}
+                    except ValueError:
+                        continue
+                    history.append(entry)
+                setattr(shot, f"{kind}_history", history)
+        cover = source / "cover" / "cover.png"
+        if cover.is_file() and cover.resolve().is_relative_to(source):
+            target = staged / "cover" / "cover.png"
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(cover, target)
+
+        try:
+            store.save(project, staged_copy=staged)
+        except Exception:
+            if not staged.exists():
+                store.recover_project_import(project.id)
+            raise
+        store.recover_project_import(project.id)
     return project

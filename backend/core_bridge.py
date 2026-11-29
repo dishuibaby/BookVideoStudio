@@ -109,6 +109,7 @@ def preserve_task_candidate(project, shot_id=None) -> bool:
 _COMMENT_TEMPLATE_KEY = "comment_guide_templates"
 _COMMENT_TEMPLATE_KEYS = (_COMMENT_TEMPLATE_KEY, "comment_templates")
 _COPY_REVIEW_SETTING = "studio_copy_review"
+_IMPORT_PENDING_MARKER = ".studio-import-pending"
 
 
 def _comment_template_list(settings, defaults):
@@ -296,6 +297,40 @@ class StudioStore(Store):
             raise ValueError("请选择旧项目目录或其中的 project.json")
         return parse_project_snapshot(manifest.read_text(encoding="utf-8-sig"))
 
+    def import_workspace(self) -> Path:
+        projects = (self.root / "projects").resolve()
+        workspace = projects / ".studio-imports"
+        if not projects.is_relative_to(self.root.resolve()) or workspace.resolve() != workspace:
+            raise ValueError("项目导入暂存路径无效")
+        workspace.mkdir(parents=True, exist_ok=True)
+        return workspace
+
+    def recover_project_imports(self) -> None:
+        projects = (self.root / "projects").resolve()
+        if not projects.is_relative_to(self.root.resolve()):
+            return
+        for marker in projects.glob(f"*/{_IMPORT_PENDING_MARKER}"):
+            self.recover_project_import(marker.parent.name)
+
+    def recover_project_import(self, pid: str) -> None:
+        if not re.fullmatch(r"[a-f0-9]{32}", pid):
+            return
+        projects = (self.root / "projects").resolve()
+        folder = projects / pid
+        marker = folder / _IMPORT_PENDING_MARKER
+        try:
+            with self.connect() as connection:
+                connection.execute("BEGIN IMMEDIATE")
+                if (not projects.is_relative_to(self.root.resolve()) or folder.resolve() != folder
+                        or marker.is_symlink() or not marker.is_file()):
+                    return
+                if connection.execute("SELECT 1 FROM projects WHERE id=?", (pid,)).fetchone():
+                    marker.unlink()
+                else:
+                    folder.rename(self.import_workspace() / f"recovered-{pid}-{uid()}")
+        except (OSError, ValueError, sqlite3.Error):
+            logger.exception("Could not recover project import for %s", pid)
+
     def load(self, pid):
         with self.connect() as connection:
             row = connection.execute("SELECT updated,data FROM projects WHERE id=?", (pid,)).fetchone()
@@ -325,7 +360,7 @@ class StudioStore(Store):
         }
         self.save(project)
 
-    def save(self, project, *, preserve_conflict=True):
+    def save(self, project, *, preserve_conflict=True, staged_copy: Path | None = None):
         require_valid_project(project)
         remember_material_inputs(project)
         prior = getattr(project, "_stored_update", None)
@@ -351,6 +386,13 @@ class StudioStore(Store):
             for key, value in getattr(project, "_pending_studio_settings", {}).items():
                 connection.execute("INSERT OR REPLACE INTO settings(key,value) VALUES(?,?)",
                                    (key + ":" + project.id, json.dumps(value, ensure_ascii=False)))
+            if staged_copy is not None:
+                # Publish complete assets before the row becomes visible to readers.
+                destination = self.import_workspace().parent / project.id
+                if prior is not None or destination.exists() or destination.is_symlink():
+                    raise ProjectConflict()
+                (staged_copy / _IMPORT_PENDING_MARKER).touch(exist_ok=False)
+                staged_copy.rename(destination)
         project._stored_update = stamp
         project._stored_snapshot = data
         project._pending_studio_settings = {}

@@ -902,6 +902,104 @@ with TestClient(server.app, base_url="http://127.0.0.1") as client:
     assert copied_entry["metadata"] == {"kept": True} and copied_entry["studio_input_hash"]
     assert Path(copied_shot["image"]).read_bytes() == source_image.read_bytes()
     assert json.loads(source_manifest.read_text(encoding="utf-8")) == history_copy
+
+    import project_copy
+
+    second_image = incomplete / "second.png"
+    second_image.write_bytes(b"invalid image")
+    import_data = {**broken_copy, "shots": [
+        broken_copy["shots"][0],
+        {"text": "复制后才发现图片损坏", "image": second_image.name},
+    ]}
+    source_manifest.write_text(json.dumps(import_data, ensure_ascii=False), encoding="utf-8")
+    import_request = {"project_path": str(incomplete)}
+    workspace = server.store.import_workspace()
+
+    def published_imports():
+        return {path.name for path in workspace.parent.iterdir() if path != workspace}
+
+    def registered_projects():
+        return {row["id"] for row in server.store.list_project_snapshots()}
+
+    existing_folders, existing_projects = published_imports(), registered_projects()
+    assert client.post("/api/projects/import-copy", json=import_request).status_code == 400
+    assert published_imports() == existing_folders and registered_projects() == existing_projects
+    assert not list(workspace.iterdir())
+    assert second_image.read_bytes() == b"invalid image"
+    shutil.copy2(source_image, second_image)
+
+    real_copy = project_copy.managed_copy
+    source_files = {path.name: path.read_bytes() for path in incomplete.iterdir()}
+    for failure in (FileNotFoundError("fixture source disappeared"), PermissionError("fixture destination locked")):
+        staged_files = []
+
+        def fail_second_copy(source, directory, *, kind):
+            if source == second_image:
+                raise failure
+            staged_files.append(Path(real_copy(source, directory, kind=kind)))
+            return str(staged_files[-1])
+
+        with patch.object(project_copy, "managed_copy", fail_second_copy):
+            refused = client.post("/api/projects/import-copy", json=import_request)
+        assert refused.status_code == 400 and str(failure) in refused.json()["detail"]
+        assert len(staged_files) == 1 and not staged_files[0].exists()
+        assert published_imports() == existing_folders and registered_projects() == existing_projects
+        assert not list(workspace.iterdir())
+
+    rename = Path.rename
+
+    def fail_publish(path, target):
+        if path.name == "assets" and path.is_relative_to(workspace):
+            raise PermissionError("fixture final directory locked")
+        return rename(path, target)
+
+    with patch.object(Path, "rename", fail_publish):
+        refused = client.post("/api/projects/import-copy", json=import_request)
+    assert refused.status_code == 400 and "fixture final directory locked" in refused.json()["detail"]
+    assert published_imports() == existing_folders and registered_projects() == existing_projects
+    assert not list(workspace.iterdir())
+
+    connect = server.store.connect
+
+    @contextmanager
+    def fail_import_commit():
+        with connect() as connection:
+            yield connection
+            if connection.in_transaction and connection.total_changes:
+                raise sqlite3.OperationalError("fixture import commit failure")
+
+    with patch.object(server.store, "connect", fail_import_commit):
+        refused = client.post("/api/projects/import-copy", json=import_request)
+    assert refused.status_code == 503
+    assert published_imports() == existing_folders and registered_projects() == existing_projects
+    quarantined = set(workspace.glob("recovered-*"))
+    assert len(quarantined) == 1 and any(next(iter(quarantined)).glob("images/*.png"))
+
+    # Skip request cleanup to reproduce a process interruption after the final directory rename.
+    with patch.object(server.store, "connect", fail_import_commit), patch.object(server.store, "recover_project_import"):
+        refused = client.post("/api/projects/import-copy", json=import_request)
+    assert refused.status_code == 503
+    assert len(published_imports() - existing_folders) == 1 and registered_projects() == existing_projects
+    server.store.recover_project_imports()
+    assert published_imports() == existing_folders and registered_projects() == existing_projects
+    recovered = set(workspace.glob("recovered-*"))
+    assert len(recovered - quarantined) == 1
+    server.store.recover_project_imports()
+    assert set(workspace.glob("recovered-*")) == recovered
+
+    with patch.object(server.store, "recover_project_import"):
+        retry = client.post("/api/projects/import-copy", json=import_request).raise_for_status().json()["project"]
+    assert published_imports() - existing_folders == registered_projects() - existing_projects == {retry["id"]}
+    marker = workspace.parent / retry["id"] / ".studio-import-pending"
+    assert marker.is_file()
+    server.store.recover_project_imports()
+    assert not marker.exists() and set(workspace.glob("recovered-*")) == recovered
+    for shot in retry["shots"]:
+        assert Path(shot["image"]).is_relative_to(workspace.parent / retry["id"])
+        assert client.get(shot["image_url"]).status_code == 200
+    assert {path.name: path.read_bytes() for path in incomplete.iterdir()} == source_files
+    print("PASS: interrupted copy, decode, directory publish and commit failures recover without a partial registered project")
+
     export = result(client, client.post(uri + "/export/jianying", json={"draft_root": str(root / "drafts")}))
     latest = client.get(uri).raise_for_status().json()["project"]["latest_export"]
     assert latest == {"path": export["result"]["export_path"], "exists": True, "stale": False}
