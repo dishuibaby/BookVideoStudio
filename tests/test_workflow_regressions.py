@@ -1681,7 +1681,19 @@ with TestClient(server.app, base_url="http://127.0.0.1") as client:
         shutil.copy2(image_path, path)
         return {"path": str(path), "input_hash": prompt, "size": [800, 1408]}
 
-    with patch.object(server.API, "__init__", lambda *a, **k: None), patch.object(server.API, "image", candidate_fixture):
+    write_candidate = server.bridge.atomic_json
+    injected_old_row = []
+
+    def inject_old_candidate_row(path, payload):
+        if path.parent.name == "studio-candidates" and not injected_old_row:
+            injected_old_row.append(path)
+            payload["before"]["shots"].append(None)
+            payload["candidate"]["shots"].append(None)
+        write_candidate(path, payload)
+
+    with patch.object(server.API, "__init__", lambda *a, **k: None), patch.object(
+        server.API, "image", candidate_fixture
+    ), patch.object(server.bridge, "atomic_json", side_effect=inject_old_candidate_row):
         batch_conflicts = client.post(candidate_route + "/shots/batch-images", json={"concurrency": 2})
         assert started.wait(5)
         for shot in candidate_project["shots"]:
@@ -1697,12 +1709,14 @@ with TestClient(server.app, base_url="http://127.0.0.1") as client:
     assert batch_job["id"] not in {task["id"] for task in server.tasks.list_all(limit=100, project_id=candidate_project["id"])}
     batch_file = server.store.root / "studio-candidates" / f"{batch_job['id']}.json"
     retained_snapshot = json.loads(batch_file.read_text(encoding="utf-8"))
-    retained_snapshot["before"]["shots"].append(None)
-    retained_snapshot["candidate"]["shots"].extend([None, {"id": []}])
+    assert injected_old_row == [batch_file]
+    assert None in retained_snapshot["before"]["shots"] and None in retained_snapshot["candidate"]["shots"]
     retained_snapshot["candidate"]["legacy_project_field"] = "较早的清单"
-    for saved_shot in retained_snapshot["candidate"]["shots"][:3]:
-        saved_shot["legacy_shot_field"] = "较早的镜头"
-        saved_shot["image_history"].insert(0, None)
+    for saved_shot in retained_snapshot["candidate"]["shots"]:
+        if isinstance(saved_shot, dict):
+            saved_shot["legacy_shot_field"] = "较早的镜头"
+            saved_shot["image_history"].insert(0, None)
+    retained_snapshot["candidate"]["shots"].append({"id": []})
     server.atomic_json(batch_file, retained_snapshot)
     with patch.object(server.tasks, "get", wraps=server.tasks.get) as task_lookup:
         items = client.get(candidate_route + "/unadopted-media").raise_for_status().json()["items"]

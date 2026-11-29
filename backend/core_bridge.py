@@ -94,7 +94,9 @@ def preserve_task_candidate(project, shot_id=None) -> bool:
                 before["shots"] = []
                 candidate["shots"] = []
             for data, shot in ((before, base_shot), (candidate, new_shot)):
-                data["shots"] = [row for row in data["shots"] if row["id"] != shot_id] + [shot]
+                data["shots"] = [
+                    row for row in data["shots"] if not isinstance(row, dict) or row.get("id") != shot_id
+                ] + [shot]
         atomic_json(path, {"before": before, "candidate": candidate, "settings": settings})
     except (OSError, ValueError, TypeError, KeyError, StopIteration):
         logger.exception("Could not retain unadopted result for task %s", task["id"])
