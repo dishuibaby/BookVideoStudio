@@ -170,6 +170,35 @@ with TestClient(server.app, base_url="http://127.0.0.1") as client:
     assert json.loads(backup.read_text(encoding="utf-8")) == raw
     print("PASS: damaged project list and detail agree, export blocks, and explicit repair preserves the original snapshot")
 
+    identities = create(client, {"shots": [{"text": "保留镜头"}]})
+    identities_id = identities["id"]
+    identities_route = f"/api/projects/{identities_id}"
+    saved_identity = identities["shots"][0]["id"]
+    identity_project = server.store.load(identities_id)
+    raw = identity_project.snapshot()
+    raw["shots"].extend([{"text": "缺少标识"}, {"id": saved_identity, "text": "重复标识"}, {"id": [], "text": "非法标识"}])
+    serialized = json.dumps(raw, ensure_ascii=False)
+    with server.store.connect() as connection:
+        connection.execute("UPDATE projects SET data=? WHERE id=?", (serialized, identities_id))
+    identity_view = client.get(identities_route).raise_for_status().json()["project"]
+    shots = identity_view["shots"]
+    assert identity_view["structure_repair_required"]
+    assert [shot["text"] for shot in shots] == ["保留镜头", "缺少标识", "重复标识", "非法标识"]
+    projected_ids = [shot["id"] for shot in shots]
+    assert projected_ids[0] == saved_identity and len(set(projected_ids)) == 4
+    assert [shot["id"] for shot in client.get(identities_route).raise_for_status().json()["project"]["shots"]] == projected_ids
+    assert client.put(identities_route, json={"shots": shots}).status_code == 400
+    assert result(client, client.post(identities_route + "/shots/prompts", json={}), "failed")["error"] == identity_view["data_warning"]
+    with server.store.connect() as connection:
+        assert connection.execute("SELECT data FROM projects WHERE id=?", (identities_id,)).fetchone()["data"] == serialized
+    updated = client.put(identities_route, json={
+        "updated": identity_view["updated"], "shots": shots, "confirm_structure_repair": True,
+    }).raise_for_status().json()["project"]
+    assert [shot["id"] for shot in updated["shots"]] == projected_ids and not updated.get("structure_repair_required")
+    [backup] = server.store.project_dir(identity_project).glob("project.recovery-*.json")
+    assert json.loads(backup.read_text(encoding="utf-8")) == raw
+    print("PASS: damaged shot IDs project consistently, preserve readable content and require explicit repair")
+
     unreadable = create(client, {"title": "无法解析的项目"})
     unreadable_id = unreadable["id"]
     unreadable_route = f"/api/projects/{unreadable_id}"

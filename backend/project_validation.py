@@ -1,7 +1,7 @@
 import json
 import math
 
-from app.core import Project, Shot
+from app.core import Project, Shot, digest
 from app.dynamics import normalize_dynamics
 from app.subtitle_style import validate_subtitle_style
 
@@ -20,6 +20,10 @@ def parse_project_snapshot(serialized: str) -> dict:
     return raw
 
 
+def _valid_shot_id(value: object) -> bool:
+    return isinstance(value, str) and bool(value)
+
+
 def decode_project_snapshot(raw: dict, project_id: str) -> Project:
     view = {key: value for key, value in raw.items() if key in Project.__dataclass_fields__}
     view["id"] = project_id
@@ -28,15 +32,31 @@ def decode_project_snapshot(raw: dict, project_id: str) -> Project:
     if not isinstance(shots, list):
         warnings.append("shots 不是分镜列表")
         shots = []
+    reserved = {item["id"] for item in shots if isinstance(item, dict) and _valid_shot_id(item.get("id"))}
+    seen = set()
+    repaired = set()
     valid = []
     for index, item in enumerate(shots):
         if not isinstance(item, dict):
             warnings.append(f"shots[{index}] 不是有效镜头")
             continue
-        valid.append({key: value for key, value in item.items() if key in Shot.__dataclass_fields__})
+        shot = {key: value for key, value in item.items() if key in Shot.__dataclass_fields__}
+        shot_id = shot.get("id")
+        if not _valid_shot_id(shot_id) or shot_id in seen:
+            warnings.append(f"shots[{index}].id 缺失或重复")
+            attempt = 0
+            shot_id = digest(["shot-repair", project_id, index, attempt])[:32]
+            while shot_id in reserved or shot_id in repaired:
+                attempt += 1
+                shot_id = digest(["shot-repair", project_id, index, attempt])[:32]
+            shot["id"] = shot_id
+            repaired.add(shot_id)
+        seen.add(shot_id)
+        valid.append(shot)
     view["shots"] = valid
     project = Project.from_dict(view)
     project._structure_warnings = warnings
+    project._projected_shot_ids = repaired
     if warnings:
         project._raw_repair_source = raw
     return project
@@ -80,7 +100,7 @@ def project_issues(project):
     ids = set()
     for index, shot in enumerate(project.shots):
         prefix = f"shots[{index}]"
-        if not isinstance(shot.id, str) or not shot.id or shot.id in ids:
+        if not _valid_shot_id(shot.id) or shot.id in ids:
             issues.append(f"{prefix}.id 缺失或重复")
         else:
             ids.add(shot.id)

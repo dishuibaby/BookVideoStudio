@@ -721,6 +721,8 @@ def _draft_bgm_issues(project: Project) -> tuple[bool, bool]:
 
 
 def _require_storyboard(project: Project, *, stale_message: str = "文案已修改，请先重新分镜") -> None:
+    if warnings := getattr(project, "_structure_warnings", ()):
+        raise ProjectDataError("；".join(warnings))
     require_current_storyboard(project)
     if project.storyboard_text_hash and project.storyboard_text_hash != digest(project.working_text):
         raise ValueError(stale_message)
@@ -4030,11 +4032,11 @@ def _candidate_shot_media(project: Project, raw_project: dict, raw_before: Any):
     except (OSError, ValueError, TypeError, KeyError):
         return []
     folder = store.project_dir(project).resolve()
-    current = {shot.id: shot for shot in project.shots if isinstance(shot.id, str)}
-    previous = {shot.id: shot for shot in before.shots if isinstance(shot.id, str)}
+    current = {shot.id: shot for shot in project.shots if shot.id not in project._projected_shot_ids}
+    previous = {shot.id: shot for shot in before.shots if shot.id not in before._projected_shot_ids}
     items = []
     for shot in candidate.shots:
-        if not isinstance(shot.id, str):
+        if shot.id in candidate._projected_shot_ids:
             continue
         current_shot = current.get(shot.id)
         previous_shot = previous.get(shot.id)
