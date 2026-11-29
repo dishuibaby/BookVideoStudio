@@ -33,7 +33,7 @@ flowchart LR
 | 接口与适配 | `server.py` 同时负责 HTTP、会话、参数兼容、响应和用例编排，当前注册 96 个 API 方法与路径。SPA 路由独立按构建产物挂载 | `api.js` 负责请求、续会话、上传和轮询。现有 `/api/providers`、`/api/tools` 等别名有前端调用 |
 | 配置及凭证 | 内核提供供应商默认项、模型适配和系统凭证访问。Studio 合并配置、声明能力并输出可见字段 | 设置、供应商、提示词、画风及模板端点。凭证槽命名空间为 `BingVBoxStudio` |
 | 持久化与任务 | `StudioStore` 扩展内核 Store，提供版本比较、校验、镜像和恢复。 `TaskManager` 处理单进程调度、进度、取消、重启标记 | 模块级 `store`、`prompts`、`tasks`。任务上下文经 `ContextVar` 记录副产物来源 |
-| 开发与构建 | 前端 npm lockfile 和 Vite。后端依赖本机 Python、仓外源码和旧 venv。Tauri 为另一构建入口 | 目前测试分四个独立命令。完整业务脚本需要图文项目和 WAV 夹具。尚无仓内 Python 依赖锁和统一检查入口 |
+| 开发与构建 | 前端 npm lockfile 和 Vite。后端依赖本机 Python、仓外源码和旧 venv。Tauri 为另一构建入口 | 统一离线入口为 `tests/run_offline.ps1`，运行架构检查、后端用例、前端测试和构建。业务脚本默认生成图文与 WAV 夹具，也可显式传入历史副本。仓内 Python 依赖锁待定 |
 
 ## 状态所有权
 
@@ -51,6 +51,6 @@ flowchart LR
 
 ## 依赖检查和技术边界
 
-Python AST 扫描了新版六个后端业务模块和启动入口。 `server` 依赖 `core_bridge`、`project_copy`、`project_validation`、`studio_cover`、`whisper_chunked`。 `core_bridge` 还依赖 `project_validation`。新版后端没有静态导入组成的环。检查范围包括函数内导入，不覆盖 Python 动态导入、进程耦合或仓外模块内部。
+Python AST 扫描了新版六个后端业务模块和启动入口。 `server` 依赖 `core_bridge`、`project_copy`、`project_validation`、`studio_cover`、`whisper_chunked`。 `core_bridge` 还依赖 `project_validation`。新版后端没有静态导入组成的环。项目校验、导入、封面和分块识别不能直接或间接导入运行时桥接或 HTTP 框架，运行时桥接同样不能依赖 HTTP 框架。检查覆盖函数内的静态导入。Python 动态导入、进程间依赖和仓外模块内部另行核验。
 
 静态依赖方向清晰度主要受两处影响。 `server.py` 可直接调用仓外 24 个模块或命名空间。 `core_bridge.py` 在导入时修改 Python 搜索路径，初始化 Store 和 TaskManager。分离启动与运行时依赖之前，先补可独立运行的行为测试。原生运行与浏览器真机验收分别记录。

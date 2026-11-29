@@ -19,7 +19,25 @@ except AssertionError as error:
 else:
     raise AssertionError("Expected the indirect HTTP dependency to be rejected")
 
+(workspace / "support.py").write_text("from core_bridge import store\n", encoding="utf-8")
+(workspace / "core_bridge.py").write_text("store = None\n", encoding="utf-8")
+try:
+    check_backend_imports(workspace)
+except AssertionError as error:
+    assert "project_copy -> support -> core_bridge" in str(error)
+else:
+    raise AssertionError("Expected the helper's indirect runtime bridge dependency to be rejected")
+
 (workspace / "support.py").write_text("def load():\n    return None\n", encoding="utf-8")
-(workspace / "server.py").write_text("import fastapi\nimport project_copy\n", encoding="utf-8")
+(workspace / "core_bridge.py").write_text("import starlette\n", encoding="utf-8")
+try:
+    check_backend_imports(workspace)
+except AssertionError as error:
+    assert "core_bridge -> starlette" in str(error)
+else:
+    raise AssertionError("Expected the runtime bridge's HTTP dependency to be rejected")
+
+(workspace / "core_bridge.py").write_text("import project_copy\n", encoding="utf-8")
+(workspace / "server.py").write_text("import fastapi\nimport core_bridge\nimport project_copy\n", encoding="utf-8")
 check_backend_imports(workspace)
-print("PASS: indirect HTTP dependencies fail while the entry point may use HTTP")
+print("PASS: helpers cannot reach the runtime bridge or HTTP, while entry points may use both")

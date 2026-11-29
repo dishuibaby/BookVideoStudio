@@ -10,6 +10,7 @@ backend = Path(__file__).resolve().parent.parent / "backend"
 domain_helpers = {"project_copy", "project_validation", "studio_cover", "whisper_chunked"}
 entry_modules = {"server", "start_backend"}
 http_infrastructure = {"fastapi", "starlette"}
+runtime_bridge = "core_bridge"
 
 
 def module_for(path, root):
@@ -37,7 +38,7 @@ def local_modules(import_name, modules):
             yield prefix
 
 
-def dependency_path_to_http(graph, source):
+def dependency_path(graph, source, forbidden):
     seen = {source}
     paths = [(source,)]
     for path in paths:
@@ -45,7 +46,7 @@ def dependency_path_to_http(graph, source):
             if target in seen:
                 continue
             next_path = (*path, target)
-            if target in http_infrastructure:
+            if target in forbidden:
                 return next_path
             seen.add(target)
             paths.append(next_path)
@@ -71,10 +72,12 @@ def check_backend_imports(root=backend):
         tuple(TopologicalSorter(graph).static_order())
     except CycleError as error:
         raise AssertionError(f"Backend import cycle: {' -> '.join(error.args[1])}") from error
-    for source in sorted(domain_helpers & graph.keys()):
-        path = dependency_path_to_http(graph, source)
+    for source in sorted((domain_helpers | {runtime_bridge}) & graph.keys()):
+        forbidden = http_infrastructure if source == runtime_bridge else http_infrastructure | {runtime_bridge}
+        path = dependency_path(graph, source, forbidden)
         if path:
-            raise AssertionError(f"{source} imports HTTP infrastructure: {' -> '.join(path)}")
+            boundary = "HTTP infrastructure" if path[-1] in http_infrastructure else "runtime bridge"
+            raise AssertionError(f"{source} imports {boundary}: {' -> '.join(path)}")
     print(f"PASS: backend import directions and cycle check ({len(graph)} modules)")
 
 
