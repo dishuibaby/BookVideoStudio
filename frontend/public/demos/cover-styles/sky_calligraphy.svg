@@ -1,0 +1,44 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 300 400">
+  <defs>
+    <linearGradient id="sky" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#c8dced"/>
+      <stop offset="52%" stop-color="#e8eff5"/>
+      <stop offset="100%" stop-color="#f7efe3"/>
+    </linearGradient>
+    <linearGradient id="roof" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#eab308"/>
+      <stop offset="100%" stop-color="#a16207"/>
+    </linearGradient>
+  </defs>
+  <rect width="300" height="400" fill="url(#sky)"/>
+  <!-- Soft clouds -->
+  <ellipse cx="70" cy="60" rx="60" ry="18" fill="#ffffff" opacity="0.45"/>
+  <ellipse cx="240" cy="95" rx="75" ry="20" fill="#ffffff" opacity="0.38"/>
+
+  <!-- Top calligraphy title -->
+  <text x="150" y="76" text-anchor="middle" font-family="KaiTi, STKaiti, SimSun, serif" font-size="30" font-weight="900" fill="#18181b">600年前故宫</text>
+  <text x="150" y="118" text-anchor="middle" font-family="KaiTi, STKaiti, SimSun, serif" font-size="32" font-weight="900">
+    <tspan fill="#18181b">最</tspan><tspan fill="#991b1b" font-size="34">“反科学”</tspan><tspan fill="#18181b">的</tspan>
+  </text>
+  <text x="134" y="160" text-anchor="middle" font-family="KaiTi, STKaiti, SimSun, serif" font-size="32" font-weight="900" fill="#18181b">十大设计</text>
+  <text x="228" y="156" text-anchor="middle" font-family="KaiTi, STKaiti, SimSun, serif" font-size="18" font-weight="800" fill="#991b1b">(上集)</text>
+
+  <!-- Vermilion seal -->
+  <rect x="260" y="128" width="20" height="24" rx="2" fill="none" stroke="#b91c1c" stroke-width="1.8"/>
+  <rect x="263" y="131" width="14" height="18" fill="#b91c1c" opacity="0.16"/>
+  <text x="270" y="144" text-anchor="middle" font-family="serif" font-size="11" font-weight="800" fill="#b91c1c">印</text>
+
+  <!-- Tapered red brush divider -->
+  <path d="M44 176 Q150 173 256 176 Q150 179 44 176 Z" fill="#991b1b"/>
+
+  <!-- Subtitle -->
+  <text x="150" y="200" text-anchor="middle" font-family="KaiTi, STKaiti, SimSun, serif" font-size="15" font-weight="800" fill="#18181b">没有钢筋水泥</text>
+  <text x="150" y="220" text-anchor="middle" font-family="KaiTi, STKaiti, SimSun, serif" font-size="15" font-weight="800" fill="#18181b">六百年没倒没淹没烧透</text>
+
+  <!-- Lower palace architecture -->
+  <polygon points="18,312 150,256 282,312 292,326 8,326" fill="url(#roof)"/>
+  <line x1="88" y1="268" x2="212" y2="268" stroke="#78350f" stroke-width="4"/>
+  <rect x="28" y="326" width="244" height="74" fill="#7f1d1d"/>
+  <rect x="28" y="326" width="244" height="10" fill="#14532d"/>
+  <rect x="20" y="376" width="260" height="24" fill="#e7e5e4"/>
+</svg>

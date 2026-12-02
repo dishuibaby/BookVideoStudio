@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 300 400">
+  <defs>
+    <linearGradient id="abg" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#0f766e"/><stop offset="50%" stop-color="#4338ca"/><stop offset="100%" stop-color="#be123c"/></linearGradient>
+  </defs>
+  <rect width="300" height="400" fill="url(#abg)"/>
+  <circle cx="235" cy="75" r="42" fill="#ffffff" opacity="0.14"/>
+  <circle cx="60" cy="320" r="58" fill="#ffffff" opacity="0.10"/>
+  <text x="150" y="160" text-anchor="middle" font-family="Microsoft YaHei, SimHei, sans-serif" font-size="32" font-weight="900" fill="#ffffff">随分镜画风</text>
+  <text x="150" y="204" text-anchor="middle" font-family="Microsoft YaHei, SimHei, sans-serif" font-size="32" font-weight="900" fill="#fde047">智能匹配排版</text>
+  <rect x="122" y="224" width="56" height="22" rx="11" fill="#ffffff" opacity="0.22"/>
+  <text x="150" y="239" text-anchor="middle" font-family="Microsoft YaHei, sans-serif" font-size="11" font-weight="700" fill="#ffffff">自动适配</text>
+  <text x="150" y="278" text-anchor="middle" font-family="Microsoft YaHei, sans-serif" font-size="14" font-weight="600" fill="#e0e7ff">延续全片一致的视觉气质</text>
+</svg>

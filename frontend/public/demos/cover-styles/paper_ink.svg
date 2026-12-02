@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 300 400">
+  <defs>
+    <linearGradient id="sky" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#1e3a5f"/><stop offset="100%" stop-color="#d97706"/></linearGradient>
+  </defs>
+  <rect width="300" height="230" fill="url(#sky)"/>
+  <path d="M0 190 Q70 120 140 165 T300 145 L300 230 L0 230 Z" fill="#0f172a" opacity="0.78"/>
+  <circle cx="228" cy="88" r="28" fill="#fef3c7" opacity="0.9"/>
+  <path d="M0 205 Q25 195 50 208 T100 202 T150 210 T200 200 T250 208 T300 198 L300 400 L0 400 Z" fill="#f5efe0"/>
+  <path d="M0 205 Q25 195 50 208 T100 202 T150 210 T200 200 T250 208 T300 198" fill="none" stroke="#d6cbb5" stroke-width="3"/>
+  <text x="138" y="272" text-anchor="middle" font-family="Microsoft YaHei, SimHei, sans-serif" font-size="32" font-weight="900" fill="#111827">紫禁城六百年</text>
+  <text x="138" y="316" text-anchor="middle" font-family="Microsoft YaHei, SimHei, sans-serif" font-size="32" font-weight="900" fill="#991b1b">十个反科学设计</text>
+  <rect x="252" y="250" width="24" height="64" rx="4" fill="#b91c1c"/>
+  <text x="264" y="275" text-anchor="middle" font-family="Microsoft YaHei, sans-serif" font-size="13" font-weight="700" fill="#fff">上</text>
+  <text x="264" y="295" text-anchor="middle" font-family="Microsoft YaHei, sans-serif" font-size="13" font-weight="700" fill="#fff">集</text>
+  <rect x="252" y="322" width="24" height="24" rx="3" fill="none" stroke="#b91c1c" stroke-width="2"/>
+  <text x="264" y="339" text-anchor="middle" font-family="serif" font-size="12" font-weight="700" fill="#b91c1c">印</text>
+  <text x="150" y="368" text-anchor="middle" font-family="Microsoft YaHei, sans-serif" font-size="14" font-weight="600" fill="#4b5563">没有一根钢筋却屹立六百年</text>
+</svg>

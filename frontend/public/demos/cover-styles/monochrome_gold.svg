@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 300 400">
+  <defs>
+    <linearGradient id="mbg" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#27272a"/><stop offset="100%" stop-color="#09090b"/></linearGradient>
+  </defs>
+  <rect width="300" height="400" fill="url(#mbg)"/>
+  <circle cx="190" cy="155" r="62" fill="#52525b" opacity="0.55"/>
+  <path d="M110 380 C120 250 155 225 190 225 C225 225 260 250 270 380 Z" fill="#3f3f46" opacity="0.65"/>
+  <text x="34" y="110" font-family="Microsoft YaHei, SimHei, sans-serif" font-size="34" font-weight="900" fill="#facc15">百年风骨</text>
+  <text x="34" y="154" font-family="Microsoft YaHei, SimHei, sans-serif" font-size="34" font-weight="900" fill="#facc15">一寸丹心</text>
+  <rect x="34" y="174" width="50" height="22" rx="4" fill="#ca8a04"/>
+  <text x="59" y="189" text-anchor="middle" font-family="Microsoft YaHei, sans-serif" font-size="12" font-weight="800" fill="#000">上集</text>
+  <text x="34" y="222" font-family="Microsoft YaHei, sans-serif" font-size="14" font-weight="700" fill="#e4e4e7">黑白纪实里的历史温度</text>
+</svg>

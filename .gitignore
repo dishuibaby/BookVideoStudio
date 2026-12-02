@@ -1,0 +1,36 @@
+# Runtime data & secrets (never commit)
+data/
+*.db
+*.sqlite
+*.sqlite3
+.env
+.env.*
+
+# Local deliveries, installers & temp files
+deliveries/
+tmp/
+*.exe
+*.msi
+*.zip
+*.log
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+.pytest_cache/
+
+# Node / Frontend
+frontend/node_modules/
+frontend/dist/
+frontend/.vite/
+node_modules/
+dist/
+
+# Tauri / Rust build artifacts
+src-tauri/target/
+
+# OS / Editor
+.DS_Store
+Thumbs.db

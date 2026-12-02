@@ -1,0 +1,98 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+    background-color: #F5F7FB;
+    color: #1E293B;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+  }
+}
+
+/* Sleek custom scrollbar */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: #CBD5E1;
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: #94A3B8;
+}
+
+/* Utility card & input defaults */
+@layer components {
+  .wb-card {
+    @apply bg-white border border-[#E5E9F2] rounded-xl shadow-sm;
+  }
+
+  .wb-input {
+    @apply w-full rounded-lg border border-[#DCE2EE] bg-white px-3 py-2 text-sm text-slate-800 placeholder-slate-400 transition focus:border-[#6366F1] focus:outline-none focus:ring-2 focus:ring-[#6366F1]/15;
+  }
+
+  .wb-select {
+    @apply rounded-lg border border-[#DCE2EE] bg-white px-3 py-2 text-sm text-slate-800 transition focus:border-[#6366F1] focus:outline-none focus:ring-2 focus:ring-[#6366F1]/15;
+  }
+
+  .wb-btn-primary {
+    @apply inline-flex items-center justify-center gap-1.5 rounded-lg bg-[#0D9488] px-3.5 py-2 text-sm font-semibold text-white shadow-sm transition hover:bg-[#0F766E] disabled:cursor-not-allowed disabled:opacity-50;
+  }
+
+  .wb-btn-next {
+    @apply inline-flex items-center justify-center gap-1.5 rounded-lg bg-[#2563EB] px-4 py-2 text-sm font-semibold text-white shadow-sm transition hover:bg-[#1D4ED8] disabled:cursor-not-allowed disabled:opacity-50;
+  }
+
+  .wb-btn-secondary {
+    @apply inline-flex items-center justify-center gap-1.5 rounded-lg border border-[#CBD5E1] bg-[#EEF2F7] px-3 py-2 text-sm font-medium text-slate-800 shadow-[0_1px_1px_rgba(15,23,42,0.04)] transition hover:border-[#94A3B8] hover:bg-[#E2E8F0] disabled:cursor-not-allowed disabled:opacity-50;
+  }
+
+  .wb-btn-danger {
+    @apply inline-flex items-center justify-center gap-1.5 rounded-lg border border-rose-200 bg-rose-50 px-3 py-1.5 text-xs font-medium text-rose-600 transition hover:bg-rose-100 disabled:cursor-not-allowed disabled:opacity-50;
+  }
+}
+
+.storyboard-container {
+  container-type: inline-size;
+}
+
+.storyboard-workspace {
+  display: grid;
+  gap: 0.75rem;
+  min-width: 0;
+}
+
+.storyboard-shot-scroll {
+  max-height: clamp(12rem, 48dvh, 32rem);
+  scrollbar-gutter: stable;
+  overscroll-behavior: contain;
+}
+
+@container (min-width: 54rem) {
+  .storyboard-workspace {
+    flex: 1 1 0;
+    grid-template-columns: minmax(0, 1fr) 28rem;
+    min-height: 18rem;
+  }
+
+  .storyboard-shot-scroll,
+  .storyboard-editor-scroll {
+    flex: 1 1 0;
+    min-height: 0;
+    max-height: none;
+    overflow-y: auto;
+    scrollbar-gutter: stable;
+    overscroll-behavior: contain;
+  }
+}

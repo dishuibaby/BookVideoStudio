@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 300 400">
+  <defs>
+    <linearGradient id="pbg" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#334155"/><stop offset="100%" stop-color="#0f172a"/></linearGradient>
+  </defs>
+  <rect width="300" height="400" fill="url(#pbg)"/>
+  <circle cx="150" cy="125" r="52" fill="#94a3b8" opacity="0.55"/>
+  <path d="M65 290 C75 215 110 190 150 190 C190 190 225 215 235 290 Z" fill="#64748b" opacity="0.55"/>
+  <text x="138" y="256" text-anchor="middle" font-family="Microsoft YaHei, SimHei, sans-serif" font-size="34" font-weight="900" fill="#ffffff" stroke="#0f172a" stroke-width="5" paint-order="stroke">一生两获诺奖</text>
+  <text x="138" y="300" text-anchor="middle" font-family="Microsoft YaHei, SimHei, sans-serif" font-size="34" font-weight="900" fill="#ffffff" stroke="#0f172a" stroke-width="5" paint-order="stroke">她改变了世界</text>
+  <rect x="246" y="274" width="38" height="24" rx="12" fill="#ef4444"/>
+  <text x="265" y="291" text-anchor="middle" font-family="Microsoft YaHei, sans-serif" font-size="11" font-weight="700" fill="#fff">全集</text>
+  <text x="150" y="348" text-anchor="middle" font-family="Microsoft YaHei, sans-serif" font-size="18" font-weight="900" fill="#facc15" stroke="#000" stroke-width="4" paint-order="stroke">居里夫人的传奇人生</text>
+</svg>

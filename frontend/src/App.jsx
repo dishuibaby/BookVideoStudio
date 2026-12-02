@@ -1,0 +1,1013 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  AlertCircle,
+  CheckCircle2,
+  Clock,
+  Home,
+  Clapperboard,
+  Image as ImageIcon,
+  Layers,
+  Loader2,
+  Mic,
+  Captions,
+  RefreshCw,
+  RotateCcw,
+  Sparkles,
+  History,
+  Settings,
+  StopCircle,
+  Plus,
+  PanelLeftClose,
+  PanelLeftOpen,
+  X,
+  XCircle,
+} from 'lucide-react';
+import { api, pollTask, mediaUrl } from './api';
+import { providerModelOptions } from './providerModels';
+import { isCurrentProjectSnapshot } from './projectMerge';
+import { Toast } from './components/UiKit';
+import { formatQueueTaskTitle } from './taskLabels';
+import { ProjectQueueList } from './components/ProjectQueue';
+import { getTaskOutcome, isActiveTaskListStatus } from './taskStatus';
+import HomePage from './pages/HomePage';
+import StudioPage from './pages/StudioPage';
+import SubtitleToolPage from './pages/SubtitleToolPage';
+import SettingsPage from './pages/SettingsPage';
+import { ImageLabPage, AudioLabPage, PromptsPage, RecordsPage } from './pages/ExtraPages';
+
+const NAV_ITEMS = [
+  { id: 'home', label: '首页', icon: Home },
+  { id: 'studio', label: '工作台', icon: Clapperboard },
+  { id: 'image', label: '生图', icon: ImageIcon },
+  { id: 'audio', label: '配音', icon: Mic },
+  { id: 'subtitle', label: '转字幕', icon: Captions },
+  { id: 'prompts', label: '提示词', icon: Sparkles },
+  { id: 'records', label: '记录', icon: History },
+  { id: 'settings', label: '设置', icon: Settings },
+];
+
+const THREE_DAYS_MS = 3 * 24 * 60 * 60 * 1000;
+
+function formatQueueTime(iso) {
+  if (!iso) return '';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '';
+  const mm = String(d.getMonth() + 1).padStart(2, '0');
+  const dd = String(d.getDate()).padStart(2, '0');
+  const hh = String(d.getHours()).padStart(2, '0');
+  const mi = String(d.getMinutes()).padStart(2, '0');
+  return `${mm}-${dd} ${hh}:${mi}`;
+}
+
+const queueCategories = {
+  text: ['rewrite', 'copy_preflight', 'split', 'video_titles', 'prompts', 'cover_extract', 'reference_image_analysis', 'whisper_calibrate'],
+  image: ['images', 'cover_generate', 'lab_image'],
+  audio: ['tts', 'lab_tts'],
+  export: ['export'],
+};
+
+function extractQueuePreview(task) {
+  const res = task?.result;
+  if (!res || typeof res !== 'object') return null;
+  const type = String(task.type || '');
+
+  // Image previews
+  if (type === 'cover_generate' || type === 'lab_image') {
+    const src = res.cover_image || res.image_url || res.url || res.path;
+    if (src) return { kind: 'images', urls: [src] };
+  }
+  if (type === 'images') {
+    const shots = Array.isArray(res.project?.shots) ? res.project.shots : [];
+    const urls = [];
+    if (task.operation && task.operation !== 'batch') {
+      const target = shots.find((s) => s.id === task.operation);
+      const src = target?.image_url || target?.image_path;
+      if (src) urls.push(src);
+    } else {
+      for (const s of shots) {
+        const src = s?.image_url || s?.image_path;
+        if (src) urls.push(src);
+        if (urls.length >= 3) break;
+      }
+    }
+    if (urls.length) return { kind: 'images', urls };
+  }
+
+  // Text previews
+  let text = '';
+  if (type === 'rewrite') {
+    text = res.copy_candidate?.after || res.text || '';
+  } else if (type === 'intake') {
+    text = res.intake_info?.pending_transcript || res.project?.original_text || res.project?.source_text || '';
+  } else if (type === 'cover_extract') {
+    text = [res.main_title || res.title, res.subtitle, res.scene || res.visual_prompt].filter(Boolean).join(' · ');
+  } else if (type === 'video_titles') {
+    text = Array.isArray(res.titles) ? res.titles.slice(0, 3).join(' / ') : '';
+  } else if (type === 'split') {
+    const arr = res.split_candidate?.shots || res.project?.shots || [];
+    text = arr.slice(0, 2).map((s) => s.text || s.narration || '').filter(Boolean).join(' / ');
+  } else if (type === 'prompts') {
+    const shots = res.project?.shots || [];
+    text = shots.map((s) => s.image_prompt || s.prompt || '').find(Boolean) || '';
+  } else if (type === 'whisper_transcribe') {
+    text = (res.cues || []).slice(0, 4).map((c) => c.text || '').join(' ');
+  }
+  text = String(text || '').trim();
+  if (text) return { kind: 'text', text };
+  return null;
+}
+
+class AppErrorBoundary extends React.Component {
+  constructor(props) {
+    super(props);
+    this.state = { error: null };
+  }
+  static getDerivedStateFromError(error) {
+    return { error };
+  }
+  componentDidCatch(error, info) {
+    console.error('UI Render Error:', error, info);
+  }
+  render() {
+    if (this.state.error) {
+      return (
+        <div className="flex h-screen w-screen items-center justify-center bg-[#F5F7FB] p-6">
+          <div className="max-w-lg rounded-2xl border border-rose-200 bg-white p-6 shadow-lg space-y-3">
+            <h2 className="text-base font-bold text-rose-700">页面渲染发生异常</h2>
+            <p className="rounded-lg bg-rose-50 p-3 font-mono text-xs text-rose-800 break-all">
+              {String(this.state.error?.message || this.state.error)}
+            </p>
+            <button
+              type="button"
+              onClick={() => {
+                this.setState({ error: null });
+                window.location.reload();
+              }}
+              className="wb-btn-primary text-xs"
+            >
+              重新加载工作台
+            </button>
+          </div>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
+
+export default function App() {
+  const [nav, setNav] = useState('home');
+  const [collapsed, setCollapsed] = useState(false);
+
+  const [projects, setProjects] = useState([]);
+  const [projectsLoading, setProjectsLoading] = useState(false);
+  const [activeProject, setActiveProject] = useState(null);
+  const projectNavigation = useRef(0);
+  const [projectDirty, setProjectDirty] = useState(false);
+
+  const [settings, setSettings] = useState(null);
+  const [providers, setProviders] = useState([]);
+  const [prompts, setPrompts] = useState([]);
+  const [stylesList, setStylesList] = useState([]);
+  const [commentTemplates, setCommentTemplates] = useState([]);
+  const [configErrors, setConfigErrors] = useState({});
+  const [queueTasks, setQueueTasks] = useState([]);
+  const [projectPlans, setProjectPlans] = useState([]);
+  const [queueView, setQueueView] = useState('projects');
+  const [queueCategory, setQueueCategory] = useState('all');
+  const [queueOpen, setQueueOpen] = useState(false);
+  const [queueLoading, setQueueLoading] = useState(false);
+  const [expandedQueueIds, setExpandedQueueIds] = useState({});
+
+  const [toasts, setToasts] = useState([]);
+
+  const notify = useCallback((message, type = 'success') => {
+    const id = `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    setToasts((prev) => {
+      if (type === 'error') {
+        return prev.some((toast) => toast.type === type && toast.message === message)
+          ? prev
+          : [...prev, { id, message, type }];
+      }
+      // 普通提示仅保留最新 1 条，避免连续点击时堆叠遮挡页面
+      return [...prev.filter((toast) => toast.type === 'error'), { id, message, type }];
+    });
+    setTimeout(() => {
+      setToasts((prev) => prev.filter((t) => t.id !== id));
+    }, type === 'error' ? 6000 : 2000);
+  }, []);
+
+  const dismissToast = useCallback((id) => {
+    setToasts((prev) => prev.filter((t) => t.id !== id));
+  }, []);
+
+  const loadProjects = useCallback(async () => {
+    setProjectsLoading(true);
+    try {
+      const res = await api.get('/api/projects');
+      const list = Array.isArray(res) ? res : res?.items || res?.projects || [];
+      setProjects(list);
+    } catch (err) {
+      notify(err.message || '加载项目列表失败', 'error');
+    } finally {
+      setProjectsLoading(false);
+    }
+  }, [notify]);
+
+  const loadConfig = useCallback(async () => {
+    const [settingsResult, promptsResult] = await Promise.allSettled([api.get('/api/settings'), api.get('/api/prompts')]);
+    const sRes = settingsResult.value;
+    const prRes = promptsResult.value;
+    const errors = {
+      settings: settingsResult.status === 'rejected' ? settingsResult.reason?.message || '系统设置读取失败' : '',
+      prompts: promptsResult.status === 'rejected' ? promptsResult.reason?.message || '提示词与画风读取失败' : '',
+    };
+    setConfigErrors(errors);
+    if (errors.settings) notify(errors.settings, 'error');
+    if (errors.prompts) notify(errors.prompts, 'error');
+    if (sRes) {
+      setSettings(sRes);
+      setProviders(Array.isArray(sRes.profiles) ? sRes.profiles : []);
+      setCommentTemplates(Array.isArray(sRes.comment_templates) ? sRes.comment_templates : []);
+    }
+    if (prRes) {
+      const rawPrompts = prRes.prompts;
+      const pArr = Array.isArray(rawPrompts)
+        ? rawPrompts
+        : rawPrompts && typeof rawPrompts === 'object'
+        ? Object.entries(rawPrompts).map(([id, item]) => ({ id, ...(item || {}) }))
+        : [];
+      setPrompts(pArr);
+      setStylesList(Array.isArray(prRes.styles) ? prRes.styles : []);
+    }
+  }, [notify]);
+
+  const loadQueueTasks = useCallback(async (manual = false) => {
+    if (manual) setQueueLoading(true);
+    try {
+      const [res, projectRes] = await Promise.all([
+        api.get('/api/tasks'),
+        api.get('/api/project-queue'),
+      ]);
+      const list = Array.isArray(res) ? res : res?.tasks || res?.items || [];
+      setQueueTasks(list);
+      setProjectPlans(projectRes.plans || []);
+    } catch (error) {
+      if (manual) notify(error.message || '读取任务队列失败', 'error');
+    } finally {
+      if (manual) setQueueLoading(false);
+    }
+  }, [notify]);
+
+  useEffect(() => {
+    loadProjects();
+    loadConfig();
+    loadQueueTasks();
+  }, [loadProjects, loadConfig, loadQueueTasks]);
+
+  const projectTitleMap = useMemo(() => {
+    const map = {};
+    for (const p of projects) {
+      map[p.id] = p.title || p.name || '未命名项目';
+    }
+    return map;
+  }, [projects]);
+
+  const { activeQueueTasks, recentDoneQueueTasks } = useMemo(() => {
+    const cutoff = Date.now() - THREE_DAYS_MS;
+    const active = [];
+    const done = [];
+    for (const t of queueTasks) {
+      if (queueCategory !== 'all' && !queueCategories[queueCategory].includes(t.type)) continue;
+      if (isActiveTaskListStatus(t.status)) {
+        active.push(t);
+      } else {
+        const ts = new Date(t.updated || t.created || 0).getTime();
+        if (['waiting_confirmation', 'review_required'].includes(t.status) || (Number.isFinite(ts) && ts >= cutoff)) {
+          done.push(t);
+        }
+      }
+    }
+    return { activeQueueTasks: active, recentDoneQueueTasks: done };
+  }, [queueTasks, queueCategory]);
+  const activeProjectPlanCount = projectPlans.filter((plan) => ['queued', 'running'].includes(plan.status)).length;
+  const activeQueueCount = queueView === 'projects' ? activeProjectPlanCount : activeQueueTasks.length;
+  const hasActiveQueueTasks = activeProjectPlanCount > 0 || queueTasks.some((task) => isActiveTaskListStatus(task.status));
+  useEffect(() => {
+    const interval = hasActiveQueueTasks ? 2000 : 6000;
+    const timer = setInterval(() => loadQueueTasks(false), interval);
+    return () => clearInterval(timer);
+  }, [hasActiveQueueTasks, loadQueueTasks]);
+
+  const handleCancelQueueTask = async (e, taskId) => {
+    e.stopPropagation();
+    try {
+      await api.post(`/api/tasks/${taskId}/cancel`);
+      notify('已发送取消指令', 'info');
+      loadQueueTasks(false);
+    } catch (err) {
+      notify(err.message || '取消任务失败', 'error');
+    }
+  };
+
+  const handleProjectQueueControl = async (plan, action) => {
+    const unknown = plan.status === 'review_required' || plan.requires_provider_review;
+    if (action === 'resume' && unknown && !window.confirm('核对服务商结果后再继续。重新生成可能产生费用，确认继续吗？')) return;
+    if (action === 'cancel' && !window.confirm('确认取消这个项目的后续步骤？已生成的素材会保留。')) return;
+    const regenerate = action === 'resume' && plan.status === 'waiting_confirmation'
+      && window.confirm('项目内容可能已变化。是否允许补做已过期的素材？');
+    try {
+      await api.post(`/api/project-queue/${plan.id}/${action}`, { confirm_unknown: unknown, regenerate_stale: regenerate });
+      await loadQueueTasks(false);
+    } catch (error) {
+      notify(error.message || '操作失败', 'error');
+    }
+  };
+
+  const retryQueueTask = async (task) => {
+    const unknown = task.status === 'review_required';
+    if (unknown && !window.confirm('核对服务商结果后再重试。再次提交可能产生费用，确认重试吗？')) return;
+    try {
+      await api.post(`/api/tasks/${task.id}/retry`, { confirm_unknown: unknown });
+      await loadQueueTasks(false);
+    } catch (error) {
+      notify(error.message || '重试失败', 'error');
+    }
+  };
+
+  useEffect(() => {
+    if (!projectDirty) return undefined;
+    const warn = (event) => {
+      event.preventDefault();
+      event.returnValue = true;
+    };
+    window.addEventListener('beforeunload', warn);
+    return () => window.removeEventListener('beforeunload', warn);
+  }, [projectDirty]);
+
+  const mayLeaveStudio = () => !projectDirty || window.confirm('当前项目还有未保存的内容，仍要离开吗？');
+
+  // Derived model dropdown lists from enabled providers
+  const buildModels = useCallback(
+    (kind) => providerModelOptions(providers, kind),
+    [providers]
+  );
+
+  const llmModels = useMemo(() => buildModels('llm'), [buildModels]);
+  const imageModels = useMemo(() => buildModels('image'), [buildModels]);
+  const audioModels = useMemo(() => buildModels('audio'), [buildModels]);
+  const visionModels = useMemo(() => buildModels('vision'), [buildModels]);
+  const artStyles = useMemo(() => stylesList, [stylesList]);
+  const allPromptsAndStyles = useMemo(() => [...prompts, ...stylesList], [prompts, stylesList]);
+
+  const showProject = (project, request) => {
+    if (request !== projectNavigation.current || !project?.id) return;
+    setActiveProject((current) => {
+      if (current?.id !== project.id) return project;
+      return isCurrentProjectSnapshot(project, current) ? project : current;
+    });
+    setNav('studio');
+  };
+
+  const handleOpenProject = async (projectId) => {
+    const request = ++projectNavigation.current;
+    try {
+      const res = await api.get(`/api/projects/${projectId}`);
+      showProject(res?.project || res, request);
+    } catch (err) {
+      if (request === projectNavigation.current) notify(err.message || '打开项目失败', 'error');
+    }
+  };
+
+  const handleCreateProject = async () => {
+    if (!mayLeaveStudio()) return;
+    const request = ++projectNavigation.current;
+    try {
+      const res = await api.post('/api/projects', {
+        title: `新图书项目 ${new Date().toLocaleDateString('zh-CN')}`,
+        width: 1080,
+        height: 1920,
+        ratio: '9:16',
+        resolution: '2K',
+      });
+      await loadProjects();
+      showProject(res?.project || res, request);
+      if (res?.project?.mirror_sync_pending) notify('项目已创建，副本暂未同步', 'info');
+      else notify('已创建新项目', 'success');
+    } catch (err) {
+      notify(err.message || '创建项目失败', 'error');
+    }
+  };
+
+  const handleImportProjectCopy = async () => {
+    const path = window.prompt('填写旧项目目录或其中的 project.json 路径。素材将复制到新版。');
+    if (!path?.trim()) return;
+    const request = ++projectNavigation.current;
+    try {
+      const result = await api.post('/api/projects/import-copy', { project_path: path.trim() });
+      await loadProjects();
+      showProject(result.project, request);
+      if (result.project?.mirror_sync_pending) notify('项目已导入，副本暂未同步', 'info');
+      else notify('已导入项目副本', 'success');
+    } catch (err) {
+      notify(err.message || '导入项目副本失败', 'error');
+    }
+  };
+
+  const handleDeleteProject = async (projectId) => {
+    try {
+      await api.del(`/api/projects/${projectId}`);
+      if (activeProject?.id === projectId) {
+        setActiveProject(null);
+      }
+      await loadProjects();
+      notify('项目已删除', 'success');
+    } catch (err) {
+      notify(err.message || '删除项目失败', 'error');
+    }
+  };
+
+  const handleMatchSubtitlesToProject = async (projectId, cues, file, { onTask, onUploadProgress } = {}) => {
+    const request = ++projectNavigation.current;
+    try {
+      const form = new FormData();
+      form.append('project_id', projectId);
+      form.append('cues', JSON.stringify(cues));
+      if (file) form.append('file', file);
+      form.append('background', 'true');
+      const response = await api.post('/api/tools/subtitle/match-project', form, { onUploadProgress: file ? onUploadProgress : undefined });
+      if (response.task) onTask?.(response.task);
+      if (response.task_id) await pollTask(response.task_id, onTask);
+      if (request === projectNavigation.current) await handleOpenProject(projectId);
+      notify('字幕已匹配到当前项目', 'success');
+      return response;
+    } catch (err) {
+      notify(err.message || '匹配项目失败', 'error');
+      throw err;
+    }
+  };
+
+  const handleCreateProjectFromSubtitles = async (cues, name) => {
+    const request = ++projectNavigation.current;
+    try {
+      const text = cues.map((c) => c.text).join('');
+      const created = await api.post('/api/projects', {
+        name: name.replace(/\.[^.]+$/, '') || '字幕新建项目',
+        source_text: text,
+        draft_text: text,
+        orientation: 'portrait',
+        aspect_ratio: '9:16',
+        resolution: '2K',
+      });
+      let proj = created?.project || created;
+      if (proj?.id && text.trim()) {
+        try {
+          const fmt = await api.post(`/api/projects/${proj.id}/copy/format-paragraphs`, {
+            text,
+            save: true,
+            sync_working: true,
+          });
+          if (fmt?.project) proj = fmt.project;
+        } catch {
+          // Keep original text if paragraph formatting fails
+        }
+      }
+      await loadProjects();
+      showProject(proj, request);
+      notify('已根据字幕创建新项目并自动分段', 'success');
+    } catch (err) {
+      notify(err.message || '创建项目失败', 'error');
+    }
+  };
+
+  return (
+    <AppErrorBoundary>
+    <div className="flex h-screen w-screen overflow-hidden bg-[#F5F7FB] text-slate-800">
+      {/* Compact Left Sidebar (w-[116px] toggleable to w-[62px] icon-only) */}
+      <aside
+        className={`flex shrink-0 flex-col border-r border-[#E5E9F2] bg-white transition-all duration-200 ${
+          collapsed ? 'w-[62px]' : 'w-[116px]'
+        }`}
+      >
+        {/* Top + 项目 Button */}
+        <div className="p-2.5">
+          <button
+            type="button"
+            onClick={handleCreateProject}
+            title="新建项目"
+            className="flex w-full items-center justify-center gap-1 rounded-xl bg-gradient-to-r from-[#0D9488] to-[#0F766E] py-2.5 text-xs font-bold text-white shadow-sm transition hover:brightness-105"
+          >
+            <Plus className="h-4 w-4 shrink-0" />
+            {!collapsed ? <span>项目</span> : null}
+          </button>
+        </div>
+
+        {/* Navigation Items */}
+        <nav className="flex-1 space-y-1 overflow-y-auto px-2 py-1">
+          {NAV_ITEMS.map((item) => {
+            const Icon = item.icon;
+            const active = nav === item.id;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => {
+                  if (item.id === nav || !mayLeaveStudio()) return;
+                  projectNavigation.current += 1;
+                  setNav(item.id);
+                }}
+                title={item.label}
+                className={`flex w-full items-center rounded-xl border transition ${
+                  collapsed ? 'justify-center px-2 py-2.5' : 'gap-2 px-2.5 py-2.5'
+                } ${
+                  active
+                    ? 'bg-[#EEF2FF] border-[#6366F1] text-[#4338CA] font-semibold'
+                    : 'border-transparent text-slate-600 hover:bg-slate-50 hover:text-slate-900 font-medium'
+                }`}
+              >
+                <Icon className="h-4 w-4 shrink-0" />
+                {!collapsed ? <span className="text-xs truncate">{item.label}</span> : null}
+              </button>
+            );
+          })}
+        </nav>
+
+        {/* Left Sidebar Generation Queue Trigger */}
+        <div className="border-t border-[#E5E9F2] px-2 py-2">
+          <button
+            type="button"
+            onClick={() => {
+              setQueueOpen((open) => !open);
+              loadQueueTasks(true);
+            }}
+            title={
+              activeQueueTasks.length
+                ? `生成队列：${activeQueueTasks.length} 个任务进行中`
+                : `生成队列（近 3 天 ${recentDoneQueueTasks.length} 条）`
+            }
+            className={`relative flex w-full items-center rounded-xl border transition ${
+              collapsed ? 'justify-center px-2 py-2.5' : 'justify-between gap-1.5 px-2.5 py-2'
+            } ${
+              queueOpen
+                ? 'bg-[#EEF2FF] border-[#6366F1] text-[#4338CA] font-semibold'
+                : activeQueueTasks.length
+                ? 'bg-teal-50/90 border-teal-200 text-teal-800 font-semibold hover:bg-teal-50'
+                : 'border-transparent text-slate-600 hover:bg-slate-50 hover:text-slate-900 font-medium'
+            }`}
+          >
+            <span className="inline-flex items-center gap-1.5 min-w-0">
+              {activeQueueTasks.length > 0 ? (
+                <Loader2 className="h-4 w-4 shrink-0 animate-spin text-[#0D9488]" />
+              ) : (
+                <Layers className="h-4 w-4 shrink-0 text-slate-500" />
+              )}
+              {!collapsed ? <span className="text-xs truncate">队列</span> : null}
+            </span>
+            {activeQueueTasks.length > 0 ? (
+              <span
+                className={`inline-flex items-center justify-center rounded-full bg-[#0D9488] text-[10px] font-bold text-white ${
+                  collapsed ? 'absolute -right-0.5 -top-0.5 h-4 min-w-[16px] px-1' : 'h-4 min-w-[18px] px-1.5'
+                }`}
+              >
+                {activeQueueTasks.length}
+              </span>
+            ) : !collapsed && recentDoneQueueTasks.length > 0 ? (
+              <span className="rounded-full bg-slate-100 px-1.5 py-0.5 text-[10px] font-semibold text-slate-500">
+                {recentDoneQueueTasks.length}
+              </span>
+            ) : null}
+          </button>
+        </div>
+
+        {/* Bottom Reload & Collapse Controls */}
+        <div className="border-t border-[#E5E9F2] p-2 space-y-1">
+          <button
+            type="button"
+            onClick={() => {
+              if (!mayLeaveStudio()) return;
+              window.location.reload();
+            }}
+            title="重载界面（获取最新前端与服务状态，无需重启程序）"
+            className="flex w-full items-center justify-center gap-1.5 rounded-lg py-1.5 text-xs text-slate-500 hover:bg-slate-50 hover:text-[#0D9488]"
+          >
+            <RotateCcw className="h-3.5 w-3.5 shrink-0" />
+            {!collapsed ? <span>重载</span> : null}
+          </button>
+          <button
+            type="button"
+            onClick={() => setCollapsed((c) => !c)}
+            title={collapsed ? '展开侧边栏' : '收起侧边栏'}
+            className="flex w-full items-center justify-center gap-1.5 rounded-lg py-1.5 text-xs text-slate-400 hover:bg-slate-50 hover:text-slate-600"
+          >
+            {collapsed ? <PanelLeftOpen className="h-4 w-4" /> : <PanelLeftClose className="h-4 w-4" />}
+            {!collapsed ? <span>收起</span> : null}
+          </button>
+        </div>
+      </aside>
+
+      {/* Floating Overlay Generation Queue Drawer (does NOT squeeze main workspace) */}
+      {queueOpen ? (
+        <>
+          <div
+            className="fixed inset-0 z-30 bg-slate-900/10"
+            onClick={() => setQueueOpen(false)}
+          />
+          <aside
+            aria-label="生成队列列表"
+            className={`fixed top-0 bottom-0 z-40 flex w-[380px] max-w-[85vw] flex-col border-r border-[#E5E9F2] bg-white shadow-2xl transition-all duration-200 ${
+              collapsed ? 'left-[62px]' : 'left-[116px]'
+            }`}
+          >
+          <div className="flex items-center justify-between gap-2 border-b border-[#E5E9F2] px-3.5 py-3">
+            <div className="min-w-0">
+              <div className="flex items-center gap-1.5">
+                {activeQueueCount > 0 ? (
+                  <Loader2 className="h-4 w-4 shrink-0 animate-spin text-[#0D9488]" />
+                ) : (
+                  <Layers className="h-4 w-4 shrink-0 text-[#6366F1]" />
+                )}
+                <span className="text-sm font-bold text-slate-800">生成队列</span>
+                <span
+                  className={`rounded-full px-2 py-0.5 text-[11px] font-semibold ${
+                    activeQueueCount > 0
+                      ? 'bg-teal-50 text-teal-700 border border-teal-200'
+                      : 'bg-slate-100 text-slate-500'
+                  }`}
+                >
+                  {activeQueueCount > 0 ? `${activeQueueCount} 进行中` : '空闲'}
+                </span>
+              </div>
+            </div>
+            <div className="flex items-center gap-1">
+              <button
+                type="button"
+                onClick={() => loadQueueTasks(true)}
+                disabled={queueLoading}
+                title="刷新队列"
+                className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-100 hover:text-slate-600"
+              >
+                <RefreshCw className={`h-3.5 w-3.5 ${queueLoading ? 'animate-spin' : ''}`} />
+              </button>
+              <button
+                type="button"
+                onClick={() => setQueueOpen(false)}
+                title="收起队列"
+                className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-100 hover:text-slate-600"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+          </div>
+
+          <div className="flex gap-2 border-b border-slate-200 px-3 py-2" aria-label="队列视图">
+            {[['projects', '项目队列'], ['tasks', '单项任务']].map(([value, label]) => (
+              <button type="button" key={value} aria-pressed={queueView === value}
+                className={queueView === value ? 'wb-btn-primary py-1.5 text-xs' : 'wb-btn-secondary py-1.5 text-xs'}
+                onClick={() => setQueueView(value)}>
+                {label}
+              </button>
+            ))}
+          </div>
+          <div className="flex-1 overflow-y-auto p-3 space-y-4">
+            {queueView === 'projects' ? (
+              <ProjectQueueList plans={projectPlans} onControl={handleProjectQueueControl} onOpen={(id) => {
+                if (mayLeaveStudio()) {
+                  setQueueOpen(false);
+                  handleOpenProject(id);
+                }
+              }} />
+            ) : <>
+            <label className="flex items-center gap-2 text-xs text-slate-700">
+              任务类型
+              <select className="wb-select text-xs" value={queueCategory} onChange={(event) => setQueueCategory(event.target.value)}>
+                <option value="all">全部</option>
+                <option value="text">文本</option>
+                <option value="image">生图</option>
+                <option value="audio">配音</option>
+                <option value="export">导出</option>
+              </select>
+            </label>
+            {/* Active / Queued tasks */}
+            <div className="space-y-2">
+              <div className="flex items-center justify-between text-[11px] font-bold text-slate-500">
+                <span>进行中与排队 ({activeQueueTasks.length})</span>
+              </div>
+              {!activeQueueTasks.length ? (
+                <div className="rounded-xl border border-dashed border-slate-200 bg-[#F8FAFC] py-5 text-center text-xs text-slate-400">
+                  当前没有运行或排队中的任务
+                </div>
+              ) : (
+                activeQueueTasks.map((t) => {
+                  const st = String(t.status || '').toLowerCase();
+                  const pct = Math.min(100, Math.max(0, Math.round(Number(t.progress ?? t.percent ?? 0))));
+                  const projName = t.project_id ? projectTitleMap[t.project_id] : '';
+                  return (
+                    <div
+                      key={t.id}
+                      onClick={() => {
+                        if (t.project_id && mayLeaveStudio()) handleOpenProject(t.project_id);
+                      }}
+                      className={`rounded-xl border p-2.5 text-xs space-y-1.5 transition ${
+                        st === 'queued'
+                          ? 'border-amber-200 bg-amber-50/50'
+                          : 'border-[#C7D2FE] bg-[#F8FAFF]'
+                      } ${t.project_id ? 'cursor-pointer hover:border-[#6366F1]' : ''}`}
+                    >
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center gap-1.5">
+                            {st === 'queued' ? (
+                              <Clock className="h-3.5 w-3.5 shrink-0 text-amber-600" />
+                            ) : (
+                              <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-[#0D9488]" />
+                            )}
+                            <span className="truncate font-semibold text-slate-800">
+                              {formatQueueTaskTitle(t)}
+                            </span>
+                          </div>
+                          {projName ? (
+                            <div className="mt-0.5 truncate text-[11px] text-slate-500">{projName}</div>
+                          ) : null}
+                        </div>
+                        <span
+                          className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] font-semibold ${
+                            st === 'queued'
+                              ? 'bg-amber-100 text-amber-800'
+                              : st === 'cancelling'
+                              ? 'bg-rose-100 text-rose-700'
+                              : 'bg-[#EEF2FF] text-[#4338CA]'
+                          }`}
+                        >
+                          {st === 'queued' ? '排队中' : st === 'cancelling' ? '停止中' : t.waiting_resources ? '有请求等待名额' : `${pct}%`}
+                        </span>
+                      </div>
+                      <p className="line-clamp-2 text-[11px] text-slate-600">{t.message || '处理中…'}</p>
+                      {st !== 'queued' ? (
+                        <div className="h-1.5 w-full overflow-hidden rounded-full bg-slate-200/80">
+                          <div
+                            className="h-full rounded-full bg-[#0D9488] transition-all"
+                            style={{ width: `${pct}%` }}
+                          />
+                        </div>
+                      ) : null}
+                      <div className="flex items-center justify-between pt-0.5">
+                        <span className="font-mono text-[10px] text-slate-400">
+                          {formatQueueTime(t.created)}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={(e) => handleCancelQueueTask(e, t.id)}
+                          className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-medium text-rose-600 hover:bg-rose-50"
+                        >
+                          <StopCircle className="h-3 w-3" />
+                          取消
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })
+              )}
+            </div>
+
+            {/* Completed within 3 days */}
+            <div className="space-y-2">
+              <div className="flex items-center justify-between text-[11px] font-bold text-slate-500">
+                <span>最近结果 ({recentDoneQueueTasks.length})</span>
+              </div>
+              {!recentDoneQueueTasks.length ? (
+                <div className="rounded-xl border border-dashed border-slate-200 bg-[#F8FAFC] py-4 text-center text-xs text-slate-400">
+                  近 3 天暂无已完成任务
+                </div>
+              ) : (
+                <div className="space-y-1.5">
+                  {recentDoneQueueTasks.map((t) => {
+                    const outcome = getTaskOutcome(t.status);
+                    const ok = outcome === 'succeeded';
+                    const cancelled = outcome === 'cancelled';
+                    const projName = t.project_id ? projectTitleMap[t.project_id] : '';
+                    const preview = ok ? extractQueuePreview(t) : null;
+                    const isExpanded = Boolean(expandedQueueIds[t.id]);
+                    const toggleExpand = (e) => {
+                      e.stopPropagation();
+                      setExpandedQueueIds((prev) => ({ ...prev, [t.id]: !prev[t.id] }));
+                    };
+                    return (
+                      <div
+                        key={t.id}
+                        className="rounded-xl border border-[#E5E9F2] bg-[#F8FAFC] p-3 text-xs space-y-2 transition hover:border-[#CBD5E1] hover:bg-white"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="flex items-center gap-1.5 min-w-0">
+                            {ok ? (
+                              <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-teal-600" />
+                            ) : cancelled ? (
+                              <XCircle className="h-3.5 w-3.5 shrink-0 text-slate-400" />
+                            ) : (
+                              <AlertCircle className="h-3.5 w-3.5 shrink-0 text-rose-500" />
+                            )}
+                            <span className="truncate font-semibold text-slate-800">
+                              {formatQueueTaskTitle(t)}
+                            </span>
+                          </div>
+                          <div className="flex shrink-0 items-center gap-2">
+                            <span className="font-mono text-[10px] text-slate-400">
+                              {formatQueueTime(t.updated || t.created)}
+                            </span>
+                            {t.project_id ? (
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  if (mayLeaveStudio()) {
+                                    setQueueOpen(false);
+                                    handleOpenProject(t.project_id);
+                                  }
+                                }}
+                                className="rounded bg-[#EEF2FF] px-1.5 py-0.5 text-[10px] font-semibold text-[#4338CA] hover:bg-[#E0E7FF]"
+                              >
+                                打开项目
+                              </button>
+                            ) : null}
+                          </div>
+                        </div>
+                        {projName ? (
+                          <div className="truncate text-[11px] text-slate-500">{projName}</div>
+                        ) : null}
+                        {t.durable && (['failed', 'waiting_confirmation', 'review_required'].includes(t.status) || t.result?.errors?.length) ? (
+                          <button type="button" className="wb-btn-secondary py-1 text-xs" onClick={() => retryQueueTask(t)}>
+                            {t.status === 'review_required' ? '核对后重试' : t.result?.errors?.length ? '重试失败项' : '重试'}
+                          </button>
+                        ) : null}
+                        {preview?.kind === 'images' ? (
+                          <div className="space-y-1.5 pt-0.5">
+                            <div
+                              onClick={toggleExpand}
+                              title={isExpanded ? '点击收起缩略图' : '点击展开大图'}
+                              className={`cursor-pointer ${
+                                isExpanded ? 'space-y-2' : 'flex flex-wrap items-center gap-2'
+                              }`}
+                            >
+                              {preview.urls.map((u, idx) => (
+                                <img
+                                  key={idx}
+                                  src={mediaUrl(u)}
+                                  alt="生成预览"
+                                  loading="lazy"
+                                  className={
+                                    isExpanded
+                                      ? 'w-full max-h-80 rounded-lg border border-[#E5E9F2] bg-slate-100 object-contain'
+                                      : 'h-16 w-16 rounded-lg border border-[#E5E9F2] bg-slate-100 object-cover transition hover:border-[#6366F1]'
+                                  }
+                                />
+                              ))}
+                            </div>
+                            <button
+                              type="button"
+                              onClick={toggleExpand}
+                              className="text-[11px] font-medium text-[#4338CA] hover:underline"
+                            >
+                              {isExpanded ? '收起图片' : '点击图片展开大图'}
+                            </button>
+                          </div>
+                        ) : preview?.kind === 'text' ? (
+                          <div className="space-y-1">
+                            <div
+                              onClick={toggleExpand}
+                              title={isExpanded ? '点击收起文字' : '点击展开全部文字'}
+                              className={`cursor-pointer rounded-lg border border-[#E5E9F2] bg-white px-2.5 py-2 text-xs leading-relaxed text-slate-700 whitespace-pre-wrap break-words transition hover:border-[#6366F1]/50 ${
+                                isExpanded ? 'max-h-80 overflow-y-auto' : 'line-clamp-5'
+                              }`}
+                            >
+                              {preview.text}
+                            </div>
+                            <button
+                              type="button"
+                              onClick={toggleExpand}
+                              className="text-[11px] font-medium text-[#4338CA] hover:underline"
+                            >
+                              {isExpanded ? '收起文字' : '展开全部文字'}
+                            </button>
+                          </div>
+                        ) : t.message || t.error ? (
+                          <p className={`text-xs leading-relaxed break-words ${ok ? 'text-slate-600' : cancelled ? 'text-slate-400' : 'text-rose-600'}`}>
+                            {t.error || t.message}
+                          </p>
+                        ) : null}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+            </>}
+          </div>
+          </aside>
+        </>
+      ) : null}
+
+      {/* Main Content Area */}
+      <main className="flex-1 overflow-y-auto p-4 md:p-5">
+        {nav === 'home' ? (
+          <HomePage
+            projects={projects}
+            loading={projectsLoading}
+            onRefresh={loadProjects}
+            onCreateProject={handleCreateProject}
+            onImportProjectCopy={handleImportProjectCopy}
+            onOpenProject={handleOpenProject}
+            onDeleteProject={handleDeleteProject}
+          />
+        ) : null}
+
+        {nav === 'studio' ? (
+          <StudioPage
+            key={activeProject?.id || 'empty'}
+            project={activeProject}
+            onProjectQueued={() => {
+              setQueueView('projects');
+              setQueueOpen(true);
+              loadQueueTasks(true);
+            }}
+            onDirtyChange={setProjectDirty}
+            onProjectUpdated={(updated) => {
+              setActiveProject((current) => isCurrentProjectSnapshot(updated, current) ? updated : current);
+              loadProjects();
+            }}
+            settings={settings}
+            commentTemplates={commentTemplates}
+            artStyles={artStyles}
+            rewriteTemplates={prompts.filter((prompt) => prompt.studio_rewrite_template)}
+            llmModels={llmModels}
+            imageModels={imageModels}
+            audioModels={audioModels}
+            visionModels={visionModels}
+            onReloadConfig={loadConfig}
+            notify={notify}
+          />
+        ) : null}
+
+        {nav === 'image' ? (
+          <ImageLabPage imageModels={imageModels} artStyles={artStyles} notify={notify} />
+        ) : null}
+
+        {nav === 'audio' ? <AudioLabPage audioModels={audioModels} voiceOptions={settings?.voice_options || []} notify={notify} /> : null}
+
+        {nav === 'subtitle' ? (
+          <SubtitleToolPage
+            activeProject={activeProject}
+            llmModels={llmModels}
+            onMatchProject={handleMatchSubtitlesToProject}
+            onCreateProjectFromSubtitles={handleCreateProjectFromSubtitles}
+            notify={notify}
+          />
+        ) : null}
+
+        {configErrors[nav] ? (
+          <section
+            className="wb-card mx-auto max-w-3xl border-rose-200 bg-rose-50/75 p-6 space-y-3"
+            role="alert"
+          >
+            <div className="flex items-start gap-3">
+              <AlertCircle className="mt-0.5 h-5 w-5 shrink-0 text-rose-600" />
+              <div className="space-y-1">
+                <h2 className="text-sm font-bold text-rose-900">
+                  {nav === 'settings' ? '系统设置' : '提示词与画风库'}读取失败，已暂禁保存
+                </h2>
+                <p className="text-xs text-rose-800 leading-relaxed">
+                  为避免空配置覆盖已有数据，当前页面暂不允许编辑保存。其他已加载的流程不受影响。
+                </p>
+                <p className="rounded-lg border border-rose-200 bg-white px-3 py-2 font-mono text-xs text-rose-700 break-all">
+                  {configErrors[nav]}
+                </p>
+              </div>
+            </div>
+            <div className="flex justify-end">
+              <button type="button" className="wb-btn-secondary text-xs" onClick={loadConfig}>
+                <RefreshCw className="h-3.5 w-3.5" />
+                重新读取配置
+              </button>
+            </div>
+          </section>
+        ) : null}
+        {nav === 'prompts' && !configErrors.prompts ? (
+          <PromptsPage visionModels={visionModels} prompts={allPromptsAndStyles} onReload={loadConfig} notify={notify} />
+        ) : null}
+
+        {nav === 'records' ? <RecordsPage notify={notify} onOpenProject={handleOpenProject} /> : null}
+
+        {nav === 'settings' && !configErrors.settings ? (
+          <SettingsPage
+            settings={settings}
+            providers={providers}
+            commentTemplates={commentTemplates}
+            onReloadAll={loadConfig}
+            notify={notify}
+          />
+        ) : null}
+      </main>
+
+      <Toast toasts={toasts} onDismiss={dismissToast} />
+    </div>
+    </AppErrorBoundary>
+  );
+}
