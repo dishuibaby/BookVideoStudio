@@ -1,19 +1,7 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
-  <defs>
-    <linearGradient id="bg" x1="0%" y1="100%" x2="100%" y2="0%">
-      <stop offset="0%" stop-color="#0F766E"/>
-      <stop offset="55%" stop-color="#0D9488"/>
-      <stop offset="100%" stop-color="#4F46E5"/>
-    </linearGradient>
-  </defs>
-  <!-- Crisp rounded squircle background -->
-  <rect x="16" y="16" width="480" height="480" rx="112" fill="url(#bg)"/>
-  <!-- Minimalist open book (bold geometric pages, high contrast at 16px-256px) -->
-  <path d="M104 166 C104 150 116 138 132 138 L220 138 C236 138 248 148 256 164 C264 148 276 138 292 138 L380 138 C396 138 408 150 408 166 L408 352 C408 368 396 380 380 380 L288 380 C274 380 264 386 256 396 C248 386 238 380 224 380 L132 380 C116 380 104 368 104 352 Z" fill="#FFFFFF"/>
-  <!-- Subtle crisp center spine divider -->
-  <rect x="251" y="164" width="10" height="222" rx="5" fill="#CCFBF1"/>
-  <!-- Bold solid play triangle (video creation) -->
-  <path d="M226 206 C226 196 237 190 245 195 L322 246 C330 251 330 263 322 268 L245 319 C237 324 226 318 226 308 Z" fill="#0F766E"/>
-  <!-- Clean crisp 4-point AI spark (no blurry glow) -->
-  <path d="M388 72 L399 107 L434 118 L399 129 L388 164 L377 129 L342 118 L377 107 Z" fill="#FDE047"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <rect x="15" y="15" width="482" height="482" rx="108" fill="#10203F"/>
+  <polygon points="72,225 243,276 243,420 72,369" fill="#F5B82E"/>
+  <polygon points="440,225 269,276 269,420 440,369" fill="#F5B82E"/>
+  <polygon points="402,195 196,76 196,314" fill="#10203F"/>
+  <polygon points="384,195 207,93 207,297" fill="#FFFFFF"/>
 </svg>

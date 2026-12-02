@@ -6,8 +6,8 @@
   "background_color": "#F5F7FB",
   "theme_color": "#0D9488",
   "icons": [
-    { "src": "/icon-64.png?v=4", "sizes": "64x64", "type": "image/png" },
-    { "src": "/icon-256.png?v=4", "sizes": "256x256", "type": "image/png" },
-    { "src": "/app_icon.png?v=4", "sizes": "512x512", "type": "image/png" }
+    { "src": "/icon-64.png?v=5", "sizes": "64x64", "type": "image/png" },
+    { "src": "/icon-256.png?v=5", "sizes": "256x256", "type": "image/png" },
+    { "src": "/app_icon.png?v=5", "sizes": "512x512", "type": "image/png" }
   ]
 }
