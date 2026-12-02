@@ -1,0 +1,40 @@
+{
+  "fixture_version": 2,
+  "bundled_assets": {
+    "reference_bgm_filename": "default-bgm.mp3",
+    "reference_bgm_sha256": "a5445ba3162a8e05e2473aad6e1259b072b3d51f7d74c8772399540b49a91e1d"
+  },
+  "test_project": {
+    "display_char_count": 1207,
+    "non_whitespace_char_count": 1183,
+    "derived_source_sha256": "de00c436c75aa80de542c6a285ee4fb9c626a5ab428c2fcaf1b2eaa3c5c59c3b",
+    "adaptive_min_chars": 25,
+    "adaptive_max_chars": 45,
+    "expected_min_shots": 27,
+    "expected_max_shots": 48,
+    "legacy_bad_baseline": {
+      "shot_count": 12,
+      "shot_non_whitespace_chars": [52, 110, 143, 181, 105, 49, 100, 59, 51, 123, 133, 52],
+      "shot_audio_duration_us": [11208000, 20784000, 25248000, 32448000, 22152000, 8304000, 18552000, 13176000, 10704000, 22704000, 25824000, 9600000],
+      "covered_non_whitespace_chars": 1158,
+      "coverage_gap_non_whitespace_chars": 25,
+      "max_shot_chars": 181,
+      "max_audio_duration_us": 32448000
+    }
+  },
+  "pang_zhongwang_reference": {
+    "canvas_width": 1080,
+    "canvas_height": 1920,
+    "fps": 30,
+    "duration_us": 384700000,
+    "image_segments": 38,
+    "narration_segments": 38,
+    "subtitle_segments": 226,
+    "bgm_segments": 1,
+    "title_tracks": ["cover_title", "cover_subtitle", "cover_disclaimer"],
+    "narration_volume": 10.0,
+    "bgm_volume": 3.0,
+    "bgm_tail_fade_seconds": 2.0,
+    "derived_contract_sha256": "0a4343bbcd634dd9115ee5609716b97fb8bb20b95883da694371a59ebabe13a0"
+  }
+}

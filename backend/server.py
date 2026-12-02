@@ -980,7 +980,7 @@ def api_meta() -> dict[str, Any]:
 
 
 @app.get("/api/media")
-def api_media(path: str = Query(..., description="Absolute local path to media file")) -> FileResponse:
+def api_media(request: Request, path: str = Query(..., description="Absolute local path to media file")) -> Response:
     target = _managed_file(path, "projects", "lab", "uploads")
     if not target and (music := _shared_music_directory()):
         candidate = Path(path).resolve()
@@ -991,7 +991,16 @@ def api_media(path: str = Query(..., description="Absolute local path to media f
     media_type, _ = mimetypes.guess_type(str(target))
     if not media_type or media_type == "image/svg+xml" or not media_type.startswith(("image/", "audio/", "video/")):
         raise HTTPException(status_code=404, detail="媒体文件格式不受支持")
-    return FileResponse(path=str(target), media_type=media_type, headers={"X-Content-Type-Options": "nosniff"})
+    st = target.stat()
+    etag = f'W/"{st.st_mtime_ns}-{st.st_size}"'
+    cache_headers = {
+        "X-Content-Type-Options": "nosniff",
+        "ETag": etag,
+        "Cache-Control": "private, max-age=3600, must-revalidate",
+    }
+    if request.headers.get("if-none-match") == etag:
+        return Response(status_code=304, headers=cache_headers)
+    return FileResponse(path=str(target), media_type=media_type, headers=cache_headers)
 
 
 # ─────────────────────────────────────────────────────────────────────────────

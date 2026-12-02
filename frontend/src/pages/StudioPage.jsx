@@ -311,6 +311,7 @@ export default function StudioPage({
   const [previewImgUrl, setPreviewImgUrl] = useState('');
   const [previewLoading, setPreviewLoading] = useState(false);
   const previewRequest = useRef(0);
+  const previewAbortRef = useRef(null);
   const [exporting, setExporting] = useState(false);
   const [fallbackExportPath, setFallbackExportPath] = useState('');
   const [exportFolder, setExportFolder] = useState('');
@@ -394,13 +395,24 @@ export default function StudioPage({
       } catch {
         // Retry on the next poll if the local backend is reconnecting.
       } finally {
-        if (!signal.aborted) timer = setTimeout(sync, 1200);
+        if (!signal.aborted) {
+          const nextDelay = previous.length > 0 ? 1200 : document.hidden ? 15000 : 5000;
+          timer = setTimeout(sync, nextDelay);
+        }
       }
     };
+    const onVisible = () => {
+      if (!document.hidden && !signal.aborted) {
+        clearTimeout(timer);
+        sync();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisible);
     sync();
     return () => {
       controller.abort();
       clearTimeout(timer);
+      document.removeEventListener('visibilitychange', onVisible);
     };
   }, [localProj?.id]);
 
@@ -1413,6 +1425,10 @@ export default function StudioPage({
   /* --------------------------- STEP 5 ACTIONS --------------------------- */
   const renderLivePreview = async (projOverride, shotIndex = activeShotIdx) => {
     const srcProj = projOverride || localProj;
+    if (!srcProj?.id) return;
+    previewAbortRef.current?.abort();
+    const controller = new AbortController();
+    previewAbortRef.current = controller;
     const requestId = ++previewRequest.current;
     setPreviewLoading(true);
     try {
@@ -1439,7 +1455,7 @@ export default function StudioPage({
         disclaimer_text: srcProj.disclaimer_text,
         disclaimer_enabled: srcProj.disclaimer_enabled,
         disclaimer_opacity: srcProj.disclaimer_opacity,
-      });
+      }, { signal: controller.signal });
       if (requestId !== previewRequest.current) return;
       if (res instanceof Blob) {
         const blobUrl = URL.createObjectURL(res);
@@ -1448,6 +1464,7 @@ export default function StudioPage({
         setPreviewImgUrl(res.data_url || mediaUrl(res.url || res.image_url));
       }
     } catch (err) {
+      if (err?.name === 'AbortError' || controller.signal.aborted) return;
       if (requestId === previewRequest.current) notify?.(err.message || '渲染预览画面失败', 'error');
     } finally {
       if (requestId === previewRequest.current) setPreviewLoading(false);
@@ -1586,11 +1603,46 @@ export default function StudioPage({
     }
   };
 
+  const activePreviewShot = localProj?.shots?.[activeShotIdx];
+  const previewSignature = useMemo(
+    () =>
+      JSON.stringify([
+        localProj?.id,
+        activeShotIdx,
+        activePreviewShot?.image_path,
+        activePreviewShot?.selected_image,
+        activePreviewShot?.text,
+        activePreviewShot?.subtitles,
+        localProj?.subtitle_preset,
+        localProj?.subtitle_font,
+        localProj?.subtitle_size,
+        localProj?.subtitle_y,
+        localProj?.subtitle_color,
+        localProj?.subtitle_bold,
+        localProj?.subtitle_border_width,
+        localProj?.subtitle_background,
+        localProj?.subtitle_background_color,
+        localProj?.subtitle_background_alpha,
+        localProj?.subtitle_single_line,
+        localProj?.subtitle_max_chars,
+        localProj?.title_template_version,
+        localProj?.cover_title,
+        localProj?.hook_title,
+        localProj?.hook_title_enabled,
+        localProj?.person_name,
+        localProj?.person_name_enabled,
+        localProj?.disclaimer_text,
+        localProj?.disclaimer_enabled,
+        localProj?.disclaimer_opacity,
+      ]),
+    [localProj, activeShotIdx, activePreviewShot],
+  );
+
   useEffect(() => {
     if (step !== 4 || !localProj?.id) return undefined;
-    const timer = setTimeout(() => renderLivePreview(), 180);
+    const timer = setTimeout(() => renderLivePreview(), 300);
     return () => clearTimeout(timer);
-  }, [step, localProj, activeShotIdx]);
+  }, [step, previewSignature]);
 
   useEffect(() => () => {
     if (previewImgUrl.startsWith('blob:')) URL.revokeObjectURL(previewImgUrl);

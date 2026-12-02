@@ -294,9 +294,19 @@ export default function App() {
   const activeQueueCount = queueView === 'projects' ? activeProjectPlanCount : activeQueueTasks.length;
   const hasActiveQueueTasks = activeProjectPlanCount > 0 || queueTasks.some((task) => isActiveTaskListStatus(task.status));
   useEffect(() => {
-    const interval = hasActiveQueueTasks ? 2000 : 6000;
-    const timer = setInterval(() => loadQueueTasks(false), interval);
-    return () => clearInterval(timer);
+    const interval = hasActiveQueueTasks ? 2000 : 12000;
+    const tick = () => {
+      if (!document.hidden) loadQueueTasks(false);
+    };
+    const timer = setInterval(tick, interval);
+    const onVisible = () => {
+      if (!document.hidden) loadQueueTasks(false);
+    };
+    document.addEventListener('visibilitychange', onVisible);
+    return () => {
+      clearInterval(timer);
+      document.removeEventListener('visibilitychange', onVisible);
+    };
   }, [hasActiveQueueTasks, loadQueueTasks]);
 
   const handleCancelQueueTask = async (e, taskId) => {

@@ -17,10 +17,13 @@ import time
 from pathlib import Path
 from typing import Any, Awaitable, Callable
 
-BINGVBOX_SRC = Path(os.environ.get("BINGVBOX_RUNTIME_ROOT") or r"C:\Users\m1368\Documents\deepseek-harness\default-workspace\bingvbox-src")
-VENV_SITE_PACKAGES = Path(
-    os.environ.get("BINGVBOX_RUNTIME_SITE_PACKAGES") or r"C:\Users\m1368\Documents\deepseek-harness\default-workspace\hu-buddy-src\.venv\Lib\site-packages"
+BACKEND_DIR = Path(__file__).resolve().parent
+BINGVBOX_SRC = Path(os.environ.get("BINGVBOX_RUNTIME_ROOT") or BACKEND_DIR)
+_DEFAULT_FALLBACK_VENV = Path(
+    r"C:\Users\m1368\Documents\deepseek-harness\default-workspace\hu-buddy-src\.venv\Lib\site-packages"
 )
+_env_site = os.environ.get("BINGVBOX_RUNTIME_SITE_PACKAGES")
+VENV_SITE_PACKAGES = Path(_env_site) if _env_site else _DEFAULT_FALLBACK_VENV
 from studio_storage import startup_data_directory, storage_lease
 from studio_queue import QueueStore, submission
 
@@ -36,7 +39,7 @@ def setup_paths() -> None:
     if src_str not in sys.path:
         sys.path.insert(0, src_str)
     site_str = str(VENV_SITE_PACKAGES)
-    if site_str not in sys.path:
+    if VENV_SITE_PACKAGES.is_dir() and site_str not in sys.path:
         sys.path.append(site_str)
 
 
