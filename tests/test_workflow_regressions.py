@@ -477,6 +477,9 @@ with TestClient(server.app, base_url="http://127.0.0.1") as client:
     content = json.loads((Path(exported["export_path"]) / "draft_content.json").read_text(encoding="utf-8"))
     segments = next(track["segments"] for track in content["tracks"] if track["name"] == "画面")
     assert len(segments) == 2 and segments[0]["target_timerange"] == {"start": 0, "duration": round(1e6 / opener["fps"])}
+    captions = next(track["segments"] for track in content["tracks"] if track["name"] == "字幕")
+    assert captions and all(cue["target_timerange"]["start"] >= segments[0]["target_timerange"]["duration"]
+                            for cue in captions)
     assert content["duration"] == true_duration
     with patch.object(server, "compose_frame", wraps=server.compose_frame) as compose:
         titled = client.post(route + "/preview-frame", json={"title_template_version": 1, "hook_title_enabled": True, "hook_title": "字幕标题实测"})
@@ -784,6 +787,12 @@ with TestClient(server.app, base_url="http://127.0.0.1") as client:
         assert aligned_job.json()["status"] == "running"
         recording = result(client, aligned_job)["result"]["project"]["shots"][0]
         assert recording["audio"] != before_parallel["shots"][0]["audio"]
+        confirmed = client.get(route).raise_for_status().json()["project"]
+        client.post(route + "/copy/confirm", json={"updated": confirmed["updated"]}).raise_for_status()
+        proposed = result(client, client.post(route + "/shots/split", json={"mode": "paragraph"}))
+        assert proposed["result"]["split_candidate"]["shots"]
+        assert client.get(f"/api/tasks/{picture_job.json()['task_id']}").json()["status"] == "running"
+        assert client.get(f"/api/tasks/{cover_job.json()['task_id']}").json()["status"] == "running"
         image_release.set()
         picture = result(client, picture_job)["result"]["project"]["shots"][0]
         assert picture["image"].endswith("parallel-shot.png") and picture["audio"] == recording["audio"]
@@ -792,7 +801,10 @@ with TestClient(server.app, base_url="http://127.0.0.1") as client:
         assert finished["cover_config"]["main_title"] == "并行封面"
         assert finished["shots"][0]["image"] == picture["image"] and finished["shots"][0]["audio"] == recording["audio"]
         result(client, second_cover)
-    print("PASS: cover generation queues behind its own type while shot images and recording alignment run and save independently")
+        applied = client.post(route + "/shots/apply-split", json={"task_id": proposed["id"]}).raise_for_status().json()["project"]
+        assert applied["cover_config"]["main_title"] == "下一张封面"
+        assert applied["shots"][0]["id"] != shot_id
+    print("PASS: splitting, cover generation and shot images run independently; split applies after both image writes")
 
     # Versioned prompt history is linked to the real task and the modified text remains a candidate.
     client.put("/api/prompts/37", json={"raw_text": "测试版本一"}).raise_for_status()
@@ -914,6 +926,26 @@ with TestClient(server.app, base_url="http://127.0.0.1") as client:
     adopted = client.post(title_route + "/shots/apply-split", json={"task_id": regenerated["id"]}).raise_for_status()
     assert [shot["id"] for shot in adopted.json()["project"]["shots"]] == new_ids
     print("PASS: AI resplit bypasses cache, uses the project role model, and preserves existing shots until adoption")
+
+    opening = "他走进了书房。"
+    sentence = "他把从集市带回来的旧书一本一本摆到木桌上。"
+    compact_text = opening + sentence * 18
+    compact_project = create(client, {"working_text": compact_text})
+    compact_route = f"/api/projects/{compact_project['id']}"
+    client.post(compact_route + "/copy/confirm", json={"updated": compact_project["updated"]}).raise_for_status()
+
+    async def oversplit(_api, system, user, _scope):
+        assert "全片目标" in system and "可以合并超过三句" in system
+        return json.dumps([point["id"] for point in json.loads(user)["boundaries"]])
+
+    with patch.object(server.API, "__init__", lambda *a, **k: None), patch.object(server.API, "llm", oversplit):
+        compact_result = result(client, client.post(compact_route + "/shots/split", json={}))["result"]
+    compact_shots = compact_result["project"]["shots"]
+    assert compact_shots[0]["text"] == opening
+    assert "".join(shot["text"] for shot in compact_shots) == compact_text
+    assert len(compact_shots) <= server.storyboard_policy_for_text(compact_text, compact=True).max_shots
+    assert all(server.content_char_count(shot["text"]) <= 80 for shot in compact_shots)
+    print("PASS: automatic split merges excessive model breaks without altering the opening or narration")
 
 
     # Actual LLM adapter persists attempt hashes. Only its network edge is mocked.

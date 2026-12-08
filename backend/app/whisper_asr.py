@@ -3,7 +3,7 @@ import asyncio, copy, difflib, json, re, tempfile
 from contextlib import nullcontext
 from pathlib import Path
 import httpx
-from .core import Shot, uid, now, digest
+from .core import Shot, uid, now, digest, normal_text
 from .media import executable, process, audio_duration
 from .subtitle_style import split_caption_text
 
@@ -197,6 +197,53 @@ def _words_to_char_timeline(words: list[dict]) -> list[tuple[str, int, int]]:
             c_ed = ed if idx == n - 1 else st + round(span * (idx + 1) / n)
             timeline.append((ch, c_st, max(c_st + 10_000, c_ed)))
     return timeline
+
+
+def align_shot_subtitle_times(cues: list[dict], asr_result: dict, duration_us: int) -> list[dict]:
+    """Place existing cue text on the recognized speech timeline."""
+    timeline = [
+        (character, start, end)
+        for char, start, end in _words_to_char_timeline(asr_result.get("words") or [])
+        for character in normal_text(char)
+    ]
+    if not timeline:
+        raise ValueError("没有识别到带时间的语音")
+
+    cue_texts = [normal_text(cue["text"]) for cue in cues]
+    reference = "".join(cue_texts)
+    spoken = "".join(char for char, _, _ in timeline)
+    mismatch = "字幕与配音内容差异较大，无法可靠校准"
+    matcher = difflib.SequenceMatcher(None, reference, spoken, autojunk=False)
+    if matcher.ratio() < 0.75:
+        raise ValueError(mismatch)
+
+    matched = {}
+    placed = {}
+    for tag, ref_start, ref_end, spoken_start, spoken_end in matcher.get_opcodes():
+        if tag == "equal" or (tag == "replace" and ref_end - ref_start == spoken_end - spoken_start):
+            positions = dict(zip(range(ref_start, ref_end), range(spoken_start, spoken_end)))
+            placed.update(positions)
+            if tag == "equal":
+                matched.update(positions)
+
+    limit = min(duration_us, int(asr_result["duration_us"]))
+    offset = 0
+    previous_end = 0
+    result = []
+    for cue, text in zip(cues, cue_texts):
+        indices = range(offset, offset + len(text))
+        offset += len(text)
+        exact_count = sum(index in matched for index in indices)
+        if not exact_count or exact_count < len(text) * 0.65:
+            raise ValueError(mismatch)
+        positions = [placed[index] for index in indices if index in placed]
+        start = max(previous_end, timeline[positions[0]][1])
+        end = min(limit, timeline[positions[-1]][2])
+        if end - start < 34_000:
+            raise ValueError("部分字幕的语音时间太短，无法可靠校准")
+        result.append({**cue, "start_us": start, "end_us": end})
+        previous_end = end
+    return result
 
 
 def build_ruled_cues(

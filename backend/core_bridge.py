@@ -1286,6 +1286,9 @@ class TaskManager:
     def _conflicts(entry, other):
         if not entry["project_id"] or entry["project_id"] != other["project_id"]:
             return False
+        kinds = {entry["type"], other["type"]}
+        if "split" in kinds and kinds.intersection({"images", "cover_generate"}):
+            return False
         if entry["lane"] and other["lane"] and entry["lane"] != other["lane"]:
             return False
         if entry["type"] == other["type"] and entry["type"] in {"images", "tts"}:

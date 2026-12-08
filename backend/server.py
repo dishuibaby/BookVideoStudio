@@ -38,9 +38,7 @@ from project_validation import (
     require_valid_project,
 )
 from studio_cover import (
-    DEFAULT_DISCLAIMER_OPACITY,
     CoverStyle,
-    set_export_disclaimer_opacity,
     CoverImageAPI,
     cover_request_prompt,
     cover_style_options,
@@ -90,7 +88,7 @@ from app.core import (
     validate_subtitles,
 )
 from app.bgm_library import resolve_project_bgm
-from app.draft import build_draft, draft_picture_issue, validate_project as validate_draft_project
+from app.draft import DEFAULT_DISCLAIMER_OPACITY, build_draft, draft_picture_issue, validate_project as validate_draft_project
 from app.draft_state import draft_content_hash
 from app.dynamics import ANIMATIONS, DEFAULT_ANIMATIONS, KEYFRAME_MOTIONS, normalize_dynamics
 from app.image_prompt_safety import neutralize_for_content_review
@@ -166,6 +164,7 @@ from app.whisper_asr import (
     DEFAULT_WHISPER_MODEL,
     DEFAULT_WHISPER_URL,
     WHISPER_MODEL_PRESETS,
+    align_shot_subtitle_times,
     apply_alignment_plan_to_project,
     build_ruled_cues,
     build_shots_from_cues,
@@ -768,7 +767,7 @@ def _build_cover_prompt(
     return "\n".join(parts)
 
 
-def _normalize_ai_storyboard(shots: list[Shot], text: str) -> list[Shot]:
+def _normalize_ai_storyboard(shots: list[Shot], text: str, *, compact: bool = False) -> list[Shot]:
     if not shots:
         return shots
     end = first_sentence_end(text)
@@ -790,15 +789,18 @@ def _normalize_ai_storyboard(shots: list[Shot], text: str) -> list[Shot]:
             rebuilt.append(Shot(text=text[start:boundary], source_range=[start, boundary]))
             start = boundary
         shots = rebuilt
-    policy = storyboard_policy_for_text(text)
+    policy = storyboard_policy_for_text(text, compact=compact)
     shots = normalize_long_shots(shots, max_chars=policy.max_shot_chars)
-    normalized = normalize_short_shots(shots, max_chars=policy.max_shot_chars)
+    if compact:
+        normalized = normalize_short_shots(shots, min_chars=policy.min_shot_chars, max_chars=policy.max_shot_chars)
+    else:
+        normalized = normalize_short_shots(shots, max_chars=policy.max_shot_chars)
     if "".join(shot.text for shot in normalized) != text:
         raise ValueError("自适应分镜未能完整覆盖原文，未采用本次结果")
     return normalized
 
 
-def _clamp_shots_to_range(shots: list[Shot], max_shots: int) -> list[Shot]:
+def _clamp_shots_to_range(shots: list[Shot], max_shots: int, *, max_chars: int | None = None) -> list[Shot]:
     out = list(shots)
     limit = max(1, int(max_shots))
     while len(out) > limit and len(out) > 1:
@@ -806,9 +808,11 @@ def _clamp_shots_to_range(shots: list[Shot], max_shots: int) -> list[Shot]:
         start_idx = 1 if (limit >= 2 and len(out) > 2) else 0
         best = min(
             range(start_idx, len(out) - 1),
-            key=lambda i: len(out[i].text or "") + len(out[i + 1].text or ""),
+            key=lambda i: content_char_count(out[i].text + out[i + 1].text),
         )
         a, b = out[best], out[best + 1]
+        if max_chars is not None and content_char_count(a.text + b.text) > max_chars:
+            break
         a.text = (a.text or "") + (b.text or "")
         if a.source_range and b.source_range:
             a.source_range = [a.source_range[0], b.source_range[1]]
@@ -1904,12 +1908,12 @@ def _validate_draft_supplements(project, cover, playlist):
             raise ValueError("配乐列表含无法解码的音频，请重新选择") from exc
 
 
-def _studio_draft_inputs(project, cover_state) -> tuple[Path | None, str]:
+def _studio_draft_inputs(project, cover_state, *, disclaimer_opacity=None) -> tuple[Path | None, str]:
     cover = _selected_cover(project, cover_state)
     baseline = draft_content_hash(project)
-    opacity = _disclaimer_opacity(project)
-    if project.disclaimer_enabled and opacity != DEFAULT_DISCLAIMER_OPACITY:
-        baseline = digest([baseline, opacity])
+    if project.title_template_version >= 1 and project.disclaimer_enabled and project.disclaimer_text.strip():
+        opacity = _disclaimer_opacity(project) if disclaimer_opacity is None else disclaimer_opacity
+        baseline = digest([baseline, {"disclaimer_text_opacity": opacity}])
     playlist = _music_playlist(project) if project.bgm_mode == "custom" else []
     visual = store.setting("studio_visual_assets:" + project.id, {})
     if any(visual.values()):
@@ -3024,6 +3028,16 @@ def api_confirm_copy(pid: str, payload: dict[str, Any] = Body(...)):
     return {"project": _project_payload(project)}
 
 
+def _split_source_signature(project: Project) -> str:
+    image_fields = {*IMAGE_RESULT_FIELDS, "image_candidate", "status"}
+    return digest([
+        project.working_text, project.original_text,
+        project.split_mode, project.storyboard_mode, project.storyboard_text_hash, project.paragraph_budget,
+        [{field: value for field, value in vars(shot).items() if field not in image_fields}
+         for shot in project.shots],
+    ])
+
+
 @app.post("/api/projects/{pid}/split")
 @app.post("/api/projects/{pid}/shots/split", name="api_project_shots_split")
 @queue_dispatch.operation("split", "force max_shots min_shots mode regenerate text")
@@ -3049,6 +3063,7 @@ async def api_project_split(pid: str, payload: dict[str, Any] = Body(default_fac
     async def work(token, update):
         proj = _load_project_or_404(pid)
         replacing = bool(proj.shots)
+        source_signature = _split_source_signature(proj)
         text = _copy_text_for_review(proj, payload.get("text"))
         if _copy_text_for_review(proj) != initial_text or not store.copy_review(pid, text):
             raise ValueError("口播稿已修改，请确认后重新提交拆分")
@@ -3063,10 +3078,10 @@ async def api_project_split(pid: str, payload: dict[str, Any] = Body(default_fac
             warning = f"只生成了 {len(proj.shots)} 镜，少于设定的 {minimum} 镜" if minimum and len(proj.shots) < minimum else ""
             if replacing or warning:
                 update("分镜方案已生成，等待确认应用", percent=100)
-                return {"split_candidate": proj.snapshot(), "shot_count": len(proj.shots), "warning": warning}
-            proj.touch()
-            store.save(proj)
-            return {"project": _project_payload(proj), "shot_count": len(proj.shots)}
+                return {"split_candidate": proj.snapshot(), "split_source_signature": source_signature,
+                        "shot_count": len(proj.shots), "warning": warning}
+            latest = _save_scoped_result(pid, lambda current: _apply_new_storyboard(current, proj, source_signature))
+            return {"project": _project_payload(latest), "shot_count": len(proj.shots)}
 
         if mode == "paragraph":
             update("正在按段落拆分分镜…", stage=0, percent=40)
@@ -3079,7 +3094,8 @@ async def api_project_split(pid: str, payload: dict[str, Any] = Body(default_fac
             return finish()
 
         cfg = _get_project_llm_profile(proj, role="storyboard")
-        policy = storyboard_policy_for_text(text)
+        automatic = not min_shots and max_shots is None
+        policy = storyboard_policy_for_text(text, compact=automatic)
         chars_rule = policy.chars_rule
         if max_shots is not None:
             range_min = min_shots or 1
@@ -3087,6 +3103,11 @@ async def api_project_split(pid: str, payload: dict[str, Any] = Body(default_fac
         elif min_shots > 0:
             chars_rule += f" 全片总分镜数请不少于 {min_shots} 镜。"
         system = prompts.get(13, CHARS_RULE=chars_rule, RHYTHM_RULE=policy.rhythm_rule)
+        if automatic:
+            system += (
+                f"\n\n【自动镜数规则】全片目标 {policy.min_shots}～{policy.max_shots} 镜。"
+                "同一画面中可以合并超过三句，以本规则为准。"
+            )
 
         api = API(store, cfg, token, lambda msg: update(msg, stage=0, percent=45))
         sb_cache = None if regenerate else cached_storyboard(store, cfg, system, text, proj.id)
@@ -3107,8 +3128,10 @@ async def api_project_split(pid: str, payload: dict[str, Any] = Body(default_fac
             )
             shots = parse_storyboard(raw, text, getattr(api, "llm_finish_reason", None), boundary_ids_only=True)
 
-        shots = _normalize_ai_storyboard(shots, text)
-        if max_shots is not None:
+        shots = _normalize_ai_storyboard(shots, text, compact=automatic)
+        if automatic:
+            shots = _clamp_shots_to_range(shots, policy.max_shots, max_chars=policy.max_shot_chars)
+        elif max_shots is not None:
             shots = _clamp_shots_to_range(shots, max_shots)
         if sb_cache:
             update("已复用上次匹配的 AI 分镜结果", stage=0, percent=65)
@@ -3125,19 +3148,28 @@ async def api_project_split(pid: str, payload: dict[str, Any] = Body(default_fac
 
 @app.post("/api/projects/{pid}/shots/apply-split")
 def api_apply_split(pid: str, payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
-    project = _load_project_or_404(pid)
+    _load_project_or_404(pid)
     task = tasks.get(str(payload.get("task_id") or ""))
     candidate = (task.get("result") or {}).get("split_candidate") if task and task["status"] == "succeeded" else None
     if not candidate or candidate.get("id") != pid:
         raise HTTPException(status_code=404, detail="找不到本项目的待应用分镜")
-    if candidate.get("updated") != project.updated:
-        raise bridge.ProjectConflict()
     planned = Project.from_dict(candidate)
+    source_signature = task["result"].get("split_source_signature")
+    project = _save_scoped_result(
+        pid, lambda current: _apply_new_storyboard(current, planned, source_signature, candidate.get("updated")),
+    )
+    return {"project": _project_payload(project)}
+
+
+def _apply_new_storyboard(project, planned, source_signature, legacy_updated=None):
+    if source_signature:
+        if _split_source_signature(project) != source_signature:
+            raise bridge.ProjectConflict()
+    elif project.updated != legacy_updated:
+        raise bridge.ProjectConflict()
     for field in ("working_text", "shots", "split_mode", "storyboard_mode", "storyboard_text_hash", "paragraph_budget"):
         setattr(project, field, getattr(planned, field))
     project.touch()
-    store.save(project)
-    return {"project": _project_payload(project)}
 
 
 def _video_title_text(project):
@@ -4513,7 +4545,8 @@ async def api_project_export(pid: str, payload: dict[str, Any] = Body(default_fa
         require_valid_project(proj)
         if bridge.stale_materials(proj):
             raise ValueError("部分镜头素材对应的输入已变更，请先确认沿用或重新生成")
-        cover, export_hash = _studio_draft_inputs(proj, _cover_state(proj))
+        disclaimer_opacity = _disclaimer_opacity(proj)
+        cover, export_hash = _studio_draft_inputs(proj, _cover_state(proj), disclaimer_opacity=disclaimer_opacity)
         existing = _existing_queue_draft(proj, export_hash, draft_root) if payload.get("only_missing") else None
         if existing and await _limited("export", asyncio.to_thread, _draft_media_matches, proj, cover, existing):
             return {"export_path": existing["path"], "project": _project_payload(proj)}
@@ -4530,7 +4563,6 @@ async def api_project_export(pid: str, payload: dict[str, Any] = Body(default_fa
 
         playlist = _music_playlist(proj) if proj.bgm_mode == "custom" else []
         visual = store.setting("studio_visual_assets:" + pid, {})
-        disclaimer_opacity = _disclaimer_opacity(proj)
         def _run_export():
             _validate_draft_supplements(proj, cover, playlist)
             export_project = _prepare_export_project(proj)
@@ -4540,11 +4572,11 @@ async def api_project_export(pid: str, payload: dict[str, Any] = Body(default_fa
                     compiled = Path(temporary) / "playlist.mp3"
                     concat_audio(playlist, compiled)
                     export_project.bgm = str(compiled)
-                result = build_draft(export_project, draft_root, progress=report_export)
+                result = build_draft(export_project, draft_root, progress=report_export,
+                                     disclaimer_opacity=disclaimer_opacity)
             if source_media_hash:
                 result["source_media_hash"] = source_media_hash
             apply_visual_assets(result["path"], visual)
-            set_export_disclaimer_opacity(result["path"], disclaimer_opacity)
             if cover:
                 result["cover_first_frame_us"] = prepend_cover_frame(result["path"], cover, export_project)
             if overwrite_existing:
@@ -5837,7 +5869,8 @@ def _queue_fingerprint(kind, args, selection=None):
             payload.pop("draft_root", None)
         source += [draft_content_hash(project),
                    store.read_settings("studio_cover:" + project.id, "studio_bgm_playlist:" + project.id,
-                                       "studio_visual_assets:" + project.id, "draft_root")]
+                                       "studio_visual_assets:" + project.id, "studio_disclaimer_opacity:" + project.id,
+                                       "draft_root")]
     elif kind == "cover_generate":
         source += [bridge.material_inputs(project)["image"], project.cover_title]
     else:
@@ -6789,6 +6822,86 @@ def _target_shots_for_subtitles(proj: Project, payload: dict[str, Any]) -> list[
         idx = _resolve_shot_index(proj, shot_ref)
         return [proj.shots[idx]]
     return list(proj.shots)
+
+
+@app.post("/api/projects/{pid}/subtitles/align")
+async def api_project_subtitles_align(pid: str, payload: dict[str, Any] = Body(default_factory=dict)) -> dict[str, Any]:
+    project = _load_project_or_404(pid)
+    targets = _target_shots_for_subtitles(project, payload)
+    with_audio = [shot for shot in targets if shot.audio]
+    if not with_audio:
+        raise HTTPException(status_code=400, detail="请先导入或生成配音")
+    operation = targets[0].id if payload.get("shot_id") or payload.get("shot_ref") else "batch"
+    whisper_url, whisper_model = _whisper_configuration()
+    numbers = {shot.id: index for index, shot in enumerate(project.shots, 1)}
+    limit = max(4, min(24, project.subtitle_max_chars or 9))
+    protected_terms = _project_protected_terms(project)
+
+    def inputs(shot):
+        return shot.audio, shot.audio_hash, shot.duration_us, shot.text, shot.subtitles
+
+    async def work(token, update):
+        errors = []
+        results = {}
+        total = len(with_audio)
+        for index, shot in enumerate(with_audio):
+            token.check()
+            number = numbers[shot.id]
+            update(f"正在校准第 {number} 镜字幕", phase="recognize", work=(index, total, "镜"))
+            try:
+                path = _managed_file(shot.audio, "projects")
+                if not path:
+                    raise ValueError("找不到配音文件")
+                cues = shot.subtitles
+                if not cues:
+                    parts = split_caption_text(shot.text, limit, protected_terms=protected_terms)
+                    if not parts:
+                        raise ValueError("请先添加字幕或分镜旁白")
+                    cues = [{"id": uid(), "text": part, "provenance": "aligned"} for part in parts]
+                asr = await transcribe_local_whisper_chunked(
+                    path, base_url=whisper_url, model=whisper_model, token=token,
+                )
+                aligned = align_shot_subtitle_times(cues, asr, shot.duration_us)
+                results[shot.id] = (shot, aligned)
+            except httpx.RequestError:
+                errors.append(f"第 {number} 镜：无法连接本地 Whisper")
+            except (OSError, RuntimeError, ValueError) as exc:
+                token.check()
+                errors.append(f"第 {number} 镜：{exc}")
+
+        token.check()
+        update("正在保存校准结果", phase="write")
+        updated = []
+        conflicts = []
+
+        def apply(latest):
+            updated.clear()
+            conflicts.clear()
+            by_id = {shot.id: shot for shot in latest.shots}
+            for shot_id, (original, aligned) in results.items():
+                current = by_id.get(shot_id)
+                if current is None or inputs(current) != inputs(original):
+                    conflicts.append(f"第 {numbers[shot_id]} 镜：字幕、旁白或配音已变更，请重新校准")
+                    continue
+                current.subtitles = aligned
+                validate_subtitles(current)
+                updated.append(shot_id)
+            if updated:
+                latest.touch()
+
+        if results:
+            _save_scoped_result(pid, apply)
+        errors.extend(conflicts)
+        if operation != "batch" and errors:
+            raise ValueError(errors[0])
+        skipped = len(targets) - total
+        summary = f"已校准 {len(updated)} 镜，跳过 {skipped} 镜，失败 {len(errors)} 镜"
+        update(summary, phase="write", work=(total, total, "镜"))
+        return {"updated_shots": len(updated), "skipped_shots": skipped, "errors": errors}
+
+    rec = tasks.submit("shot_subtitle_align", work, project_id=pid, lane="audio",
+                       operation=operation, phase="recognize", initial_message="正在准备校准字幕…")
+    return _task_submission(rec)
 
 
 @app.post("/api/projects/{pid}/subtitles/resegment")

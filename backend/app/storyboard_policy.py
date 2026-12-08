@@ -44,6 +44,7 @@ class StoryboardPolicy:
     max_shot_chars: int
     min_shots: int
     max_shots: int
+    compact: bool = False
 
     @property
     def chars_rule(self) -> str:
@@ -55,6 +56,12 @@ class StoryboardPolicy:
 
     @property
     def rhythm_rule(self) -> str:
+        if self.compact:
+            return (
+                "首个完整句独立成镜；此后只有场景、人物焦点或叙事阶段变化时才换镜。"
+                "同一画面能承载的相邻句子合在一镜，镜数尽量靠近目标区间下限。"
+                "不得改写、丢失或重排原文。"
+            )
         return (
             "首个完整句必须独立成镜；其后按同一视觉场景合并 1～3 句；"
             f"除首镜外，少于 {MIN_SHORT_SHOT_CHARS} 字的短镜优先与相邻镜头合并，"
@@ -77,23 +84,30 @@ def content_char_count(text: str) -> int:
     return len(re.sub(r"\s+", "", str(text or "")))
 
 
-def storyboard_policy_for_text(text: str) -> StoryboardPolicy:
+def storyboard_policy_for_text(text: str, *, compact: bool = False) -> StoryboardPolicy:
     count = content_char_count(text)
     tier = next(
         item for item in STORYBOARD_TIERS
         if item.max_text_chars is None or count <= item.max_text_chars
     )
-    if count:
-        minimum = math.ceil(count / tier.max_shot_chars)
-        maximum = math.ceil(count / tier.min_shot_chars)
+    min_chars, max_chars = (55, 80) if compact else (tier.min_shot_chars, tier.max_shot_chars)
+    if compact and count:
+        opening_end = first_sentence_end(text)
+        remaining = content_char_count(text[opening_end:])
+        minimum = 1 + math.ceil(remaining / max_chars)
+        maximum = 1 + math.ceil(remaining / min_chars)
+    elif count:
+        minimum = math.ceil(count / max_chars)
+        maximum = math.ceil(count / min_chars)
     else:
         minimum = maximum = 0
     return StoryboardPolicy(
         char_count=count,
-        min_shot_chars=tier.min_shot_chars,
-        max_shot_chars=tier.max_shot_chars,
+        min_shot_chars=min_chars,
+        max_shot_chars=max_chars,
         min_shots=minimum,
         max_shots=maximum,
+        compact=compact,
     )
 
 

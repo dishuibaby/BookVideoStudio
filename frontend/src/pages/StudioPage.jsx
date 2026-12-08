@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   AlertTriangle,
@@ -274,6 +274,7 @@ export default function StudioPage({
   const [maxShots, setMaxShots] = useState('');
   const [activeShotIdx, setActiveShotIdx] = useState(0);
   const shotEditorRef = useRef(null);
+  const shotButtonsRef = useRef(new Map());
   const narrationRef = useRef(null);
   const [shotTask, setShotTask] = useState(null);
   const [pendingSplit, setPendingSplit] = useState(null);
@@ -290,6 +291,7 @@ export default function StudioPage({
 
   // Step 4: Audio & Full-Audio Align
   const [playingShotId, setPlayingShotId] = useState(null);
+  const [shotAudioTimeUs, setShotAudioTimeUs] = useState(0);
   const [isAudioPlaying, setIsAudioPlaying] = useState(false);
   const audioPlayerRef = useRef(null);
   const [audioBusyByShot, setAudioBusyByShot] = useState({});
@@ -325,6 +327,15 @@ export default function StudioPage({
   const [resegmentingSubtitles, setResegmentingSubtitles] = useState(false);
   const [expandedSubtitleShots, setExpandedSubtitleShots] = useState({});
   const [subtitleBusyShotId, setSubtitleBusyShotId] = useState('');
+  const [dirtySubtitleEditors, setDirtySubtitleEditors] = useState({});
+  const handleSubtitleDirtyChange = useCallback((editorId, dirty) => {
+    setDirtySubtitleEditors((previous) => {
+      const next = { ...previous };
+      if (dirty) next[editorId] = true;
+      else delete next[editorId];
+      return next;
+    });
+  }, []);
   const [previewSubtitlesOpen, setPreviewSubtitlesOpen] = useState(true);
   const [draftReviewOpen, setDraftReviewOpen] = useState(false);
   const [uploadingBgm, setUploadingBgm] = useState(false);
@@ -353,6 +364,10 @@ export default function StudioPage({
 
   const shots = useMemo(() => (Array.isArray(localProj?.shots) ? localProj.shots : []), [localProj?.shots]);
   const activeShot = shots[activeShotIdx] || shots[0] || null;
+  const playingShotIndex = shots.findIndex((shot) => shot.id === playingShotId);
+  const playingSubtitle = shots[playingShotIndex]?.subtitles?.find(
+    (cue) => cue.start_us <= shotAudioTimeUs && shotAudioTimeUs < cue.end_us,
+  );
   const activeStale = localProj?.stale_materials?.[activeShot?.id] || [];
 
   useEffect(() => {
@@ -1337,6 +1352,7 @@ export default function StudioPage({
     const url = mediaUrl(audioSrc);
     if (player.getAttribute('src') !== url) {
       player.src = url;
+      setShotAudioTimeUs(0);
     } else if (!player.paused) {
       player.pause();
       return;
@@ -1710,6 +1726,33 @@ export default function StudioPage({
     }
   };
 
+  const handleAlignShotSubtitles = async (shot) => {
+    if (Object.keys(dirtySubtitleEditors).length) {
+      notify?.('请先保存正在编辑的字幕', 'info');
+      return;
+    }
+    const key = 'shot-subtitle-align';
+    const title = shot ? taskName({ type: 'shot_subtitle_align', operation: shot.id }, shots) : '批量校准字幕';
+    beginTask(key, title, 'recognize');
+    try {
+      if (!(await saveProject(null, true))) throw new Error('请先保存项目');
+      const response = await api.post(`/api/projects/${localProj.id}/subtitles/align`, shot ? { shot_id: shot.id } : {});
+      const { result } = await followTask(key, response);
+      if (result.updated_shots) {
+        const fresh = await refreshProject();
+        renderLivePreview(fresh);
+      }
+      const errors = result.errors || [];
+      if (errors.length) setShowFinishedTasks(true);
+      const summary = shot ? '本镜字幕已校准'
+        : `已校准 ${result.updated_shots} 镜，跳过 ${result.skipped_shots} 镜，失败 ${errors.length} 镜`;
+      notify?.(summary, errors.length ? 'error' : 'success');
+    } catch (err) {
+      failTask(key, err);
+      notify?.(err.message || '校准字幕失败', 'error');
+    }
+  };
+
   const handleResegmentSubtitles = async () => {
     setResegmentingSubtitles(true);
     try {
@@ -1960,6 +2003,8 @@ export default function StudioPage({
   const storyboardSlotTask = findSlotTask(['split', 'prompts']);
   const imageSlotTask = findSlotTask(['images', 'cover']);
   const audioSlotTask = findSlotTask(['tts', 'audio', 'recording', 'align', 'export']);
+  const aligningShotSubtitles = isActiveTaskStatus(trackedTasks['shot-subtitle-align']?.status)
+    || remoteTasks.some((task) => task.type === 'shot_subtitle_align');
 
   const draftChars = (localProj.draft_text || '').trim().length;
   const sourceChars = (localProj.source_text || '').trim().length;
@@ -3364,6 +3409,12 @@ export default function StudioPage({
                 <Mic className="h-3.5 w-3.5" />
                 {taskButtonText(activeTaskStatus('tts', 'batch') || batchAudioTask?.status, BATCH_AUDIO_TITLE, '批量配音中')}
               </button>
+              <button type="button"
+                disabled={aligningShotSubtitles || resegmentingSubtitles || Boolean(subtitleBusyShotId) || !audioCount}
+                onClick={() => handleAlignShotSubtitles()} className="wb-btn-secondary py-1.5 text-xs">
+                {aligningShotSubtitles ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <RefreshCw className="h-3.5 w-3.5" />}
+                {aligningShotSubtitles ? '正在校准字幕…' : '批量校准字幕'}
+              </button>
               <button type="button" onClick={() => setCoverOpen(true)} className="wb-btn-secondary py-1.5 text-xs">
                 <Wand2 className="h-3.5 w-3.5" />
                 生成封面
@@ -3541,14 +3592,26 @@ export default function StudioPage({
                     return (
                       <div key={shot.id} className={`px-2 py-2.5 sm:px-3 ${selected ? 'bg-indigo-50' : 'hover:bg-slate-50'}`}>
                         <div className="flex gap-2 sm:gap-3">
-                          <button type="button" aria-pressed={selected} aria-label={`编辑第 ${index + 1} 镜旁白`}
+                          <button type="button" aria-pressed={selected} aria-label={`选择第 ${index + 1} 镜`}
+                            aria-keyshortcuts="ArrowUp ArrowDown"
+                            ref={(button) => {
+                              if (button) shotButtonsRef.current.set(shot.id, button);
+                              else shotButtonsRef.current.delete(shot.id);
+                            }}
                             onClick={() => {
                               setActiveShotIdx(index);
                               shotEditorRef.current?.scrollTo({ top: 0 });
-                              narrationRef.current?.focus({ preventScroll: true });
-                              if (shotEditorRef.current?.getBoundingClientRect().top >= window.innerHeight) {
-                                shotEditorRef.current.scrollIntoView({ block: 'start' });
-                              }
+                            }}
+                            onKeyDown={(event) => {
+                              if (event.key !== 'ArrowUp' && event.key !== 'ArrowDown') return;
+                              if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+                              event.preventDefault();
+                              const nextIndex = index + (event.key === 'ArrowUp' ? -1 : 1);
+                              const nextShot = shots[nextIndex];
+                              if (!nextShot) return;
+                              setActiveShotIdx(nextIndex);
+                              shotEditorRef.current?.scrollTo({ top: 0 });
+                              shotButtonsRef.current.get(nextShot.id)?.focus();
                             }}
                             className="flex min-w-0 flex-1 items-start gap-2 rounded text-left focus-visible:outline focus-visible:outline-2 focus-visible:outline-indigo-600 sm:gap-3">
                             <div className="grid h-12 w-10 shrink-0 place-items-center overflow-hidden rounded border border-slate-200 bg-slate-100 text-slate-400 sm:w-14">
@@ -3592,7 +3655,10 @@ export default function StudioPage({
                               shot={shot}
                               shotIndex={index}
                               maxChars={Number(localProj.subtitle_max_chars || 9)}
-                              busy={subtitleBusyShotId === shot.id}
+                              busy={subtitleBusyShotId === shot.id || aligningShotSubtitles}
+                              aligning={aligningShotSubtitles}
+                              onAlignShot={handleAlignShotSubtitles}
+                              onDirtyChange={handleSubtitleDirtyChange}
                               onSaveSubtitles={handleSaveShotSubtitles}
                               onResegmentShot={handleResegmentSingleShot}
                               onOptimizeShot={handleOptimizeShotSubtitles}
@@ -3635,11 +3701,18 @@ export default function StudioPage({
                       <button type="button" onClick={() => acceptMaterial(activeShot.id, 'audio')} className="wb-btn-secondary py-1 text-xs text-amber-800">沿用配音</button>
                     ) : null}
                   </div>
-                  <audio ref={audioPlayerRef} hidden={!playingShotId} controls preload="none"
-                    aria-label={`第 ${shots.findIndex((shot) => shot.id === playingShotId) + 1} 镜音频播放器`}
+                  <audio ref={audioPlayerRef} hidden={playingShotIndex < 0} controls preload="none"
+                    aria-label={`第 ${playingShotIndex + 1} 镜音频播放器`}
+                    onTimeUpdate={(event) => setShotAudioTimeUs(Math.round(event.currentTarget.currentTime * 1e6))}
                     onPlay={() => setIsAudioPlaying(true)} onPause={() => setIsAudioPlaying(false)}
                     onEnded={() => setIsAudioPlaying(false)} onError={() => setIsAudioPlaying(false)}
                     className="h-8 w-full" />
+                  {playingShotIndex >= 0 ? (
+                    <div role="region" aria-label={`第 ${playingShotIndex + 1} 镜字幕预览`}
+                      className="min-h-5 break-words text-center text-xs leading-5 text-slate-800">
+                      {playingSubtitle?.text}
+                    </div>
+                  ) : null}
                 </div>
                 <div ref={shotEditorRef} className="storyboard-editor-scroll space-y-3 px-3 py-3">
                   <div>
@@ -4096,7 +4169,7 @@ export default function StudioPage({
                     className="wb-input py-1.5 text-xs resize-none"
                   />
                   <label className="flex items-center gap-2 text-[11px] font-medium text-slate-600">
-                    <span className="shrink-0">透明度 {Math.round((localProj.disclaimer_opacity ?? 0.26) * 100)}%</span>
+                    <span className="shrink-0">不透明度 {Math.round((localProj.disclaimer_opacity ?? 0.26) * 100)}%</span>
                     <input type="range" min="0" max="100" step="1" aria-label="免责声明不透明度"
                       className="w-full accent-indigo-600" value={Math.round((localProj.disclaimer_opacity ?? 0.26) * 100)}
                       disabled={!localProj.disclaimer_enabled}
@@ -4419,7 +4492,10 @@ export default function StudioPage({
                   shot={activeShot}
                   shotIndex={activeShotIdx}
                   maxChars={Number(localProj.subtitle_max_chars || 9)}
-                  busy={subtitleBusyShotId === activeShot.id}
+                  busy={subtitleBusyShotId === activeShot.id || aligningShotSubtitles}
+                  aligning={aligningShotSubtitles}
+                  onAlignShot={handleAlignShotSubtitles}
+                  onDirtyChange={handleSubtitleDirtyChange}
                   onSaveSubtitles={handleSaveShotSubtitles}
                   onResegmentShot={handleResegmentSingleShot}
                   onOptimizeShot={handleOptimizeShotSubtitles}
@@ -4471,7 +4547,7 @@ export default function StudioPage({
                   />
                   <button
                     type="button"
-                    disabled={resegmentingSubtitles || !shots.length}
+                    disabled={resegmentingSubtitles || aligningShotSubtitles || !shots.length}
                     onClick={handleResegmentSubtitles}
                     title="保留现有音频与时间轴，按不断词、不拆短句规则重排全片已有字幕"
                     className="wb-btn-secondary py-1 px-2.5 text-[11px]"

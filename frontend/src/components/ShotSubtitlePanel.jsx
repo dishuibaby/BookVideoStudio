@@ -1,5 +1,5 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { Loader2, Save, Sparkles, Wand2 } from 'lucide-react';
+import React, { useEffect, useId, useMemo, useRef, useState } from 'react';
+import { Loader2, RefreshCw, Save, Sparkles, Wand2 } from 'lucide-react';
 
 function formatCueTime(us) {
   return `${((Number(us) || 0) / 1e6).toFixed(1)}s`;
@@ -15,6 +15,9 @@ export default function ShotSubtitlePanel({
   maxChars = 9,
   compact = false,
   busy = false,
+  aligning = false,
+  onAlignShot,
+  onDirtyChange,
   onSaveSubtitles,
   onResegmentShot,
   onOptimizeShot,
@@ -25,6 +28,7 @@ export default function ShotSubtitlePanel({
   );
   const [draftCues, setDraftCues] = useState(sourceCues);
   const inputRefs = useRef([]);
+  const editorId = useId();
 
   useEffect(() => {
     setDraftCues(sourceCues.map((c) => ({ ...c })));
@@ -39,6 +43,12 @@ export default function ShotSubtitlePanel({
         Number(c?.end_us || 0) !== Number(sourceCues[i]?.end_us || 0),
     );
   }, [draftCues, sourceCues]);
+
+  useEffect(() => {
+    if (!dirty) return;
+    onDirtyChange?.(editorId, true);
+    return () => onDirtyChange?.(editorId, false);
+  }, [dirty, editorId, onDirtyChange]);
 
   const handleLineChange = (idx, value) => {
     setDraftCues((prev) => prev.map((c, i) => (i === idx ? { ...c, text: value } : c)));
@@ -144,6 +154,16 @@ export default function ShotSubtitlePanel({
         <div className="flex flex-wrap items-center gap-1.5">
           <button
             type="button"
+            disabled={busy || aligning || dirty || !(shot?.audio_path || shot?.audio_url)}
+            onClick={() => onAlignShot?.(shot)}
+            title={dirty ? '请先保存字幕' : '按本镜配音重新对齐字幕时间'}
+            className="wb-btn-secondary py-1 px-2 text-[11px]"
+          >
+            {aligning ? <Loader2 className="h-3 w-3 animate-spin" /> : <RefreshCw className="h-3 w-3 text-[#0D9488]" />}
+            校准字幕
+          </button>
+          <button
+            type="button"
             disabled={busy || !hasSubtitlesOrAudio}
             onClick={() => onResegmentShot?.(shot)}
             title="按不断词、不拆短句规则重排本镜字幕"
@@ -205,6 +225,7 @@ export default function ShotSubtitlePanel({
                       inputRefs.current[idx] = el;
                     }}
                     type="text"
+                    disabled={aligning}
                     value={txt}
                     aria-label={`第 ${idx + 1} 行字幕`}
                     onChange={(e) => handleLineChange(idx, e.target.value)}

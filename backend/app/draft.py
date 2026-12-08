@@ -49,6 +49,7 @@ def add_script_track(script,d,track_type,name):
 HOOK_TITLE_COLOR = "#FFE200"
 HOOK_TITLE_BORDER_COLOR = "#E60000"
 HOOK_TITLE_TRANSFORM_Y = .82
+DEFAULT_DISCLAIMER_OPACITY = 0.26
 
 
 def _two_line_disclaimer(value):
@@ -66,7 +67,7 @@ def _two_line_disclaimer(value):
     return text[:split].strip()+"\n"+text[split:].strip()
 
 
-def add_project_titles(script,d,project,duration_us):
+def add_project_titles(script,d,project,duration_us,*,disclaimer_opacity=DEFAULT_DISCLAIMER_OPACITY):
     """Add the v1 three-layer title contract, or the exact legacy fallback."""
 
     tracks=[]
@@ -84,23 +85,23 @@ def add_project_titles(script,d,project,duration_us):
              d.TextStyle(size=hook_size,bold=True,color=_rgb(HOOK_TITLE_COLOR),align=1,
                          auto_wrapping=False,max_line_width=.94),
              d.TextBorder(width=20,color=_rgb(HOOK_TITLE_BORDER_COLOR)),
-             HOOK_TITLE_TRANSFORM_Y,1.0),
+             HOOK_TITLE_TRANSFORM_Y),
             ("开场人物名称",bool(getattr(project,"person_name_enabled",False)),
              str(getattr(project,"person_name","") or "").strip(),min(duration_us,2_000_000),
              d.TextStyle(size=25,bold=True,underline=False,color=_rgb("#FFDE00"),align=1,
                          auto_wrapping=False,max_line_width=.9),
-             d.TextBorder(width=20),.0473958333,1.0),
+             d.TextBorder(width=20),.0473958333),
             ("底部免责声明",bool(getattr(project,"disclaimer_enabled",False)),
              _two_line_disclaimer(getattr(project,"disclaimer_text","")),duration_us,
-             d.TextStyle(size=8,color=_rgb("#FFFFFF"),align=1,
+             d.TextStyle(size=8,color=_rgb("#FFFFFF"),alpha=disclaimer_opacity,align=1,
                          auto_wrapping=False,max_line_width=.9),
-             d.TextBorder(width=20),-.903125,.26),
+             d.TextBorder(width=20),-.903125),
         )
-        for name,enabled,text,title_duration,style,border,y,alpha in definitions:
+        for name,enabled,text,title_duration,style,border,y in definitions:
             if not enabled or not text or title_duration<=0:continue
             add_script_track(script,d,d.TrackType.text,name)
             script.add_segment(d.TextSegment(text,d.trange(0,title_duration),style=style,border=border,
-                clip_settings=d.ClipSettings(transform_y=y,alpha=alpha)),name)
+                clip_settings=d.ClipSettings(transform_y=y)),name)
             tracks.append({"name":name,"text":text,"duration_us":title_duration})
         return {"template_version":1,"tracks":tracks}
     cover=str(getattr(project,"cover_title","") or "").strip()
@@ -204,7 +205,7 @@ def _package_shot_image(source, crop, destination):
         return rendered.size
 
 
-def build_draft(project,root,progress=lambda _:None):
+def build_draft(project,root,progress=lambda _:None,*,disclaimer_opacity=DEFAULT_DISCLAIMER_OPACITY):
     import pyJianYingDraft as d
     validate_project(project)
     bgm_source=resolve_project_bgm(project)
@@ -213,6 +214,7 @@ def build_draft(project,root,progress=lambda _:None):
     # total instead of a rounded frame.  Otherwise rounding up makes the draft
     # look longer than its BGM, while rounding down leaves a black tail.
     timeline_end=sum(shot.duration_us for shot in project.shots)
+    first_frame_end=round(1_000_000/project.fps)
     narration_volume=float(getattr(project,"narration_volume",10.0))
     bgm_volume=float(getattr(project,"bgm_volume",3.0))
     bgm_fade_us=round(float(getattr(project,"bgm_fade",2.0))*1_000_000)
@@ -286,6 +288,8 @@ def build_draft(project,root,progress=lambda _:None):
                 # past the one authoritative timeline endpoint.
                 b=min(timeline_end,frame_boundary(cursor+sub["end_us"],project.fps))
                 if b<=a:raise ValueError(f"第 {n+1} 镜短句字幕不足一帧，请在校对字幕中合并或调整时间")
+                a=max(a,first_frame_end)
+                if b<=a:continue
                 caption_count+=1;estimated_caption_count+=sub.get("provenance")=="estimated_split"
                 background=None
                 if project.subtitle_background:
@@ -305,7 +309,7 @@ def build_draft(project,root,progress=lambda _:None):
                         seg.add_animation(getattr(enum_cls, anim_name))
                 script.add_segment(seg,"字幕")
             cursor+=shot.duration_us
-        title_summary=add_project_titles(script,d,project,timeline_end)
+        title_summary=add_project_titles(script,d,project,timeline_end,disclaimer_opacity=disclaimer_opacity)
         if bgm_source:
             bgm_path=assets/"bgm.wav"
             render_looped_bgm(bgm_source,bgm_path,timeline_end,gain_db=common_gain,fade_out_us=bgm_fade_us)

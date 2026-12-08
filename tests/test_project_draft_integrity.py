@@ -174,7 +174,36 @@ def check_draft():
         assert task["status"] == "succeeded", task["error"]
         first_path = task["result"]["export_path"]
         assert (Path(first_path) / "draft_content.json").is_file()
+        frame_us = round(1_000_000 / project.fps)
+        for first_frame in (True, False):
+            server.store.set_setting(f"studio_cover:{project.id}", {"first_frame": first_frame})
+            draft_path = first_path if first_frame else export(overwrite_existing=False)["result"]["export_path"]
+            content = json.loads((Path(draft_path) / "draft_content.json").read_text(encoding="utf-8"))
+            [caption] = next(track["segments"] for track in content["tracks"] if track["name"] == "字幕")
+            assert caption["target_timerange"]["start"] == frame_us
+            assert content["duration"] == 2_000_000
+        server.store.set_setting(f"studio_cover:{project.id}", {"first_frame": True})
+        # Re-export with the cover so the latest receipt still matches this variant.
+        first_path = export()["result"]["export_path"]
         assert export(only_missing=True)["result"]["export_path"] == first_path
+
+        def check_opacity(path, expected):
+            content = json.loads((Path(path) / "draft_content.json").read_text(encoding="utf-8"))
+            [segment] = next(track["segments"] for track in content["tracks"] if track["name"] == "底部免责声明")
+            material = next(item for item in content["materials"]["texts"] if item["id"] == segment["material_id"])
+            assert material["global_alpha"] == expected
+            assert segment["clip"]["alpha"] == 1
+
+        check_opacity(first_path, 0.26)
+        for opacity in (0, 0.63, 1):
+            saved = client.put(f"/api/projects/{project.id}", json={"disclaimer_opacity": opacity})
+            assert saved.raise_for_status().json()["project"]["disclaimer_opacity"] == opacity
+            result = export(only_missing=True, overwrite_existing=False)["result"]
+            assert result["export_path"] != first_path
+            first_path = result["export_path"]
+            check_opacity(first_path, opacity)
+        assert export(only_missing=True)["result"]["export_path"] == first_path
+
         before = image.stat()
         ImageDraw.Draw(frame).rectangle((30, 80, 150, 240), fill="yellow")
         frame.save(image)

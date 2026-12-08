@@ -3,7 +3,7 @@ from pathlib import Path
 from typing import NamedTuple
 
 from app.core import atomic_json, digest
-from app.draft import add_project_titles, add_script_track, validate_draft
+from app.draft import DEFAULT_DISCLAIMER_OPACITY, add_project_titles, add_script_track, validate_draft
 from app.image_prompt_safety import NO_READABLE_TEXT_RULE
 from app.providers import API
 
@@ -49,25 +49,6 @@ class CoverImageAPI(API):
         return await super().request(method, path, **kwargs)
 
 
-DEFAULT_DISCLAIMER_OPACITY = 0.26
-DISCLAIMER_TRACK = "底部免责声明"
-
-
-def set_export_disclaimer_opacity(draft, opacity):
-    if opacity == DEFAULT_DISCLAIMER_OPACITY:
-        return
-    path = Path(draft) / "draft_content.json"
-    if not path.is_file():
-        return
-    content = json.loads(path.read_text(encoding="utf-8"))
-    for track in content["tracks"]:
-        if track["type"] == "text" and track.get("name") == DISCLAIMER_TRACK:
-            for segment in track["segments"]:
-                segment.setdefault("clip", {})["alpha"] = opacity
-            atomic_json(path, content)
-            return
-
-
 def overlay_project_titles(frame, project, frame_us, total_us, disclaimer_opacity=DEFAULT_DISCLAIMER_OPACITY):
     import pyJianYingDraft as d
     from PIL import Image, ImageDraw, ImageFont
@@ -80,13 +61,13 @@ def overlay_project_titles(frame, project, frame_us, total_us, disclaimer_opacit
             return None
 
         def add_segment(self, segment, name):
-            self.items.append((name, segment))
+            self.items.append(segment)
 
     collector = TitleSegments()
-    add_project_titles(collector, d, project, total_us)
+    add_project_titles(collector, d, project, total_us, disclaimer_opacity=disclaimer_opacity)
     layer = Image.new("RGBA", frame.size)
     draw = ImageDraw.Draw(layer)
-    for name_track, seg in collector.items:
+    for seg in collector.items:
         timerange = seg.target_timerange
         if not timerange.start <= frame_us < timerange.start + timerange.duration:
             continue
@@ -99,7 +80,7 @@ def overlay_project_titles(frame, project, frame_us, total_us, disclaimer_opacit
                 break
             except OSError:
                 continue
-        alpha = round(255 * (disclaimer_opacity if name_track == DISCLAIMER_TRACK else settings.alpha))
+        alpha = round(255 * seg.style.alpha)
         fill = tuple(round(channel * 255) for channel in seg.style.color) + (alpha,)
         stroke = tuple(round(channel * 255) for channel in seg.border.color) + (alpha,) if seg.border else None
         stroke_width = max(1, round(seg.border.width * frame.width / 5400)) if seg.border else 0

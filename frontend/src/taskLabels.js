@@ -12,6 +12,7 @@ const TASK_LABELS = new Map([
   ['export', { queue: '导出剪映草稿', progress: '剪映草稿导出' }],
   ['whisper_transcribe', { queue: '语音转字幕', progress: '语音识别' }],
   ['whisper_calibrate', { queue: '字幕校准' }],
+  ['shot_subtitle_align', { queue: '分镜字幕校准', progress: '校准字幕', batch: '批量校准字幕' }],
   ['whisper_align_apply', { queue: '写入对齐音频字幕', progress: '分镜音频切分' }],
   ['audio_align_upload', { queue: '录音识别对齐', progress: '录音识别与分镜对齐' }],
   ['subtitle_match', { queue: '字幕匹配项目', progress: '分段匹配' }],
