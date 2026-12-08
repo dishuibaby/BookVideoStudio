@@ -229,6 +229,7 @@ async def lifespan(_app):
             bridge.logger.warning("Unable to queue material archive for project %s", pid)
 
     store.on_materials_saved = lambda pid: loop.call_soon_threadsafe(queue_archive, pid)
+    tasks.on_plan_change = lambda: loop.call_soon_threadsafe(project_queue.notify)
     queue_driver = None
     try:
         tasks.resume()
@@ -237,6 +238,7 @@ async def lifespan(_app):
         yield
     finally:
         store.on_materials_saved = None
+        tasks.on_plan_change = None
         if queue_driver is not None:
             queue_driver.cancel()
             await asyncio.gather(queue_driver, return_exceptions=True)

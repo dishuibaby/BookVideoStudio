@@ -1,5 +1,6 @@
 """Exercise mirror publication races and preflight/export parity using local assets."""
 
+import asyncio
 from concurrent.futures import ThreadPoolExecutor
 import json
 import os
@@ -9,6 +10,7 @@ import sys
 import tempfile
 import threading
 import time
+from types import SimpleNamespace
 from unittest.mock import patch
 import wave
 
@@ -22,6 +24,22 @@ sys.path.insert(0, str(workspace / "backend"))
 import server
 from app.core import Project, Shot
 from fastapi.testclient import TestClient
+from studio_project_queue import ProjectQueue
+
+
+async def check_queue_wakeup():
+    scanned = asyncio.Event()
+    tasks = SimpleNamespace(queue=SimpleNamespace(plans=lambda **_: scanned.set() or []))
+    driver = ProjectQueue(tasks, None, None)
+    task = asyncio.create_task(driver.run(lambda: False))
+    try:
+        await scanned.wait()
+        scanned.clear()
+        driver.notify()
+        await asyncio.wait_for(scanned.wait(), timeout=0.2)
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
 
 
 def check_mirrors():
@@ -187,6 +205,7 @@ def check_draft():
 
 
 if __name__ == "__main__":
+    asyncio.run(check_queue_wakeup())
     check_mirrors()
     check_draft()
     print("PASS: mirror saves keep the latest version without a database write lock; preflight agrees with actual export")

@@ -19,6 +19,11 @@ class ProjectQueue:
         self.inspect = inspect
         self.submit = submit
         self.limit = limit
+        self._wake = None
+
+    def notify(self):
+        if self._wake is not None:
+            self._wake.set()
 
     def create(self, project_id, mode, regenerate_stale, signature=None):
         if existing := self.tasks.queue.active_plan(project_id):
@@ -29,12 +34,14 @@ class ProjectQueue:
         if current["stale"] and not regenerate_stale:
             raise ValueError("请先确认重新生成过期素材，或在分镜中确认沿用")
         stamp = _stamp()
-        return self.tasks.queue.submit_plan({
+        plan = self.tasks.queue.submit_plan({
             "id": uuid4().hex, "project_id": project_id, "title": current["title"],
             "mode": mode, "signature": current["signature"], "prompts": current["prompts"],
             "jobs": {}, "history": [], "created": stamp, "updated": stamp,
             "status": "queued", "phase": "prepare", "message": "等待开始", "progress": current["progress"],
         })
+        self.notify()
+        return plan
 
     def control(self, plan, action, *, confirm_unknown=False, regenerate_stale=False):
         current = self._results(plan)
@@ -70,6 +77,8 @@ class ProjectQueue:
     def _set(self, plan, status, message):
         plan.update(status=status, message=message)
         self.tasks.queue.save_plan(plan)
+        if status != "running":
+            self.notify()
 
     def _results(self, plan):
         return {key: self.tasks.get(job["id"]) for key, job in plan["jobs"].items()}
@@ -154,7 +163,9 @@ class ProjectQueue:
         self._set(plan, "succeeded", "已完成")
 
     async def run(self, paused):
+        self._wake = asyncio.Event()
         while True:
+            self._wake.clear()
             if not paused():
                 eligible = [p for p in self.tasks.queue.plans(active=True) if p["status"] in {"queued", "running"}]
                 eligible.sort(key=lambda p: p["status"] != "running")
@@ -169,4 +180,8 @@ class ProjectQueue:
                         log.exception("Could not advance project %s", plan["id"])
                         detail = getattr(error, "detail", "") or str(error)
                         self._set(plan, "failed", detail or "项目处理失败")
-            await asyncio.sleep(.3)
+            try:
+                async with asyncio.timeout(.3):
+                    await self._wake.wait()
+            except TimeoutError:
+                pass

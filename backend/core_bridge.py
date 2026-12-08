@@ -951,6 +951,7 @@ class TaskManager:
         self._pending: dict[str, Callable[[], Awaitable[None]]] = {}
         self._tokens: dict[str, CancelToken] = {}
         self._durable_checks: dict[str, Callable[[], bool]] = {}
+        self.on_plan_change: Callable[[], None] | None = None
         self._suspended = False
         self._lock = threading.RLock()
         self._journal_summary_lock = threading.Lock()
@@ -1034,6 +1035,8 @@ class TaskManager:
             self._persist(record)
         except (OSError, ValueError, TypeError):
             logger.exception("Could not write task record %s", record["id"])
+        if self.on_plan_change and record.get("plan_owner") and record["status"] not in ACTIVE_TASK_STATUSES:
+            self.on_plan_change()
 
     def recover(self) -> None:
         for path in self._journal_dir.glob("*.json"):
