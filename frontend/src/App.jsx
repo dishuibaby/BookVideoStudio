@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   CheckCircle2,
@@ -30,10 +30,14 @@ import { formatQueueTaskTitle } from './taskLabels';
 import { ProjectQueueList } from './components/ProjectQueue';
 import { getTaskOutcome, isActiveTaskListStatus } from './taskStatus';
 import HomePage from './pages/HomePage';
-import StudioPage from './pages/StudioPage';
-import SubtitleToolPage from './pages/SubtitleToolPage';
-import SettingsPage from './pages/SettingsPage';
-import { ImageLabPage, AudioLabPage, PromptsPage, RecordsPage } from './pages/ExtraPages';
+
+const StudioPage = lazy(() => import('./pages/StudioPage'));
+const SubtitleToolPage = lazy(() => import('./pages/SubtitleToolPage'));
+const SettingsPage = lazy(() => import('./pages/SettingsPage'));
+const ImageLabPage = lazy(() => import('./pages/ExtraPages').then((pages) => ({ default: pages.ImageLabPage })));
+const AudioLabPage = lazy(() => import('./pages/ExtraPages').then((pages) => ({ default: pages.AudioLabPage })));
+const PromptsPage = lazy(() => import('./pages/ExtraPages').then((pages) => ({ default: pages.PromptsPage })));
+const RecordsPage = lazy(() => import('./pages/ExtraPages').then((pages) => ({ default: pages.RecordsPage })));
 
 const NAV_ITEMS = [
   { id: 'home', label: '首页', icon: Home },
@@ -869,6 +873,7 @@ export default function App() {
 
       {/* Main Content Area */}
       <main className="flex-1 overflow-y-auto p-4 md:p-5">
+        <Suspense fallback={<p className="py-12 text-center text-sm text-slate-500" role="status">正在加载页面…</p>}>
         {nav === 'home' ? (
           <HomePage
             projects={projectPage.projects}
@@ -971,6 +976,7 @@ export default function App() {
             notify={notify}
           />
         ) : null}
+        </Suspense>
       </main>
 
       <Toast toasts={toasts} onDismiss={dismissToast} />
