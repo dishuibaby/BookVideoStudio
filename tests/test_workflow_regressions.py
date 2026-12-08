@@ -3,6 +3,7 @@
 import json
 import asyncio
 import base64
+import hashlib
 import os
 import shutil
 import sys
@@ -66,6 +67,110 @@ with TestClient(server.app, base_url="http://127.0.0.1") as client:
     assert client.post("/api/session").status_code == 403
     assert client.post("/api/session", headers={"X-Studio-Client": "workbench", "Origin": "https://audit.example"}).status_code == 403
     client.post("/api/session", headers={"X-Studio-Client": "workbench"}).raise_for_status()
+    source_text = "第一段发生在1900年。第二段说的是同一个人。"
+    copy_text = "这是一份独立的口播稿。"
+    review_project = create(client, {"original_text": source_text, "working_text": copy_text})
+    review_pid = review_project["id"]
+    review_route = f"/api/projects/{review_pid}"
+    evidence_key = f"studio_wenpp_check:{review_pid}"
+    evidence = {
+        "status": "completed", "passed": True, "similarity": 5,
+        "source_sha256": hashlib.sha256(source_text.encode()).hexdigest(),
+        "copy_sha256": hashlib.sha256(copy_text.encode()).hexdigest(),
+    }
+    server.store.set_setting("copy_strict_wenpp_gate", True)
+    try:
+        server.store.set_setting(evidence_key, evidence)
+        confirmed = client.post(review_route + "/copy/confirm", json={"updated": review_project["updated"]})
+        unchanged = confirmed.raise_for_status().json()["project"]
+        for patch_data in ({"original_text": "已经换过原文"}, {"working_text": "已经换过口播稿"}):
+            changed = client.put(review_route, json={"updated": unchanged["updated"], **patch_data})
+            changed = changed.raise_for_status().json()["project"]
+            assert changed["wenpp_check"]["stale"] and not changed["copy_review"]
+            assert client.post(review_route + "/copy/confirm", json={"updated": changed["updated"]}).status_code == 409
+            assert client.post(review_route + "/split", json={"mode": "paragraph"}).status_code == 409
+            unchanged = client.put(review_route, json={
+                "updated": changed["updated"], "original_text": source_text, "working_text": copy_text
+            }).raise_for_status().json()["project"]
+        server.store.set_setting(evidence_key, {**evidence, "source_sha256": ""})
+        assert client.get(review_route).raise_for_status().json()["project"]["wenpp_check"]["stale"]
+        assert client.post(review_route + "/copy/confirm", json={"updated": unchanged["updated"]}).status_code == 409
+
+        def check_while_source_changes(_source, _copy, *, evidence_path):
+            editing = server.store.load(review_pid)
+            editing.original_text = "检测进行中换了原文"
+            server.store.save(editing)
+            return evidence
+
+        with patch.object(server.studio_wenpp, "run_wenpp_check", check_while_source_changes):
+            finished = result(client, client.post(review_route + "/copy/wenpp-check"))
+        assert finished["result"]["wenpp_check"]["stale"]
+        assert server.store.setting(evidence_key)["source_sha256"] == ""
+    finally:
+        server.store.set_setting("copy_strict_wenpp_gate", False)
+
+    for invalid in ({"shot_index": "abc"}, {"cue_index": 1.5}, {"cue_index": True},
+                    {"shot_index": -1}, {"shot_index": 1}, {"cue_index": 1}):
+        assert client.post(review_route + "/preview-frame", json=invalid).status_code == 400
+    assert client.post(review_route + "/preview-frame", json={"shot_index": "0"}).headers["content-type"] == "image/png"
+    print("PASS: WenPP binds both texts, and invalid media preview indices return 400")
+
+    copy_source = source_text * 12
+    guard = create(client, {"original_text": copy_source, "working_text": copy_source})
+    guard_route = f"/api/projects/{guard['id']}/copy"
+
+    async def fake_copy(api, *_):
+        api.llm_finish_reason = finish_reason
+        return model_output
+
+    with patch.object(server, "_get_project_llm_profile", return_value={}), \
+         patch.object(server, "_resolve_rewrite_round_profiles", return_value=[{}]), \
+         patch.object(server.API, "__init__", return_value=None), patch.object(server.API, "llm", fake_copy):
+        for action in ("clean", "targeted-revise"):
+            for finish_reason, model_output in (("stop", copy_source[:len(copy_source) // 2]), ("length", copy_source)):
+                rejected = result(client, client.post(f"{guard_route}/{action}"), status="failed")
+                assert not (rejected.get("result") or {}).get("copy_candidate")
+            finish_reason, model_output = "stop", copy_source
+            assert result(client, client.post(f"{guard_route}/{action}"))["result"]["copy_candidate"]["after"] == copy_source
+        model_output = copy_source[:len(copy_source) // 2].replace("1900", "1980", 1) + "\n\n" + copy_source[len(copy_source) // 2:]
+        formatted = client.post(guard_route + "/format-paragraphs", json={"save": True}).raise_for_status().json()
+        assert not formatted["used_ai"] and "1980" not in formatted["project"]["original_text"]
+        model_output = "第一段发生在1900年。\n\n第二段说的是同一个人。"
+        formatted = client.post(guard_route + "/format-paragraphs", json={
+            "text": "第一段发生在1900年第二段说的是同一个人"
+        }).raise_for_status().json()
+        assert formatted == {"text": model_output, "used_ai": True}
+        model_output = "本书售价20.26元。"
+        formatted = client.post(guard_route + "/format-paragraphs", json={"text": "本书售价2026元"}).raise_for_status().json()
+        assert not formatted["used_ai"] and "2026" in formatted["text"]
+    print("PASS: truncated copy is rejected and paragraph formatting preserves facts")
+
+    listing = create(client, {"working_text": copy_text, "shots": [{"text": copy_text}]})
+    listed_project = server.store.load(listing["id"])
+    fixtures = server.store.project_dir(listed_project)
+    asset = fixtures / "first-image.png"
+    asset.touch()
+    cover_path = fixtures / "cover" / "cover.png"
+    cover_path.parent.mkdir()
+    cover_path.touch()
+    listed_project.shots[0].image = str(asset)
+    server.store.save(listed_project)
+    server.store.set_setting("studio_cover:" + listed_project.id, {"first_frame": True})
+
+    def listed_row():
+        rows = client.get("/api/projects").raise_for_status().json()["projects"]
+        assert rows == sorted(rows, key=lambda row: row["updated"], reverse=True)
+        return next(row for row in rows if row["id"] == listed_project.id)
+
+    listed = listed_row()
+    assert listed["img_done"] == 1 and listed["audio_done"] == 0 and listed["shot_count"] == 1
+    assert listed["export_blockers"] == ["第 1 镜缺少配音、字幕"]
+    asset.rename(fixtures / "moved-image.png")
+    cover_path.rename(cover_path.with_name("moved-cover.png"))
+    listed = listed_row()
+    assert listed["img_done"] == 0
+    assert listed["export_blockers"] == ["第 1 镜缺少图片、配音、字幕", "选作首帧的封面已丢失，请重新选择或关闭首帧"]
+    print("PASS: project list keeps export preflight and rechecks moved files on refresh")
     assert client.get("/api/projects", headers={"Origin": "https://audit.example"}).status_code == 403
     assert client.get("/api/projects", headers={"Host": "audit.example"}).status_code == 403
     p = create(client, {"title": "Dimensions"})
@@ -822,8 +927,9 @@ with TestClient(server.app, base_url="http://127.0.0.1") as client:
 
     with patch.object(Secrets, "get", classmethod(lambda cls, *args: "offline-fixture")), \
          patch.object(server.API, "request", uncertain_transport):
-        result(client, client.post(uncertain_route + "/batch-images"), status="failed")
-        stopped = result(client, client.post(uncertain_route + "/prompts"), status="failed")
+        unknown = result(client, client.post(uncertain_route + "/batch-images"), status="review_required")
+        assert client.post(f"/api/tasks/{unknown['id']}/retry", json={}).status_code == 409
+        stopped = result(client, client.post(uncertain_route + "/prompts"), status="review_required")
         assert "提交结果不确定" in stopped["error"]
     assert uncertain_calls == ["chat/completions"]
     print("PASS: prompt batches checkpoint, both entry points resume, and an already recorded LLM response avoids a repeat request")

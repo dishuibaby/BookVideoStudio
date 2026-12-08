@@ -20,6 +20,7 @@ from contextlib import asynccontextmanager
 from collections import Counter
 from dataclasses import replace
 from difflib import SequenceMatcher
+from functools import cache, lru_cache
 from pathlib import Path
 from weakref import WeakKeyDictionary
 from typing import Any
@@ -130,6 +131,7 @@ from app.stepfun_compat import (
     title_response_format,
 )
 from app.storyboard_policy import (
+    content_char_count,
     first_sentence_end,
     long_shot_issues,
     normalize_long_shots,
@@ -528,6 +530,9 @@ def _project_payload(p: Project) -> dict[str, Any]:
                            and _is_selectable_bgm(path.resolve(), bgm_folder.resolve())]
     snap["copy_review"] = store.copy_review(p.id, _copy_text_for_review(p))
     snap["wenpp_check"] = _wenpp_state_for_project(p)
+    if (snap["copy_review"] and _copy_strict_wenpp_gate_enabled()
+            and not _wenpp_passed(snap["wenpp_check"])):
+        snap["copy_review"] = {}
     title_text = _video_title_text(p)
     snap["video_titles_stale"] = bool(title_text and (p.hook_title.strip() or p.person_name.strip())
                                       and p.title_source_hash != digest(title_text))
@@ -1008,23 +1013,62 @@ def api_media(request: Request, path: str = Query(..., description="Absolute loc
 # ─────────────────────────────────────────────────────────────────────────────
 
 
+def _project_list_snapshot(pid, serialized):
+    data = parse_project_snapshot(serialized)
+    summary = {key: data[key] for key in (
+        "title", "book_name", "category", "width", "height", "ratio", "updated", "source_url",
+    ) if key in data}
+    project = None
+    try:
+        # The list never mutates a decoded snapshot.
+        project = decode_project_snapshot(data, pid, copy_nested=False)
+        issues = tuple(project_issues(project))
+    except ProjectDataError as exc:
+        issues = (str(exc),)
+    except (TypeError, ValueError, AttributeError, KeyError):
+        issues = ("项目数据格式异常",)
+    return summary, project, issues
+
+
+_cached_project_list_snapshot = lru_cache(maxsize=512)(_project_list_snapshot)
+
+
 @app.get("/api/projects")
 def api_list_projects() -> dict[str, Any]:
     rows: list[dict[str, Any]] = []
+    cached_file_exists = cache(_file_exists)
+    model_input = cache(bridge.material_model_input)
+    cached_style_input = cache(bridge.material_style_input)
+
+    def file_exists(path):
+        return bool(path) and cached_file_exists(str(path))
+
+    def style_input(style_id):
+        lookup = cached_style_input if isinstance(style_id, str) else bridge.material_style_input
+        return lookup(style_id)
+
+    def material_inputs(project):
+        return bridge.material_inputs(project, model=model_input, style=style_input)
+
     for r in store.list_project_snapshots():
         data = {}
         shots = []
         try:
-            data = parse_project_snapshot(r["data"])
-            project = decode_project_snapshot(data, r["id"])
-            shots = project.shots
-            blockers = _draft_blockers(project)
+            serialized = r["data"]
+            # Cache only small snapshots and keep all settings and disk checks request-local.
+            read_snapshot = (_cached_project_list_snapshot
+                             if isinstance(serialized, str) and len(serialized) <= 32_768
+                             else _project_list_snapshot)
+            data, project, issues = read_snapshot(r["id"], serialized)
+            if project is not None:
+                shots = project.shots
+            blockers = list(issues) if issues else _draft_blockers(project, r["cover_json"], file_exists, material_inputs)
         except ProjectDataError as exc:
             blockers = [str(exc)]
         except (TypeError, ValueError, AttributeError, KeyError):
             blockers = ["项目数据格式异常"]
-        img_done = sum(1 for shot in shots if _file_exists(shot.image))
-        audio_done = sum(1 for shot in shots if _file_exists(shot.audio))
+        img_done = sum(1 for shot in shots if file_exists(shot.image))
+        audio_done = sum(1 for shot in shots if file_exists(shot.audio))
         w, h, invalid_canvas = _canvas_dimensions(data)
         ratio_val = str(data.get("ratio") or ("16:9" if w > h else "9:16"))
         title_val = str(data.get("title") or r["title"] or "未命名作品")
@@ -1055,10 +1099,10 @@ def api_list_projects() -> dict[str, Any]:
     return {"projects": rows}
 
 
-def _draft_bgm_issues(project: Project) -> tuple[bool, bool]:
+def _draft_bgm_issues(project: Project, *, file_exists=_file_exists) -> tuple[bool, bool]:
     custom = project.bgm_mode == "custom"
     music_enabled = project.bgm_mode == "auto_reference" or (custom and bool(project.bgm))
-    return custom and not _file_exists(project.bgm), music_enabled and project.bgm_volume == 0
+    return custom and not file_exists(project.bgm), music_enabled and project.bgm_volume == 0
 
 
 def _require_storyboard(project: Project, *, stale_message: str = "文案已修改，请先重新分镜") -> None:
@@ -1069,9 +1113,7 @@ def _require_storyboard(project: Project, *, stale_message: str = "文案已修�
         raise ValueError(stale_message)
 
 
-def _draft_blockers(project):
-    if issues := project_issues(project):
-        return issues
+def _draft_blockers(project, cover_json, file_exists, material_inputs):
     if not project.shots:
         return ["没有分镜"]
     blockers = []
@@ -1079,21 +1121,23 @@ def _draft_blockers(project):
         _require_storyboard(project, stale_message="文案已修改，请更新分镜")
     except ValueError as exc:
         blockers.append(str(exc))
-    if bridge.stale_materials(project):
+    if bridge.stale_materials(project, get_inputs=material_inputs):
         blockers.append("素材需要确认")
     for index, shot in enumerate(project.shots, start=1):
-        missing = [label for attr, label in (("image", "图片"), ("audio", "配音")) if not _file_exists(getattr(shot, attr))]
+        missing = [label for attr, label in (("image", "图片"), ("audio", "配音")) if not file_exists(getattr(shot, attr))]
         if not shot.subtitles:
             missing.append("字幕")
         if missing:
             blockers.append(f"第 {index} 镜缺少{'、'.join(missing)}")
-    missing_bgm, zero_gain = _draft_bgm_issues(project)
+    missing_bgm, zero_gain = _draft_bgm_issues(project, file_exists=file_exists)
     if missing_bgm:
         blockers.append("背景音乐文件丢失")
     if zero_gain:
         blockers.append("背景音乐增益为 0")
     try:
-        _selected_cover(project)
+        cover = json.loads(cover_json) if cover_json is not None else {}
+        if isinstance(cover, dict) and cover.get("first_frame"):
+            _selected_cover(project, _normalize_cover_state(project, cover))
     except ValueError as exc:
         blockers.append(str(exc))
     return blockers
@@ -1660,13 +1704,16 @@ LLM_ROLES = ("copy", "storyboard", "calibration")
 COPY_REWRITE_ROUND_ROLES = ("copy_rewrite_r1", "copy_rewrite_r2", "copy_rewrite_r3", "copy_rewrite_r4")
 
 
-def _wenpp_state_for_project(project: Project) -> dict[str, Any]:
-    saved = store.setting(f"studio_wenpp_check:{project.id}", {})
+def _wenpp_state_for_project(project: Project, saved=None) -> dict[str, Any]:
+    if saved is None:
+        saved = store.setting(f"studio_wenpp_check:{project.id}", {})
     if not isinstance(saved, dict) or not saved:
         return {}
+    source_text = project.original_text.strip()
     current_text = _copy_text_for_review(project)
-    current_sha = hashlib.sha256(current_text.encode("utf-8")).hexdigest() if current_text else ""
-    stale = bool(saved.get("copy_sha256") and current_sha and saved.get("copy_sha256") != current_sha)
+    stale = (not source_text or not current_text
+             or saved.get("source_sha256") != hashlib.sha256(source_text.encode("utf-8")).hexdigest()
+             or saved.get("copy_sha256") != hashlib.sha256(current_text.encode("utf-8")).hexdigest())
     ev_path = str(saved.get("evidence_path") or "")
     return {
         **saved,
@@ -1677,6 +1724,10 @@ def _wenpp_state_for_project(project: Project) -> dict[str, Any]:
 
 def _copy_strict_wenpp_gate_enabled() -> bool:
     return str(store.setting("copy_strict_wenpp_gate", "")).strip().lower() in ("1", "true", "yes", "on")
+
+
+def _wenpp_passed(report: dict[str, Any]) -> bool:
+    return report.get("status") == "completed" and report.get("stale") is False and report.get("passed") is True
 
 
 def _configured_copy_rewrite_rounds() -> int:
@@ -1749,6 +1800,10 @@ def _find_cover(history: list[dict[str, Any]], cover_id: Any) -> dict[str, Any] 
 
 def _cover_state(project):
     saved = store.setting("studio_cover:" + project.id, {})
+    return _normalize_cover_state(project, saved)
+
+
+def _normalize_cover_state(project, saved):
     state = {"history": [], "active": "", "first_frame": False}
     if isinstance(saved, dict):
         state.update(saved)
@@ -2022,15 +2077,27 @@ async def _format_text_paragraphs_ai(
         cfg = _get_project_llm_profile(proj, llm_model_spec)
         llm_api = API(store, cfg, token, lambda _m: None)
         out = (await _limited("text", llm_api.llm, PARAGRAPH_FORMAT_SYSTEM_PROMPT, raw, proj.id + "/paragraph")).strip()
-        clean_in = re.sub(r"\s+", "", raw)
-        clean_out = re.sub(r"\s+", "", out)
-        if out and clean_in and 0.85 <= len(clean_out) / len(clean_in) <= 1.25:
+        if out and _paragraph_content_preserved(raw, out):
             out_norm = "\n\n".join(p.strip() for p in re.split(r"\n\s*\n+", out.replace("\r\n", "\n")) if p.strip())
-            if "\n\n" in out_norm or len(clean_in) < 100:
+            if "\n\n" in out_norm or content_char_count(raw) < 100:
                 return out_norm, True
     except Exception:
         pass
     return _rule_format_paragraphs(raw), False
+
+
+def _paragraph_content_preserved(source: str, formatted: str) -> bool:
+    original = "".join(source.split())
+    position = 0
+    for char in "".join(formatted.split()):
+        if position < len(original) and char == original[position]:
+            position += 1
+        elif char not in "。！？!?，,." or (
+            0 < position < len(original)
+            and original[position - 1].isdigit() and original[position].isdigit()
+        ):
+            return False
+    return position == len(original)
 
 
 @app.post("/api/projects/{pid}/intake")
@@ -2304,6 +2371,13 @@ def _extract_raw_copy_text(raw: str) -> str:
     return re.sub(r"^(?:最终文案|改写后文案|正文)\s*[:：]\s*", "", result).strip()
 
 
+def _complete_copy_candidate(api, source: str, candidate: str, *, minimum_retained: float) -> None:
+    if getattr(api, "llm_finish_reason", None) in {"length", "max_tokens"}:
+        raise ValueError("模型输出达到长度上限，正文可能不完整，请重新生成")
+    if content_char_count(candidate) < content_char_count(source) * minimum_retained:
+        raise ValueError("模型返回的正文缩短过多，可能缺失内容，请重新生成")
+
+
 def _copy_numeric_changed(before: str, after: str) -> bool:
     return re.findall(r"\d+(?:\.\d+)?", before or "") != re.findall(r"\d+(?:\.\d+)?", after or "")
 
@@ -2356,6 +2430,7 @@ async def api_project_copy_clean(pid: str, payload: dict[str, Any] = Body(defaul
         cleaned = copy_pipeline.extract_clean_copy_text(raw)
         if not cleaned:
             raise ValueError("模型未返回整理后的有效正文")
+        _complete_copy_candidate(api, source_text, cleaned, minimum_retained=0.65)
         flags = _copy_review_flags(source_text, cleaned, proj.book_name, proj.person_name)
         update("对标稿整理完成，请核对后应用到左侧原文", stage=1, percent=100)
         return {
@@ -2652,6 +2727,7 @@ async def api_project_targeted_revise(pid: str, payload: dict[str, Any] = Body(d
         revised = copy_pipeline.extract_clean_copy_text(raw)
         if not revised:
             raise ValueError("定向降重未返回有效正文")
+        _complete_copy_candidate(api, current_text, revised, minimum_retained=0.8)
         flags = _copy_review_flags(current_text, revised, proj.book_name, proj.person_name)
         numeric_changed = _copy_numeric_changed(current_text, revised)
         overlap_report = copy_pipeline.analyze_copy_overlap(reference_source, revised, protected_terms=protected_terms)
@@ -2700,7 +2776,8 @@ async def api_project_wenpp_check(pid: str, payload: dict[str, Any] = Body(defau
             evidence_path=evidence_path,
         )
         token.check()
-        if result.get("status") == "completed":
+        state = _wenpp_state_for_project(_load_project_or_404(pid), result)
+        if result.get("status") == "completed" and not state.get("stale"):
             store.set_setting(f"studio_wenpp_check:{proj.id}", result)
             if result.get("passed"):
                 update(f"文PP实测通过：相似度 {result.get('similarity')}%", stage=1, percent=100)
@@ -2708,13 +2785,7 @@ async def api_project_wenpp_check(pid: str, payload: dict[str, Any] = Body(defau
                 update(f"文PP实测未达标：相似度 {result.get('similarity')}%（需严格 <10%）", stage=1, percent=100)
         else:
             update(result.get("message") or "文PP检测未完成", stage=1, percent=100)
-        return {
-            "wenpp_check": {
-                **result,
-                "stale": False,
-                "evidence_url": _media_url_for(str(result.get("evidence_path") or "")) if result.get("evidence_path") else "",
-            }
-        }
+        return {"wenpp_check": state}
 
     rec = tasks.submit("wenpp_check", work, project_id=pid, initial_message="正在运行文PP全文检测…")
     return _task_submission(rec)
@@ -2840,7 +2911,7 @@ def api_confirm_copy(pid: str, payload: dict[str, Any] = Body(...)):
         raise HTTPException(status_code=400, detail="相似度须为 0 至 100 的百分数")
     wenpp = _wenpp_state_for_project(project)
     if _copy_strict_wenpp_gate_enabled():
-        if not wenpp or wenpp.get("stale") or wenpp.get("passed") is not True:
+        if not _wenpp_passed(wenpp):
             raise HTTPException(status_code=409, detail="已开启文PP <10% 强门禁：请先对当前口播稿完成文PP检测并达到 <10%")
     if similarity is None and wenpp and not wenpp.get("stale") and wenpp.get("similarity") is not None:
         similarity = wenpp.get("similarity")
@@ -2864,9 +2935,9 @@ async def api_project_split(pid: str, payload: dict[str, Any] = Body(default_fac
     requested = _copy_text_for_review(initial, payload.get("text"))
     if requested and not store.copy_review(pid, requested):
         raise HTTPException(status_code=409, detail="请先确认当前口播稿，再开始拆分分镜")
-    if _copy_strict_wenpp_gate_enabled():
+    if strict_wenpp := _copy_strict_wenpp_gate_enabled():
         wenpp = _wenpp_state_for_project(initial)
-        if not wenpp or wenpp.get("stale") or wenpp.get("passed") is not True:
+        if requested != initial_text or not _wenpp_passed(wenpp):
             raise HTTPException(status_code=409, detail="已开启文PP <10% 强门禁：当前口播稿需先通过文PP检测（相似度 <10%）才能拆镜")
 
     async def work(token, update):
@@ -2875,6 +2946,8 @@ async def api_project_split(pid: str, payload: dict[str, Any] = Body(default_fac
         text = _copy_text_for_review(proj, payload.get("text"))
         if _copy_text_for_review(proj) != initial_text or not store.copy_review(pid, text):
             raise ValueError("口播稿已修改，请确认后重新提交拆分")
+        if strict_wenpp and not _wenpp_passed(_wenpp_state_for_project(proj)):
+            raise ValueError("原文或口播稿已修改，请重新检测后再拆分")
         if not text:
             raise ValueError("请先输入文案后再分镜")
         proj.working_text = text
@@ -4095,6 +4168,17 @@ async def api_project_tts(pid: str, payload: dict[str, Any] = Body(default_facto
 @app.post("/api/projects/{pid}/preview-frame")
 def api_preview_frame(pid: str, payload: dict[str, Any] = Body(default_factory=dict)) -> Response:
     p = copy.deepcopy(_load_project_or_404(pid))
+    indices = []
+    for field in ("shot_index", "cue_index"):
+        raw_index = payload.get(field)
+        if raw_index is None or raw_index == "":
+            raw_index = 0
+        if not re.fullmatch(r"[0-9]{1,10}", str(raw_index)):
+            raise HTTPException(status_code=400, detail=f"{field} 必须是非负整数")
+        indices.append(int(raw_index))
+    shot_idx, cue_idx = indices
+    if shot_idx >= max(1, len(p.shots)):
+        raise HTTPException(status_code=400, detail="预览镜头超出范围")
     # Apply temporary preview overrides if passed from frontend so live preview reacts immediately
     for fld in (
         "subtitle_preset",
@@ -4123,8 +4207,6 @@ def api_preview_frame(pid: str, payload: dict[str, Any] = Body(default_factory=d
     ):
         if fld in payload and payload[fld] is not None:
             setattr(p, fld, payload[fld])
-    shot_idx = int(payload.get("shot_index") or 0)
-    cue_idx = int(payload.get("cue_index") or 0)
     w, h = int(p.width or 1080), int(p.height or 1920)
     factor = 640 / max(w, h)
     canvas = (max(1, round(w * factor)), max(1, round(h * factor)))
@@ -4140,14 +4222,16 @@ def api_preview_frame(pid: str, payload: dict[str, Any] = Body(default_factory=d
         else:
             frame = Image.new("RGB", canvas, "#141821")
         laid_out = layout_subtitles(p, shot.subtitles) if shot.subtitles else []
-        if laid_out and 0 <= cue_idx < len(laid_out):
+        if cue_idx >= max(1, len(laid_out)):
+            raise HTTPException(status_code=400, detail="预览字幕超出范围")
+        if laid_out:
             caption = laid_out[cue_idx]["text"]
             frame_us += laid_out[cue_idx]["start_us"]
-        elif laid_out:
-            caption = laid_out[0]["text"]
         else:
             caption = (shot.text or "").strip()[: max(4, p.subtitle_max_chars)]
     else:
+        if cue_idx:
+            raise HTTPException(status_code=400, detail="预览字幕超出范围")
         frame = Image.new("RGB", canvas, "#141821")
         caption = "字幕效果预览示例"
 

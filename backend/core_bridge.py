@@ -202,7 +202,12 @@ class StudioStore(Store):
 
     def list_project_snapshots(self) -> list[dict[str, Any]]:
         with self.connect() as connection:
-            rows = connection.execute("SELECT id, title, updated, data FROM projects ORDER BY updated DESC")
+            rows = connection.execute("""
+                SELECT p.id, p.title, p.updated, p.data, cover.value AS cover_json
+                FROM projects AS p
+                LEFT JOIN settings AS cover ON cover.key = 'studio_cover:' || p.id
+                ORDER BY p.updated DESC
+            """)
             return [dict(row) for row in rows]
 
     def recent_attempts(self, cutoff: str, *, limit: int) -> list[dict[str, Any]]:
@@ -682,21 +687,27 @@ def get_tts_profile(project: Project | None = None) -> dict[str, Any]:
     return resolve_model("tts", str(project.tts_profile_id or "") if project else "")
 
 
-def material_inputs(project):
-    def model(resolve):
-        try:
-            config = resolve(project)
-            return [config.get(key, "") for key in ("id", "model", "provider", "base_url", "quality")]
-        except ValueError:
-            return []
+def material_model_input(kind, spec):
+    try:
+        config = resolve_model(kind, spec)
+        return [config.get(key, "") for key in ("id", "model", "provider", "base_url", "quality")]
+    except ValueError:
+        return []
+
+
+def material_style_input(style_id):
     styles = store.setting("custom_styles", []) or []
     try:
-        style = PromptLibrary.style(prompts, project.style_id, styles if isinstance(styles, list) else [])
+        return PromptLibrary.style(prompts, style_id, styles if isinstance(styles, list) else [])
     except ValueError:
-        style = {}
+        return {}
+
+
+def material_inputs(project, *, model=material_model_input, style=material_style_input):
     return {
-        "image": [project.style_id, style, project.ratio, project.resolution, model(get_image_profile)],
-        "audio": [project.voice_id, project.speed, model(get_tts_profile)],
+        "image": [project.style_id, style(project.style_id), project.ratio, project.resolution,
+                  model("image", str(project.image_profile_id or ""))],
+        "audio": [project.voice_id, project.speed, model("tts", str(project.tts_profile_id or ""))],
     }
 
 
@@ -741,16 +752,18 @@ def remember_material_inputs(project):
                 entry["studio_input_hash"] = input_fingerprint(shot, kind, current_inputs)
 
 
-def stale_materials(project):
-    if not any(shot.image or shot.audio for shot in project.shots):
-        return {}
-    inputs = material_inputs(project)
+def stale_materials(project, *, get_inputs=material_inputs):
+    inputs = None
     stale = {}
     for shot in project.shots:
         for kind in ("image", "audio"):
-            entry = material_entry(shot, kind)
-            if not getattr(shot, kind) or not entry or not entry.get("studio_input_hash"):
+            if not getattr(shot, kind):
                 continue
+            entry = material_entry(shot, kind)
+            if not entry or not entry.get("studio_input_hash"):
+                continue
+            if inputs is None:
+                inputs = get_inputs(project)
             current = input_fingerprint(shot, kind, inputs)
             known = (entry["studio_input_hash"], entry.get("studio_accepted_hash"))
             if current in known:
