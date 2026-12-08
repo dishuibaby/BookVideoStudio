@@ -1,5 +1,6 @@
 """Offline regression for directory migration and automatic material archives."""
 import json
+import errno
 import os
 import sqlite3
 import sys
@@ -18,6 +19,8 @@ import server
 from fastapi.testclient import TestClient
 from PIL import Image
 from studio_storage import schedule_migration, startup_data_directory, storage_status
+import studio_archive
+import studio_storage
 
 
 def until(condition):
@@ -100,6 +103,58 @@ assert startup_data_directory(config, source) == dest
 assert storage_status(config, dest)["error"]
 assert (failed_dest / "existing.txt").read_text() == "retain"
 print("PASS: copied SQLite WAL, rebased asset references, retained original data and rejected conflicting destinations")
+
+# Inject an unavailable device after copying has started. Reboot must still select the prior library.
+interrupted = fixture / "unplugged-migration-target"
+schedule_migration(config, dest, str(interrupted))
+
+
+def interrupted_copy(src, target, **kwargs):
+    assert Path(src) == dest and Path(target) == interrupted and kwargs["dirs_exist_ok"]
+    (interrupted / "partial.wav").write_bytes(b"partial transfer")
+    raise OSError(errno.ENODEV, "fixture: destination device disconnected")
+
+
+with patch.object(studio_storage.shutil, "copytree", side_effect=interrupted_copy):
+    assert startup_data_directory(config, source) == dest
+assert startup_data_directory(config, source) == dest
+assert storage_status(config, dest)["error"] and not storage_status(config, dest)["pending"]
+assert not (interrupted / "state.sqlite3").exists()
+assert Path(relocated.load(project.id).shots[0].audio).read_bytes() == audio.read_bytes()
+retry = fixture / "reconnected-migration-target"
+schedule_migration(config, dest, str(retry))
+assert startup_data_directory(config, source) == retry
+assert Path(server.bridge.StudioStore(retry).load(project.id).shots[0].audio).read_bytes() == audio.read_bytes()
+
+# An interrupted archive never publishes its staged files or overwrites a completed package.
+external_archive = fixture / "external-archive"
+prior = studio_archive.archive_shots(external_archive, project, lambda: None)
+prior_audio = (prior / "001-audio.wav").read_bytes()
+original_copy2 = studio_archive.shutil.copy2
+project.shots[0].audio = str(reference.with_suffix(".wav"))
+Path(project.shots[0].audio).write_bytes(prior_audio + b"\x00\x00")
+
+
+def unplug_archive(src, target):
+    if Path(src).suffix == ".wav":
+        Path(target).write_bytes(b"partial")
+        raise OSError(errno.ENODEV, "fixture: archive device disconnected")
+    return original_copy2(src, target)
+
+
+with patch.object(studio_archive.shutil, "copy2", side_effect=unplug_archive):
+    try:
+        studio_archive.archive_shots(external_archive, project, lambda: None)
+    except OSError as exc:
+        assert exc.errno == errno.ENODEV
+    else:
+        raise AssertionError("archive reported success after device failure")
+assert list(external_archive.iterdir()) == [prior]
+assert (prior / "001-audio.wav").read_bytes() == prior_audio
+recovered = studio_archive.archive_shots(external_archive, project, lambda: None)
+assert recovered != prior and (recovered / "001-audio.wav").read_bytes() == prior_audio + b"\x00\x00"
+project.shots[0].audio = str(audio)
+print("PASS: interrupted migration stays on the original library and interrupted archive can be retried")
 
 route = f"/api/projects/{project.id}"
 with TestClient(server.app, base_url="http://127.0.0.1") as client:

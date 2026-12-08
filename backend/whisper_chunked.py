@@ -7,6 +7,7 @@ import tempfile
 from pathlib import Path
 from typing import Any, Callable
 
+from app.jobs import Cancelled
 from app.media import audio_duration, executable, process
 from app.whisper_asr import (
     DEFAULT_WHISPER_MODEL,
@@ -62,13 +63,13 @@ def _detect_silence_midpoints(wav_path: Path) -> list[float]:
 
 def _plan_chunk_boundaries(total_sec: float, silences: list[float], target_sec: float = CHUNK_TARGET_SEC) -> list[tuple[float, float]]:
     """Plan non-overlapping [start_s, end_s] chunks preferring silence midpoints near target_sec."""
-    if total_sec <= target_sec + 30.0:
+    if total_sec <= target_sec:
         return [(0.0, total_sec)]
     chunks: list[tuple[float, float]] = []
     cursor = 0.0
     while cursor < total_sec - 0.1:
         remaining = total_sec - cursor
-        if remaining <= target_sec + 35.0:
+        if cursor and remaining <= target_sec + 35.0:
             chunks.append((cursor, total_sec))
             break
         ideal = cursor + target_sec
@@ -79,6 +80,14 @@ def _plan_chunk_boundaries(total_sec: float, silences: list[float], target_sec: 
         chunks.append((cursor, cut))
         cursor = cut
     return chunks
+
+
+def _offset_cues(cues, field, offset_us, end_us, minimum_us):
+    for cue in cues:
+        start = max(offset_us, int(cue["start_us"]) + offset_us)
+        end = min(end_us, max(start + minimum_us, int(cue["end_us"]) + offset_us))
+        if end > start:
+            yield {field: cue[field], "start_us": start, "end_us": end}
 
 
 def _slice_wav_chunk(src_wav: Path, start_s: float, dur_s: float, out_wav: Path) -> int:
@@ -167,8 +176,9 @@ async def transcribe_local_whisper_chunked(
             if token:
                 token.check()
             chunk_wav = td_path / f"chunk_{idx:03d}.wav"
-            await asyncio.to_thread(_slice_wav_chunk, full_wav, start_s, end_s - start_s, chunk_wav)
+            duration_us = await asyncio.to_thread(_slice_wav_chunk, full_wav, start_s, end_s - start_s, chunk_wav)
             offset_us = round(start_s * 1_000_000)
+            chunk_end_us = min(total_dur_us, round(end_s * 1_000_000), offset_us + duration_us)
             pct = 18 + round((idx / max(1, total_chunks)) * 64)
             _emit(
                 1,
@@ -179,6 +189,8 @@ async def transcribe_local_whisper_chunked(
             chunk_res = None
             last_err: Exception | None = None
             for attempt in range(2):
+                if token:
+                    token.check()
                 try:
                     chunk_res = await transcribe_local_whisper(
                         chunk_wav,
@@ -188,6 +200,8 @@ async def transcribe_local_whisper_chunked(
                         token=token,
                     )
                     break
+                except Cancelled:
+                    raise
                 except ValueError as ve:
                     # Pure silence chunk returns "未识别出有效语音内容" -> skip gracefully
                     if "未识别出有效语音内容" in str(ve):
@@ -206,14 +220,8 @@ async def transcribe_local_whisper_chunked(
             c_text = str(chunk_res.get("text") or "").strip()
             if c_text:
                 merged_texts.append(c_text)
-            for w in chunk_res.get("words") or []:
-                st = max(0, int(w["start_us"]) + offset_us)
-                ed = max(st + 20_000, int(w["end_us"]) + offset_us)
-                merged_words.append({"word": w["word"], "start_us": st, "end_us": ed})
-            for seg in chunk_res.get("segments") or []:
-                st = max(0, int(seg["start_us"]) + offset_us)
-                ed = max(st + 40_000, int(seg["end_us"]) + offset_us)
-                merged_segments.append({"text": seg["text"], "start_us": st, "end_us": ed})
+            merged_words.extend(_offset_cues(chunk_res.get("words") or (), "word", offset_us, chunk_end_us, 20_000))
+            merged_segments.extend(_offset_cues(chunk_res.get("segments") or (), "text", offset_us, chunk_end_us, 40_000))
 
         full_text = "\n\n".join(merged_texts).strip()
         if not full_text:
