@@ -47,7 +47,7 @@ def setup_paths() -> None:
 setup_paths()
 
 from app.core import Project, Secrets, Store, atomic_json, digest, now, uid  # noqa: E402
-from app.jobs import Cancelled  # noqa: E402
+from app.jobs import Cancelled, CancelToken as BaseCancelToken  # noqa: E402
 from app.prompts import PromptLibrary  # noqa: E402
 from app.providers import (  # noqa: E402
     DEFAULT_PROFILES,
@@ -931,16 +931,7 @@ def sanitize_profile_for_client(profile: dict[str, Any]) -> dict[str, Any]:
     return item
 
 
-class CancelToken:
-    """Cancellation token matching app/jobs.py semantics."""
-
-    def __init__(self) -> None:
-        self.event = threading.Event()
-
-    def check(self) -> None:
-        if self.event.is_set():
-            raise Cancelled("已停止当前任务")
-
+class CancelToken(BaseCancelToken):
     def cancel(self) -> None:
         self.event.set()
 
@@ -962,6 +953,8 @@ class TaskManager:
         self._durable_checks: dict[str, Callable[[], bool]] = {}
         self._suspended = False
         self._lock = threading.RLock()
+        self._journal_summary_lock = threading.Lock()
+        self._journal_summaries = {}
 
     @property
     def queue(self) -> QueueStore:
@@ -1398,13 +1391,45 @@ class TaskManager:
         text = str(text or "").strip()
         return {"kind": "text", "text": text} if text else None
 
+    def _historical_cache_hits(self, active_ids):
+        summaries = {}
+        with self._journal_summary_lock:
+            try:
+                with os.scandir(self._journal_dir) as entries:
+                    for entry in entries:
+                        if not entry.name.endswith(".json"):
+                            continue
+                        task_id = entry.name[:-5]
+                        if task_id in active_ids:
+                            continue
+                        try:
+                            stat = entry.stat()
+                        except OSError:
+                            continue
+                        version = (stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+                        saved = self._journal_summaries.get(task_id)
+                        if saved is not None and saved[0] == version:
+                            summaries[task_id] = saved
+                            continue
+                        record = self._read_record(task_id) or {}
+                        hits = record.get("cache_hits")
+                        summaries[task_id] = (
+                            version,
+                            {"id": task_id, "project_id": record.get("project_id"), "cache_hits": hits}
+                            if isinstance(hits, list) and hits else None,
+                        )
+            except FileNotFoundError:
+                pass
+            self._journal_summaries = summaries
+        return (entry[1] for entry in summaries.values())
+
     def cache_hits_since(self, cutoff: str) -> Iterator[tuple[str, str | None, int, dict[str, Any]]]:
         with self._lock:
             live = {
                 tid: {"id": tid, "project_id": task["project_id"], "cache_hits": copy.deepcopy(task.get("cache_hits"))}
                 for tid, task in self._tasks.items()
             }
-        historical = (self._read_record(path.stem) for path in self._journal_dir.glob("*.json") if path.stem not in live)
+        historical = self._historical_cache_hits(live)
         for task in chain(live.values(), historical):
             if task is None or not isinstance(hits := task.get("cache_hits"), list):
                 continue

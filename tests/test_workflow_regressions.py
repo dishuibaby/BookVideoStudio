@@ -60,6 +60,30 @@ def create(client, data):
     return client.post("/api/projects", json=data).raise_for_status().json()["project"]
 
 
+def check_historical_records():
+    journal = root / "records-fixture"
+    journal.mkdir()
+    manager = server.bridge.TaskManager(journal)
+    tid = "a" * 32
+    stamp = server.now()
+    record = {"id": tid, "project_id": "fixture-project", "created": stamp,
+              "cache_hits": [{"created": stamp, "model": "fixture"}]}
+    receipt = journal / f"{tid}.json"
+    server.atomic_json(receipt, record)
+    with patch.object(manager, "_read_record", wraps=manager._read_record) as read:
+        first = list(manager.cache_hits_since(""))
+        assert list(manager.cache_hits_since("")) == first and read.call_count == 1
+        record["cache_hits"][0]["model"] = "updated fixture"
+        server.atomic_json(receipt, record)
+        after = list(manager.cache_hits_since(""))
+        assert read.call_count == 2
+        assert after[0][0] == tid and after[0][3]["model"] == "updated fixture"
+        assert not list(manager.cache_hits_since("9999"))
+
+
+check_historical_records()
+
+
 with TestClient(server.app, base_url="http://127.0.0.1") as client:
     # Readiness and caller boundary.
     assert client.get("/api/health").status_code == 200
