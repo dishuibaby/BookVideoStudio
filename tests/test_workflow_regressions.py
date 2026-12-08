@@ -430,8 +430,10 @@ with TestClient(server.app, base_url="http://127.0.0.1") as client:
     segments = next(track["segments"] for track in content["tracks"] if track["name"] == "画面")
     assert len(segments) == 2 and segments[0]["target_timerange"] == {"start": 0, "duration": round(1e6 / opener["fps"])}
     assert content["duration"] == true_duration
-    titled = client.post(route + "/preview-frame", json={"title_template_version": 1, "hook_title_enabled": True, "hook_title": "字幕标题实测"})
-    untitled = client.post(route + "/preview-frame", json={"title_template_version": 1, "hook_title_enabled": False})
+    with patch.object(server, "compose_frame", wraps=server.compose_frame) as compose:
+        titled = client.post(route + "/preview-frame", json={"title_template_version": 1, "hook_title_enabled": True, "hook_title": "字幕标题实测"})
+        untitled = client.post(route + "/preview-frame", json={"title_template_version": 1, "hook_title_enabled": False})
+        assert compose.call_count == 1
     assert titled.status_code == untitled.status_code == 200 and titled.content != untitled.content
     print("PASS: optional first frame with preserved audio duration, shared title preview")
 

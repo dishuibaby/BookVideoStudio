@@ -15,9 +15,10 @@ import secrets
 import shutil
 import sqlite3
 import tempfile
+import threading
 import time
 from contextlib import asynccontextmanager
-from collections import Counter
+from collections import Counter, OrderedDict
 from dataclasses import replace
 from difflib import SequenceMatcher
 from functools import cache, lru_cache
@@ -360,9 +361,9 @@ def _task_submission(record: dict[str, Any]) -> dict[str, Any]:
     return {"task_id": record["id"], "status": record["status"], "task": record}
 
 
-def _load_project_or_404(pid: str) -> Project:
+def _load_project_or_404(pid: str, *, track_changes=True) -> Project:
     try:
-        return store.load(pid)
+        return store.load(pid) if track_changes else store.load(pid, track_changes=False)
     except ProjectDataError:
         raise
     except ValueError as exc:
@@ -508,29 +509,41 @@ def _validated_disclaimer_opacity(value):
 
 
 def _project_payload(p: Project) -> dict[str, Any]:
+    metadata_keys = (
+        "studio_cover", "studio_disclaimer_opacity", "studio_bgm_playlist", "studio_visual_assets",
+        "studio_cover_draft", "studio_wenpp_check", "project_llm", "studio_llm_models",
+        "studio_archive_root", "studio_archive_path",
+    )
+    metadata = store.read_settings(
+        *(f"{key}:{p.id}" for key in metadata_keys), store.copy_review_key(p.id), "copy_strict_wenpp_gate",
+    )
+
+    def setting(key, default):
+        return metadata.get(f"{key}:{p.id}", default)
+
     snap = p.snapshot()
     if store.project_mirror_pending(p.id):
         snap["mirror_sync_pending"] = True
     cover_file = store.root / "projects" / p.id / "cover" / "cover.png"
-    cover_state = _cover_state(p)
+    cover_state = _normalize_cover_state(p, setting("studio_cover", {}))
     active_cover = _find_cover(cover_state["history"], cover_state["active"])
     snap["cover_image"] = active_cover["path"] if active_cover else str(cover_file) if cover_file.is_file() else ""
     snap["cover_url"] = _media_url_for(snap["cover_image"])
-    snap["disclaimer_opacity"] = _disclaimer_opacity(p)
-    snap["bgm_playlist"] = _music_playlist(p)
-    snap["visual_assets"] = store.setting("studio_visual_assets:" + p.id, {})
+    snap["disclaimer_opacity"] = setting("studio_disclaimer_opacity", DEFAULT_DISCLAIMER_OPACITY)
+    snap["bgm_playlist"] = setting("studio_bgm_playlist", [])
+    snap["visual_assets"] = setting("studio_visual_assets", {})
     snap["cover_history"] = cover_state["history"]
     snap["cover_id"] = active_cover["id"] if active_cover else ""
     snap["cover_config"] = active_cover.get("config", {}) if active_cover else {}
-    snap["cover_draft"] = store.setting("studio_cover_draft:" + p.id, {})
+    snap["cover_draft"] = setting("studio_cover_draft", {})
     snap["cover_first_frame"] = bool(cover_state.get("first_frame"))
     bgm_folder = store.root / "projects" / p.id / "bgm"
     snap["bgm_options"] = [{"path": str(path), "name": path.name.partition("-")[2] or path.name}
                            for path in bgm_folder.glob("*") if path.is_file() and path.suffix.lower() in BGM_EXTENSIONS
                            and _is_selectable_bgm(path.resolve(), bgm_folder.resolve())]
-    snap["copy_review"] = store.copy_review(p.id, _copy_text_for_review(p))
-    snap["wenpp_check"] = _wenpp_state_for_project(p)
-    if (snap["copy_review"] and _copy_strict_wenpp_gate_enabled()
+    snap["copy_review"] = store.copy_review(p.id, _copy_text_for_review(p), settings=metadata)
+    snap["wenpp_check"] = _wenpp_state_for_project(p, setting("studio_wenpp_check", {}) or {})
+    if (snap["copy_review"] and _copy_strict_wenpp_gate_enabled(metadata)
             and not _wenpp_passed(snap["wenpp_check"])):
         snap["copy_review"] = {}
     title_text = _video_title_text(p)
@@ -545,11 +558,10 @@ def _project_payload(p: Project) -> dict[str, Any]:
     if issues:
         snap["data_warning"] = "；".join(issues)
         snap["structure_repair_required"] = bool(getattr(p, "_structure_warnings", []))
-    snap["llm_profile_id"] = store.project_llm_spec(p.id)
-    snap["llm_profile_id"] = store.setting("project_llm:" + p.id, "")
-    snap["llm_models"] = _project_llm_models(p)
-    snap["archive_root"] = store.setting("studio_archive_root:" + p.id, "")
-    snap["archive_path"] = store.setting("studio_archive_path:" + p.id, "")
+    snap["llm_profile_id"] = setting("project_llm", "")
+    snap["llm_models"] = setting("studio_llm_models", {})
+    snap["archive_root"] = setting("studio_archive_root", "")
+    snap["archive_path"] = setting("studio_archive_path", "")
     for item in reversed(p.exports or []):
         saved_path = item.get("path") if isinstance(item, dict) else ""
         if isinstance(saved_path, str) and saved_path and Path(saved_path).is_absolute():
@@ -926,9 +938,9 @@ def _all_pyjy_animation_catalog() -> dict[str, list[dict[str, str]]]:
     return catalog
 
 
-def _visible_jianying_options() -> dict[str, list[str]]:
+def _visible_jianying_options(settings=None) -> dict[str, list[str]]:
     catalog = _all_pyjy_animation_catalog()
-    saved = store.setting("visible_jianying_options", None)
+    saved = store.setting("visible_jianying_options", None) if settings is None else settings.get("visible_jianying_options")
     defaults = {
         "group_animations": list(DEFAULT_ANIMATIONS.keys()),
         "text_intros": [],
@@ -953,9 +965,10 @@ def _visible_jianying_options() -> dict[str, list[str]]:
     return result
 
 
-def _jianying_options() -> dict[str, list[dict[str, str]]]:
+def _jianying_options(visible=None) -> dict[str, list[dict[str, str]]]:
     catalog = _all_pyjy_animation_catalog()
-    visible = _visible_jianying_options()
+    if visible is None:
+        visible = _visible_jianying_options()
     vis_sets = {k: set(v) for k, v in visible.items()}
     return {
         "subtitle_fonts": [{"label": lbl, "value": val} for lbl, val in SUBTITLE_FONT_OPTIONS],
@@ -1470,7 +1483,7 @@ def api_create_project(payload: dict[str, Any] = Body(default_factory=dict)) -> 
 
 @app.get("/api/projects/{pid}")
 def api_get_project(pid: str) -> dict[str, Any]:
-    p = _load_project_or_404(pid)
+    p = _load_project_or_404(pid, track_changes=False)
     return {"project": _project_payload(p)}
 
 
@@ -1742,16 +1755,18 @@ def _wenpp_state_for_project(project: Project, saved=None) -> dict[str, Any]:
     }
 
 
-def _copy_strict_wenpp_gate_enabled() -> bool:
-    return str(store.setting("copy_strict_wenpp_gate", "")).strip().lower() in ("1", "true", "yes", "on")
+def _copy_strict_wenpp_gate_enabled(settings=None) -> bool:
+    value = store.setting("copy_strict_wenpp_gate", "") if settings is None else settings.get("copy_strict_wenpp_gate", "")
+    return str(value).strip().lower() in ("1", "true", "yes", "on")
 
 
 def _wenpp_passed(report: dict[str, Any]) -> bool:
     return report.get("status") == "completed" and report.get("stale") is False and report.get("passed") is True
 
 
-def _configured_copy_rewrite_rounds() -> int:
-    raw = str(store.setting("copy_rewrite_rounds", "3") or "3").strip()
+def _configured_copy_rewrite_rounds(settings=None) -> int:
+    saved = store.setting("copy_rewrite_rounds", "3") if settings is None else settings.get("copy_rewrite_rounds", "3")
+    raw = str(saved or "3").strip()
     return 4 if raw == "4" else 3
 
 
@@ -3244,8 +3259,10 @@ def _requested_concurrency(payload):
     return MAX_GENERATION_CONCURRENCY
 
 
-def _generation_limit(kind):
-    return int(store.setting(f"{kind}_concurrency", GENERATION_DEFAULTS[kind]))
+def _generation_limit(kind, settings=None):
+    key = f"{kind}_concurrency"
+    default = GENERATION_DEFAULTS[kind]
+    return int(store.setting(key, default) if settings is None else settings.get(key, default))
 
 
 async def _limited(kind, call, *args, **kwargs):
@@ -4185,9 +4202,38 @@ async def api_project_tts(pid: str, payload: dict[str, Any] = Body(default_facto
     return _task_submission(rec)
 
 
+_PREVIEW_BACKGROUNDS = OrderedDict()
+_PREVIEW_BACKGROUNDS_LOCK = threading.Lock()
+
+
+def _preview_background(project, shot_index, canvas):
+    from PIL import Image
+
+    shot = project.shots[shot_index]
+    path = Path(shot.image)
+    info = path.stat()
+    key = (
+        path, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns, canvas, shot_index, len(project.shots),
+        digest([shot.crop, shot.fit, shot.scale, shot.x, shot.y, shot.motion, shot.duration_us,
+                shot.dynamics_override, project.dynamics_template]),
+    )
+    with _PREVIEW_BACKGROUNDS_LOCK:
+        pixels = _PREVIEW_BACKGROUNDS.get(key)
+        if pixels is not None:
+            _PREVIEW_BACKGROUNDS.move_to_end(key)
+    if pixels is not None:
+        return Image.frombytes("RGB", canvas, pixels)
+    frame = compose_frame(shot, canvas, 0.0, project, shot_index)
+    with _PREVIEW_BACKGROUNDS_LOCK:
+        _PREVIEW_BACKGROUNDS[key] = frame.tobytes()
+        if len(_PREVIEW_BACKGROUNDS) > 16:
+            _PREVIEW_BACKGROUNDS.popitem(last=False)
+    return frame
+
+
 @app.post("/api/projects/{pid}/preview-frame")
 def api_preview_frame(pid: str, payload: dict[str, Any] = Body(default_factory=dict)) -> Response:
-    p = copy.deepcopy(_load_project_or_404(pid))
+    p = _load_project_or_404(pid, track_changes=False)
     indices = []
     for field in ("shot_index", "cue_index"):
         raw_index = payload.get(field)
@@ -4238,7 +4284,7 @@ def api_preview_frame(pid: str, payload: dict[str, Any] = Body(default_factory=d
         frame_us = sum(shot.duration_us for shot in p.shots[:shot_idx])
         shot = p.shots[shot_idx]
         if shot.image and Path(shot.image).is_file():
-            frame = compose_frame(shot, canvas, 0.0, p, shot_idx)
+            frame = _preview_background(p, shot_idx, canvas)
         else:
             frame = Image.new("RGB", canvas, "#141821")
         laid_out = layout_subtitles(p, shot.subtitles) if shot.subtitles else []
@@ -4908,7 +4954,13 @@ def _save_local_preferences(payload: dict[str, Any]) -> None:
 
 @app.get("/api/settings")
 def api_get_settings() -> dict[str, Any]:
-    saved = store.read_settings(*_LOCAL_PREFERENCE_KEYS)
+    role_keys = [f"{role}_llm_{suffix}" for role in (*LLM_ROLES, *COPY_REWRITE_ROUND_ROLES)
+                 for suffix in ("provider_id", "model")]
+    saved = store.read_settings(
+        *_LOCAL_PREFERENCE_KEYS, *role_keys, *(f"{kind}_concurrency" for kind in GENERATION_DEFAULTS),
+        "asset_library_root", "archive_root", "copy_rewrite_rounds", "copy_strict_wenpp_gate",
+        "visible_jianying_options",
+    )
     selectable = list_profiles()
     profiles = [sanitize_profile_for_client(p) for p in selectable]
     intake = get_intake_config(store)
@@ -4918,8 +4970,10 @@ def api_get_settings() -> dict[str, Any]:
         active_key, model_key = bridge.model_preference_keys(kind)
         preferences[active_key], preferences[model_key] = bridge.model_preference_for_client(kind, saved, selectable)
     whisper_url, whisper_model = _whisper_configuration(saved=saved)
-    visual_assets = asset_choices(store.setting("asset_library_root", ""))
-    base_fonts = _jianying_options()["subtitle_fonts"]
+    visual_assets = asset_choices(saved.get("asset_library_root", ""))
+    visible_options = _visible_jianying_options(saved)
+    jianying_options = _jianying_options(visible_options)
+    base_fonts = jianying_options["subtitle_fonts"]
     seen_font_vals = {item["value"] for item in base_fonts}
     merged_fonts = list(base_fonts) + [item for item in visual_assets.get("fonts", []) if item.get("value") not in seen_font_vals]
     return {
@@ -4928,12 +4982,11 @@ def api_get_settings() -> dict[str, Any]:
         "whisper_url": whisper_url,
         "whisper_model": whisper_model,
         "jianying_assets": visual_assets,
-        **{f"{role}_llm_{suffix}": store.setting(f"{role}_llm_{suffix}", "")
-           for role in (*LLM_ROLES, *COPY_REWRITE_ROUND_ROLES) for suffix in ("provider_id", "model")},
-        "copy_rewrite_rounds": _configured_copy_rewrite_rounds(),
-        "copy_strict_wenpp_gate": _copy_strict_wenpp_gate_enabled(),
-        **{f"{kind}_concurrency": _generation_limit(kind) for kind in GENERATION_DEFAULTS},
-        "archive_root": store.setting("archive_root", ""),
+        **{key: saved.get(key, "") for key in role_keys},
+        "copy_rewrite_rounds": _configured_copy_rewrite_rounds(saved),
+        "copy_strict_wenpp_gate": _copy_strict_wenpp_gate_enabled(saved),
+        **{f"{kind}_concurrency": _generation_limit(kind, saved) for kind in GENERATION_DEFAULTS},
+        "archive_root": saved.get("archive_root", ""),
         "default_archive_root": str(_default_archive_root()),
         "storage": api_data_directory(),
         "profiles": profiles,
@@ -4941,8 +4994,8 @@ def api_get_settings() -> dict[str, Any]:
         "comment_templates": _load_all_comment_templates(),
         "jianying_presets": _load_jianying_presets(),
         "all_jianying_animations": _all_pyjy_animation_catalog(),
-        "visible_jianying_options": _visible_jianying_options(),
-        **_jianying_options(),
+        "visible_jianying_options": visible_options,
+        **jianying_options,
         "subtitle_fonts": merged_fonts,
         "voice_options": _load_voice_options(),
         "llm_choices": llm_choices_for_client(profiles),
@@ -5916,11 +5969,11 @@ async def api_project_queue_control(plan_id: str, action: str, payload: dict[str
 
 
 @app.get("/api/tasks")
-def api_list_tasks(active_project_id: str = "", include_project_titles: bool = False) -> dict[str, Any]:
+def api_list_tasks(active_project_id: str = "", include_project_titles: bool = False, summary: bool = False) -> dict[str, Any]:
     if active_project_id:
         return {"tasks": tasks.active_for_project(active_project_id),
                 "archive_path": store.setting("studio_archive_path:" + active_project_id, "")}
-    rows = tasks.list_all(limit=50)
+    rows = tasks.list_all(limit=50, summary=summary)
     response = {"tasks": rows}
     if include_project_titles:
         response["project_titles"] = store.project_titles({row["project_id"] for row in rows if row.get("project_id")})

@@ -64,10 +64,20 @@ def run_tests():
         with server.tasks._lock:
             server.tasks._tasks["other-page"] = {
                 "id": "other-page", "status": "succeeded", "created": dated,
-                "project_id": f"{1:032x}",
+                "project_id": f"{1:032x}", "type": "images", "operation": "selected",
+                "result": {"project": {"title": "Full result", "shots": [
+                    {"id": "unselected", "image_url": "/api/media?path=wrong"},
+                    {"id": "selected", "image_url": "/api/media?path=right"},
+                ]}, "errors": [{"message": "retry"}]},
             }
         queue = client.get("/api/tasks", params={"include_project_titles": True}).raise_for_status().json()
         assert queue["project_titles"] == {f"{1:032x}": "项目 01"}
+        assert queue["tasks"][0]["result"]["project"]["title"] == "Full result"
+        summary = client.get("/api/tasks", params={"summary": True}).raise_for_status().json()
+        assert summary["tasks"][0]["result"] == {"errors": [{"message": "retry"}]}
+        assert summary["tasks"][0]["preview"] == {"kind": "images", "urls": ["/api/media?path=right"]}
+        full = client.get("/api/tasks/other-page").raise_for_status().json()
+        assert full["result"] == queue["tasks"][0]["result"]
 
 
 if __name__ == "__main__":

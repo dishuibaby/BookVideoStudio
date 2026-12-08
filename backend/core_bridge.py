@@ -230,23 +230,26 @@ class StudioStore(Store):
                     WHERE project_matches(json_extract(snapshot, '$.title'), title,
                                           json_extract(snapshot, '$.book_name'), json_extract(snapshot, '$.category'))
                 """
-            with connection:
-                connection.execute("BEGIN")
-                total = connection.execute(f"SELECT count(*) FROM ({source})").fetchone()[0]
-                page = min(page, max(1, (total + page_size - 1) // page_size))
-                rows = connection.execute(f"""
-                    WITH selected AS (
-                        {source}
-                        ORDER BY updated DESC, id DESC
-                        LIMIT ? OFFSET ?
+            rows = connection.execute(f"""
+                WITH matched AS MATERIALIZED ({source}), totals AS (
+                    SELECT count(*) AS total FROM matched
+                ), selected AS (
+                    SELECT id, updated FROM matched
+                    ORDER BY updated DESC, id DESC
+                    LIMIT :page_size OFFSET (
+                        SELECT min(:page - 1, max(0, (total - 1) / :page_size)) * :page_size FROM totals
                     )
-                    SELECT p.id, p.title, p.updated, p.data, cover.value AS cover_json
-                    FROM selected
-                    JOIN projects AS p ON p.id = selected.id
-                    LEFT JOIN settings AS cover ON cover.key = 'studio_cover:' || p.id
-                    ORDER BY selected.updated DESC, selected.id DESC
-                """, (page_size, (page - 1) * page_size))
-                return [dict(row) for row in rows], page, total
+                )
+                SELECT p.id, p.title, p.updated, p.data, cover.value AS cover_json, totals.total
+                FROM totals
+                LEFT JOIN selected ON 1
+                LEFT JOIN projects AS p ON p.id = selected.id
+                LEFT JOIN settings AS cover ON cover.key = 'studio_cover:' || p.id
+                ORDER BY selected.updated DESC, selected.id DESC
+            """, {"page": page, "page_size": page_size}).fetchall()
+            total = rows[0]["total"]
+            page = min(page, max(1, (total + page_size - 1) // page_size))
+            return [dict(row) for row in rows if row["id"] is not None], page, total
 
     def project_titles(self, project_ids):
         if not project_ids:
@@ -401,14 +404,15 @@ class StudioStore(Store):
         except (OSError, ValueError, sqlite3.Error):
             logger.exception("Could not recover project import for %s", pid)
 
-    def load(self, pid):
+    def load(self, pid, *, track_changes=True):
         with self.connect() as connection:
             row = connection.execute("SELECT updated,data FROM projects WHERE id=?", (pid,)).fetchone()
         if not row:
             raise ValueError("项目不存在")
-        project = decode_project_snapshot(parse_project_snapshot(row["data"]), pid)
+        project = decode_project_snapshot(parse_project_snapshot(row["data"]), pid, copy_nested=track_changes)
         project._stored_update = row["updated"]
-        project._stored_snapshot = project.snapshot()
+        if track_changes:
+            project._stored_snapshot = project.snapshot()
         return project
 
     @staticmethod
@@ -418,8 +422,13 @@ class StudioStore(Store):
     def project_llm_spec(self, project_id: str):
         return self.setting(self._project_llm_setting_key(project_id), "")
 
-    def copy_review(self, project_id: str, text: str) -> dict[str, Any]:
-        review = self.setting(f"{_COPY_REVIEW_SETTING}:{project_id}", {})
+    @staticmethod
+    def copy_review_key(project_id: str) -> str:
+        return f"{_COPY_REVIEW_SETTING}:{project_id}"
+
+    def copy_review(self, project_id: str, text: str, *, settings=None) -> dict[str, Any]:
+        key = self.copy_review_key(project_id)
+        review = self.setting(key, {}) if settings is None else settings.get(key, {})
         if isinstance(review, dict) and review.get("hash") == digest(text):
             return review
         return {}
@@ -1270,7 +1279,7 @@ class TaskManager:
                 return durable["record"]
             return self._read_record(tid)
 
-    def list_all(self, limit: int = 50, *, project_id: str = "") -> list[dict[str, Any]]:
+    def list_all(self, limit: int = 50, *, project_id: str = "", summary: bool = False) -> list[dict[str, Any]]:
         if limit <= 0:
             return []
         with self._lock:
@@ -1295,7 +1304,71 @@ class TaskManager:
             if not project_id and hasattr(self, "_queue"):
                 recent.update({row["id"]: row for row in self.queue.recent_tasks(limit) if row["id"] not in self._tasks})
                 rows = sorted(recent.values(), key=lambda row: row["created"], reverse=True)
-            return [copy.deepcopy(r) for r in rows[:limit]]
+            return [copy.deepcopy(self._list_summary(row) if summary else row) for row in rows[:limit]]
+
+    @staticmethod
+    def _list_summary(row):
+        summary = {key: value for key, value in row.items() if key != "result"}
+        result = row.get("result")
+        if not isinstance(result, dict):
+            return summary
+        if result.get("errors"):
+            summary["result"] = {"errors": result["errors"]}
+        if row["status"] == "succeeded" and (preview := TaskManager._result_preview(row, result)):
+            summary["preview"] = preview
+        return summary
+
+    @staticmethod
+    def _result_preview(row, result):
+        kind = row.get("type")
+        project = result.get("project")
+        project = project if isinstance(project, dict) else {}
+        raw_shots = project.get("shots")
+        shots = [shot for shot in raw_shots if isinstance(shot, dict)] if isinstance(raw_shots, list) else []
+        text = ""
+        if kind in {"cover_generate", "lab_image"}:
+            url = next((result[key] for key in ("cover_image", "image_url", "url", "path") if result.get(key)), None)
+            if url:
+                return {"kind": "images", "urls": [url]}
+        elif kind == "images":
+            operation = row.get("operation")
+            urls = []
+            for shot in shots:
+                if operation and operation != "batch" and shot.get("id") != operation:
+                    continue
+                url = shot.get("image_url") or shot.get("image_path")
+                if url:
+                    urls.append(url)
+                if (operation and operation != "batch") or len(urls) == 3:
+                    break
+            if urls:
+                return {"kind": "images", "urls": urls}
+        elif kind == "rewrite":
+            text = (result.get("copy_candidate") or {}).get("after") or result.get("text")
+        elif kind == "intake":
+            text = ((result.get("intake_info") or {}).get("pending_transcript")
+                    or project.get("original_text") or project.get("source_text"))
+        elif kind == "cover_extract":
+            text = " · ".join(str(value) for value in (
+                result.get("main_title") or result.get("title"), result.get("subtitle"),
+                result.get("scene") or result.get("visual_prompt"),
+            ) if value)
+        elif kind == "video_titles":
+            titles = result.get("titles")
+            if isinstance(titles, list):
+                text = " / ".join(str(title) for title in titles[:3])
+        elif kind == "split":
+            candidates = (result.get("split_candidate") or {}).get("shots")
+            if not isinstance(candidates, list):
+                candidates = shots
+            text = " / ".join(str(value) for shot in candidates[:2]
+                              if isinstance(shot, dict) and (value := shot.get("text") or shot.get("narration")))
+        elif kind == "prompts":
+            text = next((value for shot in shots if (value := shot.get("image_prompt") or shot.get("prompt"))), "")
+        elif kind == "whisper_transcribe":
+            text = " ".join(str(cue.get("text") or "") for cue in (result.get("cues") or [])[:4])
+        text = str(text or "").strip()
+        return {"kind": "text", "text": text} if text else None
 
     def cache_hits_since(self, cutoff: str) -> Iterator[tuple[str, str | None, int, dict[str, Any]]]:
         with self._lock:

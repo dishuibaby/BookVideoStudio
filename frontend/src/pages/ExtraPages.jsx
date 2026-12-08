@@ -860,7 +860,7 @@ export function RecordsPage({ notify, onOpenProject }) {
     setLoading(true);
     try {
       const [tRes, rRes] = await Promise.all([
-        api.get('/api/tasks').catch(() => []),
+        api.get('/api/tasks?summary=true').catch(() => []),
         api.get(`/api/records?days=${d}`).catch(() => []),
       ]);
       setTasks(Array.isArray(tRes) ? tRes : tRes?.items || tRes?.tasks || []);

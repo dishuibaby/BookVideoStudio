@@ -66,57 +66,6 @@ const queueCategories = {
   export: ['export'],
 };
 
-function extractQueuePreview(task) {
-  const res = task?.result;
-  if (!res || typeof res !== 'object') return null;
-  const type = String(task.type || '');
-
-  // Image previews
-  if (type === 'cover_generate' || type === 'lab_image') {
-    const src = res.cover_image || res.image_url || res.url || res.path;
-    if (src) return { kind: 'images', urls: [src] };
-  }
-  if (type === 'images') {
-    const shots = Array.isArray(res.project?.shots) ? res.project.shots : [];
-    const urls = [];
-    if (task.operation && task.operation !== 'batch') {
-      const target = shots.find((s) => s.id === task.operation);
-      const src = target?.image_url || target?.image_path;
-      if (src) urls.push(src);
-    } else {
-      for (const s of shots) {
-        const src = s?.image_url || s?.image_path;
-        if (src) urls.push(src);
-        if (urls.length >= 3) break;
-      }
-    }
-    if (urls.length) return { kind: 'images', urls };
-  }
-
-  // Text previews
-  let text = '';
-  if (type === 'rewrite') {
-    text = res.copy_candidate?.after || res.text || '';
-  } else if (type === 'intake') {
-    text = res.intake_info?.pending_transcript || res.project?.original_text || res.project?.source_text || '';
-  } else if (type === 'cover_extract') {
-    text = [res.main_title || res.title, res.subtitle, res.scene || res.visual_prompt].filter(Boolean).join(' · ');
-  } else if (type === 'video_titles') {
-    text = Array.isArray(res.titles) ? res.titles.slice(0, 3).join(' / ') : '';
-  } else if (type === 'split') {
-    const arr = res.split_candidate?.shots || res.project?.shots || [];
-    text = arr.slice(0, 2).map((s) => s.text || s.narration || '').filter(Boolean).join(' / ');
-  } else if (type === 'prompts') {
-    const shots = res.project?.shots || [];
-    text = shots.map((s) => s.image_prompt || s.prompt || '').find(Boolean) || '';
-  } else if (type === 'whisper_transcribe') {
-    text = (res.cues || []).slice(0, 4).map((c) => c.text || '').join(' ');
-  }
-  text = String(text || '').trim();
-  if (text) return { kind: 'text', text };
-  return null;
-}
-
 class AppErrorBoundary extends React.Component {
   constructor(props) {
     super(props);
@@ -260,7 +209,7 @@ export default function App() {
     if (manual) setQueueLoading(true);
     try {
       const [res, projectRes] = await Promise.all([
-        api.get('/api/tasks?include_project_titles=true'),
+        api.get('/api/tasks?include_project_titles=true&summary=true'),
         api.get('/api/project-queue'),
       ]);
       const list = Array.isArray(res) ? res : res?.tasks || res?.items || [];
@@ -798,7 +747,7 @@ export default function App() {
                     const ok = outcome === 'succeeded';
                     const cancelled = outcome === 'cancelled';
                     const projName = t.project_id ? projectTitleMap[t.project_id] : '';
-                    const preview = ok ? extractQueuePreview(t) : null;
+                    const preview = ok ? t.preview : null;
                     const isExpanded = Boolean(expandedQueueIds[t.id]);
                     const toggleExpand = (e) => {
                       e.stopPropagation();
