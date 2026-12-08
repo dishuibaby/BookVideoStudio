@@ -89,6 +89,7 @@ from app.core import (
     uid,
     validate_subtitles,
 )
+from app.bgm_library import resolve_project_bgm
 from app.draft import build_draft, draft_picture_issue, validate_project as validate_draft_project
 from app.draft_state import draft_content_hash
 from app.dynamics import ANIMATIONS, DEFAULT_ANIMATIONS, KEYFRAME_MOTIONS, normalize_dynamics
@@ -1915,6 +1916,23 @@ def _studio_draft_inputs(project, cover_state) -> tuple[Path | None, str]:
         baseline = digest([baseline, [(path, Path(path).stat().st_mtime_ns if _file_exists(path) else None) for path in playlist]])
     info = cover.stat() if cover else None
     return cover, digest([baseline, str(cover), info.st_size, info.st_mtime_ns]) if info else baseline
+
+
+def _draft_media_hash(project, cover, playlist):
+    paths = {path for shot in project.shots for path in (shot.image, shot.audio) if path}
+    if cover:
+        paths.add(str(cover))
+    if len(playlist) > 1:
+        paths.update(playlist)
+    else:
+        bgm = resolve_project_bgm(project)
+        if bgm:
+            paths.add(str(bgm))
+    try:
+        return digest({path: media_file_digest(path) for path in sorted(paths)})
+    except OSError:
+        # The export validator reports which source cannot be read.
+        return None
 
 
 def _sanitize_shot_subtitles(
@@ -4423,10 +4441,9 @@ def _archive_latest_materials(pid, token, update):
     )
     update("正在归档当前分镜图片和配音…")
     package = archive_shots(dest, project, token.check)
-    _, current_draft = _studio_draft_inputs(project, _cover_state(project))
-    latest = next((item for item in reversed(project.exports)
-                   if item.get("content_hash") == current_draft and Path(item.get("path") or "").is_absolute()), None)
-    if latest and (Path(latest["path"]) / "hu-buddy-manifest.json").is_file():
+    cover, current_draft = _studio_draft_inputs(project, _cover_state(project))
+    latest = _existing_queue_draft(project, current_draft)
+    if latest and Path(latest["path"]).is_absolute() and _draft_media_matches(project, cover, latest):
         update("正在备份剪映草稿使用的音频…")
         archive_draft_audio(package, latest["path"], token.check)
     token.check()
@@ -4493,8 +4510,9 @@ async def api_project_export(pid: str, payload: dict[str, Any] = Body(default_fa
         if bridge.stale_materials(proj):
             raise ValueError("部分镜头素材对应的输入已变更，请先确认沿用或重新生成")
         cover, export_hash = _studio_draft_inputs(proj, _cover_state(proj))
-        if payload.get("only_missing") and (existing := _existing_queue_draft(proj, export_hash)):
-            return {"export_path": existing, "project": _project_payload(proj)}
+        existing = _existing_queue_draft(proj, export_hash, draft_root) if payload.get("only_missing") else None
+        if existing and await _limited("export", asyncio.to_thread, _draft_media_matches, proj, cover, existing):
+            return {"export_path": existing["path"], "project": _project_payload(proj)}
         missing_bgm, zero_gain = _draft_bgm_issues(proj)
         if zero_gain:
             raise ValueError("配乐增益为 0，请调高增益或选择不加背景音乐")
@@ -4512,12 +4530,15 @@ async def api_project_export(pid: str, payload: dict[str, Any] = Body(default_fa
         def _run_export():
             _validate_draft_supplements(proj, cover, playlist)
             export_project = _prepare_export_project(proj)
+            source_media_hash = _draft_media_hash(export_project, cover, playlist)
             with tempfile.TemporaryDirectory(prefix="studio-bgm-") as temporary:
                 if len(playlist) > 1:
                     compiled = Path(temporary) / "playlist.mp3"
                     concat_audio(playlist, compiled)
                     export_project.bgm = str(compiled)
                 result = build_draft(export_project, draft_root, progress=report_export)
+            if source_media_hash:
+                result["source_media_hash"] = source_media_hash
             apply_visual_assets(result["path"], visual)
             set_export_disclaimer_opacity(result["path"], disclaimer_opacity)
             if cover:
@@ -5847,14 +5868,16 @@ def _reconcile_queue_task(row):
             return None
         old_outputs = row["request"].get("outputs", {})
         if kind == "export":
-            _, expected = _studio_draft_inputs(project, _cover_state(project))
+            cover, expected = _studio_draft_inputs(project, _cover_state(project))
             for out in reversed(project.exports):
                 path = out.get("path", "")
                 if (path and path not in old_outputs and out.get("content_hash") == expected
-                        and (Path(path) / "hu-buddy-manifest.json").is_file()):
+                        and (Path(path) / "hu-buddy-manifest.json").is_file()
+                        and _draft_media_matches(project, cover, out)):
                     return {"export_path": path}
             receipt = row["record"].get("draft_receipt")
-            if receipt and receipt.get("content_hash") == expected:
+            if (receipt and receipt.get("content_hash") == expected
+                    and _draft_media_matches(project, cover, receipt)):
                 path = Path(receipt["path"])
                 root = Path((args.get("payload") or {}).get("draft_root") or
                             _configured_draft_root(store.setting("draft_root", ""))).resolve()
@@ -5968,7 +5991,9 @@ def _project_queue_inputs(project_id, mode, validate=False):
         _, export_hash = _studio_draft_inputs(project, cover)
         if not images and not tts and media["subtitles"]:
             raise ValueError("部分分镜缺少可用字幕，请先补齐")
-        export_path = _existing_queue_draft(project, export_hash)
+        existing = _existing_queue_draft(project, export_hash, _configured_draft_root(store.setting("draft_root", "")))
+        if existing:
+            export_path = existing["path"]
         export_inputs = copy.deepcopy(project)
         for shot in export_inputs.shots:
             shot.image = shot.audio = ""
@@ -5987,14 +6012,24 @@ def _project_queue_inputs(project_id, mode, validate=False):
     }
 
 
-def _existing_queue_draft(project, export_hash):
+def _existing_queue_draft(project, export_hash, draft_root=None):
+    root = Path(draft_root).resolve() if draft_root else None
     for entry in reversed(project.exports):
         path = entry.get("path")
         if (path and entry.get("content_hash") == export_hash
+                and (root is None or Path(path).resolve().parent == root)
                 and (Path(path) / "draft_content.json").is_file()
                 and (Path(path) / "hu-buddy-manifest.json").is_file()):
-            return path
-    return ""
+            return entry
+    return None
+
+
+def _draft_media_matches(project, cover, entry):
+    expected = entry.get("source_media_hash")
+    if not expected:
+        return True  # Preserve historical drafts, which may have been edited in Jianying.
+    playlist = _music_playlist(project) if project.bgm_mode == "custom" else []
+    return expected == _draft_media_hash(_prepare_export_project(project), cover, playlist)
 
 
 async def _submit_project_step(kind, project_id, payload):

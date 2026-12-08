@@ -1,11 +1,13 @@
 """Track adopted draft inputs independently of generation requests/history."""
 from pathlib import Path
 
-from .core import digest
+from .core import Project, digest
+
+
+_SUBTITLE_FIELDS = tuple(name for name in Project.__dataclass_fields__ if name.startswith("subtitle_"))
 
 
 def draft_content_hash(project):
-    values = project.snapshot()
     keys = (
         "title", "width", "height", "fps", "dynamics_template", "bgm", "bgm_mode",
         "audio_mix_preset", "narration_volume", "bgm_volume", "bgm_fade",
@@ -13,11 +15,10 @@ def draft_content_hash(project):
         "hook_title", "hook_title_enabled", "person_name", "person_name_enabled",
         "disclaimer_text", "disclaimer_enabled",
     )
-    content = {key: values[key] for key in keys}
-    content.update({key: value for key, value in values.items() if key.startswith("subtitle_")})
+    content = {key: getattr(project, key) for key in keys + _SUBTITLE_FIELDS}
     shot_keys = ("id", "image", "audio", "duration_us", "motion", "dynamics_override",
                  "fit", "scale", "x", "y", "crop", "subtitles")
-    content["shots"] = [{key: shot[key] for key in shot_keys} for shot in values["shots"]]
+    content["shots"] = [{key: getattr(shot, key) for key in shot_keys} for shot in project.shots]
     # Managed imports are immutable, but detect externally replaced/deleted media too.
     paths = [project.bgm] + [path for shot in project.shots for path in (shot.image, shot.audio)]
     files = {}

@@ -77,7 +77,7 @@ def check_mirrors():
 def check_draft():
     project = Project(title="Shared preflight", working_text="Fixture", bgm_mode="none")
     folder = server.store.project_dir(project)
-    image, audio = folder / "scene.png", folder / "speech.wav"
+    image, audio = folder / "scene.bmp", folder / "speech.wav"
     Image.new("RGB", (180, 320), "navy").save(image)
     with wave.open(str(audio), "wb") as speech:
         speech.setparams((1, 2, 16000, 0, "NONE", "not compressed"))
@@ -93,8 +93,9 @@ def check_draft():
             rows = client.get("/api/projects/page", params={"q": project.title}).raise_for_status().json()["projects"]
             return rows[0]["export_blockers"]
 
-        def export():
-            response = client.post(f"/api/projects/{project.id}/export", json={"draft_root": str(root / "drafts")})
+        def export(**options):
+            payload = {"draft_root": str(root / "drafts"), **options}
+            response = client.post(f"/api/projects/{project.id}/export", json=payload)
             task_id = response.raise_for_status().json()["task_id"]
             deadline = time.monotonic() + 12
             while time.monotonic() < deadline:
@@ -129,7 +130,44 @@ def check_draft():
         assert not preflight()
         task = export()
         assert task["status"] == "succeeded", task["error"]
-        assert (Path(task["result"]["export_path"]) / "draft_content.json").is_file()
+        first_path = task["result"]["export_path"]
+        assert (Path(first_path) / "draft_content.json").is_file()
+        assert export(only_missing=True)["result"]["export_path"] == first_path
+        before = image.stat()
+        ImageDraw.Draw(frame).rectangle((30, 80, 150, 240), fill="yellow")
+        frame.save(image)
+        os.utime(image, ns=(before.st_atime_ns, before.st_mtime_ns))
+        assert (image.stat().st_size, image.stat().st_mtime_ns) == (before.st_size, before.st_mtime_ns)
+        task = export(only_missing=True, overwrite_existing=False)
+        assert task["status"] == "succeeded", task["error"]
+        replacement_path = task["result"]["export_path"]
+        assert replacement_path != first_path and (Path(replacement_path) / "draft_content.json").is_file()
+        assert export(only_missing=True)["result"]["export_path"] == replacement_path
+        other_root = root / "drafts-other"
+        task = export(only_missing=True, draft_root=str(other_root))
+        assert task["status"] == "succeeded", task["error"]
+        assert Path(task["result"]["export_path"]).parent == other_root
+        server.store.set_setting("draft_root", str(other_root))
+        previous = server.store.load(project.id)
+        previous_media_hash = previous.exports[-1]["source_media_hash"]
+        server.store.save_copy_review(previous, previous.working_text, 0)
+        ImageDraw.Draw(frame).rectangle((30, 80, 150, 240), fill="green")
+        frame.save(image)
+        os.utime(image, ns=(before.st_atime_ns, before.st_mtime_ns))
+        queue_uri = f"/api/projects/{project.id}/queue"
+        preview = client.post(queue_uri + "/preview", json={"mode": "export"}).raise_for_status().json()
+        assert preview["export_path"] == task["result"]["export_path"]
+        plan = client.post(queue_uri, json={"mode": "export", "signature": preview["signature"]})
+        plan_id = plan.raise_for_status().json()["plan"]["id"]
+        deadline = time.monotonic() + 12
+        while time.monotonic() < deadline:
+            plans = client.get("/api/project-queue").raise_for_status().json()["plans"]
+            queued = next(plan for plan in plans if plan["id"] == plan_id)
+            if queued["status"] not in {"queued", "running"}:
+                break
+            time.sleep(0.025)
+        assert queued["status"] == "succeeded", queued
+        assert server.store.load(project.id).exports[-1]["source_media_hash"] != previous_media_hash
 
         # A multi-track playlist replaces the old selection when the draft is packed.
         bgm_folder = folder / "bgm"
