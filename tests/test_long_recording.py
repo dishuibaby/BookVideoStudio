@@ -28,12 +28,13 @@ async def check_recording(root, seconds):
     make_recording(source, seconds)
     frames = []
 
-    async def recognize(path, **_):
+    async def recognize(path, *, prepared_duration_us, **_):
         with wave.open(str(path), "rb") as audio:
             assert (audio.getframerate(), audio.getnchannels(), audio.getsampwidth()) == (16000, 1, 2)
             count = audio.getnframes()
         frames.append(count)
         duration = count * 1_000_000 // 16000
+        assert abs(prepared_duration_us - duration) <= 1
         # The final cue deliberately extends beyond the chunk, as a model may round timestamps.
         return {"text": str(len(frames)),
                 "segments": [{"text": "tail", "start_us": duration - 15_000, "end_us": duration + 50_000}],

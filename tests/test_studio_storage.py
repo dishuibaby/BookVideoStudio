@@ -1,6 +1,6 @@
 """Offline regression for directory migration and automatic material archives."""
-import json
 import errno
+import json
 import os
 import sqlite3
 import sys
@@ -154,6 +154,14 @@ assert (prior / "001-audio.wav").read_bytes() == prior_audio
 recovered = studio_archive.archive_shots(external_archive, project, lambda: None)
 assert recovered != prior and (recovered / "001-audio.wav").read_bytes() == prior_audio + b"\x00\x00"
 project.shots[0].audio = str(audio)
+assert studio_archive.archive_shots(external_archive, project, lambda: None) == prior
+(prior / "001-audio.wav").write_bytes(b"truncated")
+try:
+    studio_archive.archive_shots(external_archive, project, lambda: None)
+except ValueError as exc:
+    assert "归档目录中的文件不完整" in str(exc)
+else:
+    raise AssertionError("truncated completed archive was reused")
 print("PASS: interrupted migration stays on the original library and interrupted archive can be retried")
 
 route = f"/api/projects/{project.id}"

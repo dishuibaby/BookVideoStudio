@@ -4,11 +4,12 @@ import asyncio
 import re
 import subprocess
 import tempfile
+import wave
 from pathlib import Path
 from typing import Any, Callable
 
 from app.jobs import Cancelled
-from app.media import audio_duration, executable, process
+from app.media import audio_duration, executable
 from app.whisper_asr import (
     DEFAULT_WHISPER_MODEL,
     DEFAULT_WHISPER_URL,
@@ -90,29 +91,16 @@ def _offset_cues(cues, field, offset_us, end_us, minimum_us):
             yield {field: cue[field], "start_us": start, "end_us": end}
 
 
-def _slice_wav_chunk(src_wav: Path, start_s: float, dur_s: float, out_wav: Path) -> int:
-    process([
-        executable("ffmpeg"),
-        "-nostdin",
-        "-hide_banner",
-        "-v",
-        "error",
-        "-y",
-        "-ss",
-        f"{max(0.0, start_s):.6f}",
-        "-i",
-        str(src_wav),
-        "-t",
-        f"{max(0.1, dur_s):.6f}",
-        "-ar",
-        "16000",
-        "-ac",
-        "1",
-        "-c:a",
-        "pcm_s16le",
-        str(out_wav),
-    ])
-    return audio_duration(out_wav)
+def _slice_wav_chunk(src_wav: Path, start_s: float, end_s: float, out_wav: Path) -> tuple[int, int]:
+    with wave.open(str(src_wav), "rb") as source, wave.open(str(out_wav), "wb") as dest:
+        rate = source.getframerate()
+        start = round(start_s * rate)
+        end = min(source.getnframes(), round(end_s * rate))
+        source.setpos(start)
+        dest.setparams(source.getparams())
+        for frame in range(start, end, rate * 10):
+            dest.writeframesraw(source.readframes(min(end - frame, rate * 10)))
+    return round(start * 1_000_000 / rate), round(end * 1_000_000 / rate)
 
 
 async def transcribe_local_whisper_chunked(
@@ -160,6 +148,7 @@ async def transcribe_local_whisper_chunked(
                 token=token,
                 progress=progress,
                 step_cb=step_cb,
+                prepared_duration_us=total_dur_us,
             )
 
         dur_fmt = f"{int(total_sec // 60):02d}:{total_sec % 60:05.2f}"
@@ -176,9 +165,7 @@ async def transcribe_local_whisper_chunked(
             if token:
                 token.check()
             chunk_wav = td_path / f"chunk_{idx:03d}.wav"
-            duration_us = await asyncio.to_thread(_slice_wav_chunk, full_wav, start_s, end_s - start_s, chunk_wav)
-            offset_us = round(start_s * 1_000_000)
-            chunk_end_us = min(total_dur_us, round(end_s * 1_000_000), offset_us + duration_us)
+            offset_us, chunk_end_us = await asyncio.to_thread(_slice_wav_chunk, full_wav, start_s, end_s, chunk_wav)
             pct = 18 + round((idx / max(1, total_chunks)) * 64)
             _emit(
                 1,
@@ -198,6 +185,7 @@ async def transcribe_local_whisper_chunked(
                         model=model,
                         language=language,
                         token=token,
+                        prepared_duration_us=chunk_end_us - offset_us,
                     )
                     break
                 except Cancelled:
