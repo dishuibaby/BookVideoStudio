@@ -136,7 +136,16 @@ def _validate_draft_picture(path, crop, version):
     return image_quality_issue(path)
 
 
-def validate_project(project):
+def draft_picture_issue(path, crop):
+    path = Path(path)
+    stat = path.stat()
+    version = (stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+    return _validate_draft_picture(str(path.resolve()), crop, version)
+
+
+def validate_project(project, *, file_exists=None, picture_issue=draft_picture_issue, duration_of=audio_duration):
+    if file_exists is None:
+        file_exists = lambda path: bool(path) and Path(path).is_file()
     validate_subtitle_style(project)
     if project.dynamics_template is not None:normalize_dynamics(project.dynamics_template)
     if not project.shots:raise ValueError("请先创建分镜")
@@ -156,31 +165,28 @@ def validate_project(project):
     for n,s in enumerate(project.shots,1):
         if s.dynamics_override is not None:normalize_dynamics(s.dynamics_override)
         for field,label in (("image","图片"),("audio","配音")):
-            if not getattr(s,field) or not Path(getattr(s,field)).is_file():raise ValueError(f"第 {n} 镜缺少{label}")
+            if not file_exists(getattr(s,field)):raise ValueError(f"第 {n} 镜缺少{label}")
         if type(s.duration_us) is not int or s.duration_us<round(1_000_000/project.fps):raise ValueError(f"第 {n} 镜时长不足一帧")
         if any(isinstance(v,bool) or not isinstance(v,(int,float)) or not math.isfinite(v) for v in [s.scale,s.x,s.y,*s.crop]) or s.scale<=0:
             raise ValueError(f'第 {n} 镜构图参数无效')
         try:
-            path = Path(s.image)
-            stat = path.stat()
-            issue = _validate_draft_picture(str(path.resolve()), tuple(s.crop),
-                                            (stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns))
+            issue = picture_issue(s.image, tuple(s.crop))
         except (OSError,ValueError,TypeError,Image.DecompressionBombError) as e:raise ValueError(f'第 {n} 镜图片无法读取或裁剪无效：{e}') from e
         if issue:raise ValueError(f'第 {n} 镜：{issue}')
         try:
-            duration = audio_duration(s.audio)
+            duration = duration_of(s.audio)
         except (OSError, ValueError, RuntimeError) as error:
             raise ValueError(f"第 {n} 镜配音无法读取或解码") from error
         if duration <= 0 or abs(duration-s.duration_us)>80_000:raise ValueError(f"第 {n} 镜时长与音频不一致，请重新导入音频")
         if not s.subtitles:raise ValueError(f"第 {n} 镜没有字幕，请在字幕编辑中校对添加")
         validate_subtitles(s)
-    if project.bgm and not Path(project.bgm).is_file():raise ValueError("背景音乐文件丢失")
+    if project.bgm and not file_exists(project.bgm):raise ValueError("背景音乐文件丢失")
     bgm = resolve_project_bgm(project)
     if mode=="auto_reference" and bgm is None:
         raise ValueError("安装包内置的对标草稿背景音乐缺失，请重新安装BingVBox")
     if bgm:
         try:
-            if audio_duration(bgm) <= 0:
+            if duration_of(bgm) <= 0:
                 raise ValueError("空音频")
         except (OSError, ValueError, RuntimeError) as error:
             raise ValueError("背景音乐无法读取或解码") from error

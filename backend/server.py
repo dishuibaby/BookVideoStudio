@@ -21,7 +21,7 @@ from contextlib import asynccontextmanager
 from collections import Counter, OrderedDict
 from dataclasses import replace
 from difflib import SequenceMatcher
-from functools import cache, lru_cache
+from functools import cache, lru_cache, partial
 from pathlib import Path
 from weakref import WeakKeyDictionary
 from typing import Any
@@ -89,7 +89,7 @@ from app.core import (
     uid,
     validate_subtitles,
 )
-from app.draft import build_draft, validate_project as validate_draft_project
+from app.draft import build_draft, draft_picture_issue, validate_project as validate_draft_project
 from app.draft_state import draft_content_hash
 from app.dynamics import ANIMATIONS, DEFAULT_ANIMATIONS, KEYFRAME_MOTIONS, normalize_dynamics
 from app.image_prompt_safety import neutralize_for_content_review
@@ -1083,6 +1083,8 @@ def _project_list_rows(snapshots):
     def material_inputs(project):
         return bridge.material_inputs(project, model=model_input, style=style_input)
 
+    validate_export = partial(validate_draft_project, file_exists=file_exists,
+                              picture_issue=cache(draft_picture_issue), duration_of=cache(audio_duration))
     for r in snapshots:
         data = {}
         shots = []
@@ -1095,7 +1097,7 @@ def _project_list_rows(snapshots):
             data, project, issues = read_snapshot(r["id"], serialized)
             if project is not None:
                 shots = project.shots
-            blockers = list(issues) if issues else _draft_blockers(project, r, file_exists, material_inputs)
+            blockers = list(issues) if issues else _draft_blockers(project, r, file_exists, material_inputs, validate_export)
         except ProjectDataError as exc:
             blockers = [str(exc)]
         except (TypeError, ValueError, AttributeError, KeyError):
@@ -1146,7 +1148,7 @@ def _require_storyboard(project: Project, *, stale_message: str = "文案已修�
         raise ValueError(stale_message)
 
 
-def _draft_blockers(project, row, file_exists, material_inputs):
+def _draft_blockers(project, row, file_exists, material_inputs, validate_export):
     if not project.shots:
         return ["没有分镜"]
     blockers = []
@@ -1174,7 +1176,7 @@ def _draft_blockers(project, row, file_exists, material_inputs):
         if not blockers:
             playlist = json.loads(row["playlist_json"]) if project.bgm_mode == "custom" and row["playlist_json"] else []
             _validate_draft_supplements(project, cover, playlist)
-            validate_draft_project(_prepare_export_project(project))
+            validate_export(_prepare_export_project(project))
     except (OSError, ValueError) as exc:
         blockers.append(str(exc))
     return blockers

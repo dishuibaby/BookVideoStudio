@@ -2,6 +2,7 @@ import json
 import os
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 workspace = Path(__file__).resolve().parent.parent
@@ -289,6 +290,11 @@ if pid:
     )
 
     # Cleanup test project
+    deadline = time.monotonic() + 12
+    while client.get("/api/tasks", params={"active_project_id": pid}).raise_for_status().json()["tasks"]:
+        if time.monotonic() >= deadline:
+            raise AssertionError("Project tasks did not settle before the deletion check")
+        time.sleep(0.025)
     check("DELETE /api/projects/{pid}", client.delete(f"/api/projects/{pid}"), {200})
 
 print(f"\n=== API ALIGNMENT AUDIT: {len(results) - len(failures)}/{len(results)} PASSED ===")
