@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import copy
 from collections.abc import Iterator
-from contextlib import contextmanager, nullcontext
+from contextlib import closing, contextmanager, nullcontext
 from contextvars import ContextVar
 from itertools import chain
 import json
@@ -209,6 +209,53 @@ class StudioStore(Store):
                 ORDER BY p.updated DESC
             """)
             return [dict(row) for row in rows]
+
+    def page_project_snapshots(self, page, page_size, keyword):
+        source = "SELECT id, updated FROM projects"
+        with closing(self.connect()) as connection:
+            if keyword:
+                needle = keyword.lower()
+
+                def matches(title, fallback_title, book, category):
+                    return any(needle in str(value or "").lower() for value in (
+                        title or fallback_title or "未命名作品", book, category or "general",
+                    ))
+
+                connection.create_function("project_matches", 4, matches)
+                source = """
+                    SELECT id, updated FROM (
+                        SELECT id, updated, title, CASE WHEN json_valid(data) THEN data ELSE '{}' END AS snapshot
+                        FROM projects
+                    )
+                    WHERE project_matches(json_extract(snapshot, '$.title'), title,
+                                          json_extract(snapshot, '$.book_name'), json_extract(snapshot, '$.category'))
+                """
+            with connection:
+                connection.execute("BEGIN")
+                total = connection.execute(f"SELECT count(*) FROM ({source})").fetchone()[0]
+                page = min(page, max(1, (total + page_size - 1) // page_size))
+                rows = connection.execute(f"""
+                    WITH selected AS (
+                        {source}
+                        ORDER BY updated DESC, id DESC
+                        LIMIT ? OFFSET ?
+                    )
+                    SELECT p.id, p.title, p.updated, p.data, cover.value AS cover_json
+                    FROM selected
+                    JOIN projects AS p ON p.id = selected.id
+                    LEFT JOIN settings AS cover ON cover.key = 'studio_cover:' || p.id
+                    ORDER BY selected.updated DESC, selected.id DESC
+                """, (page_size, (page - 1) * page_size))
+                return [dict(row) for row in rows], page, total
+
+    def project_titles(self, project_ids):
+        if not project_ids:
+            return {}
+        with closing(self.connect()) as connection:
+            rows = connection.execute("""
+                SELECT id, title FROM projects WHERE id IN (SELECT value FROM json_each(?))
+            """, (json.dumps(list(project_ids)),))
+            return {row["id"]: row["title"] or "未命名作品" for row in rows}
 
     def recent_attempts(self, cutoff: str, *, limit: int) -> list[dict[str, Any]]:
         with self.connect() as connection:

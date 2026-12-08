@@ -1035,6 +1035,26 @@ _cached_project_list_snapshot = lru_cache(maxsize=512)(_project_list_snapshot)
 
 @app.get("/api/projects")
 def api_list_projects() -> dict[str, Any]:
+    return {"projects": _project_list_rows(store.list_project_snapshots())}
+
+
+@app.get("/api/projects/page")
+def api_page_projects(
+    page: int = Query(1, ge=1, le=1_000_000),
+    page_size: int = Query(25, ge=1, le=100),
+    q: str = Query("", max_length=200),
+) -> dict[str, Any]:
+    snapshots, current_page, total = store.page_project_snapshots(page, page_size, q.strip())
+    return {
+        "projects": _project_list_rows(snapshots),
+        "page": current_page,
+        "page_size": page_size,
+        "total": total,
+        "total_pages": max(1, (total + page_size - 1) // page_size),
+    }
+
+
+def _project_list_rows(snapshots):
     rows: list[dict[str, Any]] = []
     cached_file_exists = cache(_file_exists)
     model_input = cache(bridge.material_model_input)
@@ -1050,7 +1070,7 @@ def api_list_projects() -> dict[str, Any]:
     def material_inputs(project):
         return bridge.material_inputs(project, model=model_input, style=style_input)
 
-    for r in store.list_project_snapshots():
+    for r in snapshots:
         data = {}
         shots = []
         try:
@@ -1096,7 +1116,7 @@ def api_list_projects() -> dict[str, Any]:
                 "export_blockers": blockers,
             }
         )
-    return {"projects": rows}
+    return rows
 
 
 def _draft_bgm_issues(project: Project, *, file_exists=_file_exists) -> tuple[bool, bool]:
@@ -5896,11 +5916,15 @@ async def api_project_queue_control(plan_id: str, action: str, payload: dict[str
 
 
 @app.get("/api/tasks")
-def api_list_tasks(active_project_id: str = "") -> dict[str, Any]:
+def api_list_tasks(active_project_id: str = "", include_project_titles: bool = False) -> dict[str, Any]:
     if active_project_id:
         return {"tasks": tasks.active_for_project(active_project_id),
                 "archive_path": store.setting("studio_archive_path:" + active_project_id, "")}
-    return {"tasks": tasks.list_all(limit=50)}
+    rows = tasks.list_all(limit=50)
+    response = {"tasks": rows}
+    if include_project_titles:
+        response["project_titles"] = store.project_titles({row["project_id"] for row in rows if row.get("project_id")})
+    return response
 
 
 @app.get("/api/tasks/{tid}")

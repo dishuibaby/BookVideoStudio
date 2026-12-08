@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
@@ -15,26 +15,21 @@ import {
 
 export default function HomePage({
   projects = [],
+  pagination,
+  pageSize,
+  keyword,
   loading = false,
   onRefresh,
+  onSearch,
+  onPageChange,
+  onPageSizeChange,
   onCreateProject,
   onImportProjectCopy,
   onOpenProject,
   onDeleteProject,
 }) {
-  const [keyword, setKeyword] = useState('');
   const [deletingId, setDeletingId] = useState(null);
-
-  const filtered = useMemo(() => {
-    const q = keyword.trim().toLowerCase();
-    if (!q) return projects;
-    return projects.filter(
-      (p) =>
-        String(p.title || p.name || '').toLowerCase().includes(q) ||
-        String(p.book_name || '').toLowerCase().includes(q) ||
-        String(p.category || '').toLowerCase().includes(q)
-    );
-  }, [projects, keyword]);
+  const { page, total, total_pages: totalPages } = pagination;
 
   const handleDelete = async (e, project) => {
     e.stopPropagation();
@@ -62,7 +57,7 @@ export default function HomePage({
         <div>
           <h1 className="text-lg font-bold text-slate-800">项目总览</h1>
           <p className="text-xs text-slate-500">
-            双击项目行或点击「打开」进入工作台继续制作 · 共 {projects.length} 个项目
+            双击项目行或点击「打开」进入工作台继续制作 · {keyword.trim() ? '找到' : '共'} {total} 个项目
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2.5">
@@ -74,8 +69,10 @@ export default function HomePage({
             <input
               type="text"
               value={keyword}
-              onChange={(e) => setKeyword(e.target.value)}
-              placeholder="搜索项目名 / 书名..."
+              onChange={(e) => onSearch(e.target.value)}
+              placeholder="搜索项目名 / 书名 / 赛道"
+              aria-label="搜索项目名、书名或赛道"
+              maxLength={200}
               className="wb-input w-56 pl-8 py-1.5 text-xs"
             />
           </div>
@@ -92,7 +89,7 @@ export default function HomePage({
 
       {/* Project Table */}
       <div className="wb-card overflow-hidden">
-        <div className="overflow-x-auto">
+        <div className="overflow-x-auto" aria-busy={loading}>
           <table className="w-full border-collapse text-left text-sm">
             <thead>
               <tr className="border-b border-[#E5E9F2] bg-[#F8FAFC] text-xs font-semibold text-slate-500">
@@ -107,14 +104,14 @@ export default function HomePage({
               </tr>
             </thead>
             <tbody className="divide-y divide-[#EEF1F7]">
-              {!filtered.length ? (
+              {!projects.length ? (
                 <tr>
                   <td colSpan={8} className="py-16 text-center text-sm text-slate-400">
-                    {loading ? '正在加载项目列表...' : '暂无项目，点击右上角「新建项目」开始制作'}
+                    {loading ? '正在加载项目列表...' : keyword.trim() ? '没有找到匹配的项目' : '暂无项目，点击右上角「新建项目」开始制作'}
                   </td>
                 </tr>
               ) : (
-                filtered.map((p) => {
+                projects.map((p) => {
                   const { totalShots, doneImages, doneAudios } = getCounts(p);
                   const imgPct = totalShots ? Math.round((doneImages / totalShots) * 100) : 0;
                   const audPct = totalShots ? Math.round((doneAudios / totalShots) * 100) : 0;
@@ -243,6 +240,17 @@ export default function HomePage({
             </tbody>
           </table>
         </div>
+        <nav className="flex flex-wrap items-center justify-end gap-3 border-t border-[#EEF1F7] px-4 py-3 text-xs" aria-label="项目分页">
+          <label className="flex items-center gap-2">
+            每页
+            <select className="wb-select text-xs" value={pageSize} onChange={(e) => onPageSizeChange(Number(e.target.value))}>
+              {[25, 50, 100].map((size) => <option key={size} value={size}>{size} 条</option>)}
+            </select>
+          </label>
+          <button type="button" className="wb-btn-secondary text-xs" disabled={loading || page <= 1} onClick={() => onPageChange(page - 1)}>上一页</button>
+          <span aria-live="polite">第 {page} / {totalPages} 页</span>
+          <button type="button" className="wb-btn-secondary text-xs" disabled={loading || page >= totalPages} onClick={() => onPageChange(page + 1)}>下一页</button>
+        </nav>
       </div>
     </div>
   );

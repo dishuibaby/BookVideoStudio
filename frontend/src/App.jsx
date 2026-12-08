@@ -159,8 +159,10 @@ export default function App() {
   const [nav, setNav] = useState('home');
   const [collapsed, setCollapsed] = useState(false);
 
-  const [projects, setProjects] = useState([]);
-  const [projectsLoading, setProjectsLoading] = useState(false);
+  const [projectQuery, setProjectQuery] = useState({ page: 1, pageSize: 25, keyword: '' });
+  const [projectPage, setProjectPage] = useState({ projects: [], page: 1, total: 0, total_pages: 1 });
+  const [projectRefresh, setProjectRefresh] = useState(0);
+  const [projectsLoading, setProjectsLoading] = useState(true);
   const [activeProject, setActiveProject] = useState(null);
   const projectNavigation = useRef(0);
   const [projectDirty, setProjectDirty] = useState(false);
@@ -172,6 +174,7 @@ export default function App() {
   const [commentTemplates, setCommentTemplates] = useState([]);
   const [configErrors, setConfigErrors] = useState({});
   const [queueTasks, setQueueTasks] = useState([]);
+  const [projectTitleMap, setProjectTitleMap] = useState({});
   const [projectPlans, setProjectPlans] = useState([]);
   const [queueView, setQueueView] = useState('projects');
   const [queueCategory, setQueueCategory] = useState('all');
@@ -201,18 +204,29 @@ export default function App() {
     setToasts((prev) => prev.filter((t) => t.id !== id));
   }, []);
 
-  const loadProjects = useCallback(async () => {
+  const refreshProjects = () => setProjectRefresh((current) => current + 1);
+
+  useEffect(() => {
+    if (nav !== 'home') return undefined;
+    const controller = new AbortController();
     setProjectsLoading(true);
-    try {
-      const res = await api.get('/api/projects');
-      const list = Array.isArray(res) ? res : res?.items || res?.projects || [];
-      setProjects(list);
-    } catch (err) {
-      notify(err.message || '加载项目列表失败', 'error');
-    } finally {
-      setProjectsLoading(false);
-    }
-  }, [notify]);
+    const { page, pageSize, keyword } = projectQuery;
+    const params = new URLSearchParams({ page, page_size: pageSize, q: keyword.trim() });
+    const timer = setTimeout(async () => {
+      try {
+        const result = await api.get(`/api/projects/page?${params}`, { signal: controller.signal });
+        if (!controller.signal.aborted) setProjectPage(result);
+      } catch (err) {
+        if (!controller.signal.aborted) notify(err.message || '加载项目列表失败', 'error');
+      } finally {
+        if (!controller.signal.aborted) setProjectsLoading(false);
+      }
+    }, keyword.trim() ? 180 : 0);
+    return () => {
+      clearTimeout(timer);
+      controller.abort();
+    };
+  }, [nav, notify, projectQuery, projectRefresh]);
 
   const loadConfig = useCallback(async () => {
     const [settingsResult, promptsResult] = await Promise.allSettled([api.get('/api/settings'), api.get('/api/prompts')]);
@@ -246,11 +260,12 @@ export default function App() {
     if (manual) setQueueLoading(true);
     try {
       const [res, projectRes] = await Promise.all([
-        api.get('/api/tasks'),
+        api.get('/api/tasks?include_project_titles=true'),
         api.get('/api/project-queue'),
       ]);
       const list = Array.isArray(res) ? res : res?.tasks || res?.items || [];
       setQueueTasks(list);
+      setProjectTitleMap(res?.project_titles || {});
       setProjectPlans(projectRes.plans || []);
     } catch (error) {
       if (manual) notify(error.message || '读取任务队列失败', 'error');
@@ -260,18 +275,9 @@ export default function App() {
   }, [notify]);
 
   useEffect(() => {
-    loadProjects();
     loadConfig();
     loadQueueTasks();
-  }, [loadProjects, loadConfig, loadQueueTasks]);
-
-  const projectTitleMap = useMemo(() => {
-    const map = {};
-    for (const p of projects) {
-      map[p.id] = p.title || p.name || '未命名项目';
-    }
-    return map;
-  }, [projects]);
+  }, [loadConfig, loadQueueTasks]);
 
   const { activeQueueTasks, recentDoneQueueTasks } = useMemo(() => {
     const cutoff = Date.now() - THREE_DAYS_MS;
@@ -400,7 +406,6 @@ export default function App() {
         ratio: '9:16',
         resolution: '2K',
       });
-      await loadProjects();
       showProject(res?.project || res, request);
       if (res?.project?.mirror_sync_pending) notify('项目已创建，副本暂未同步', 'info');
       else notify('已创建新项目', 'success');
@@ -415,7 +420,6 @@ export default function App() {
     const request = ++projectNavigation.current;
     try {
       const result = await api.post('/api/projects/import-copy', { project_path: path.trim() });
-      await loadProjects();
       showProject(result.project, request);
       if (result.project?.mirror_sync_pending) notify('项目已导入，副本暂未同步', 'info');
       else notify('已导入项目副本', 'success');
@@ -430,7 +434,7 @@ export default function App() {
       if (activeProject?.id === projectId) {
         setActiveProject(null);
       }
-      await loadProjects();
+      refreshProjects();
       notify('项目已删除', 'success');
     } catch (err) {
       notify(err.message || '删除项目失败', 'error');
@@ -482,7 +486,6 @@ export default function App() {
           // Keep original text if paragraph formatting fails
         }
       }
-      await loadProjects();
       showProject(proj, request);
       notify('已根据字幕创建新项目并自动分段', 'success');
     } catch (err) {
@@ -919,9 +922,15 @@ export default function App() {
       <main className="flex-1 overflow-y-auto p-4 md:p-5">
         {nav === 'home' ? (
           <HomePage
-            projects={projects}
+            projects={projectPage.projects}
+            pagination={projectPage}
+            pageSize={projectQuery.pageSize}
+            keyword={projectQuery.keyword}
             loading={projectsLoading}
-            onRefresh={loadProjects}
+            onRefresh={refreshProjects}
+            onSearch={(keyword) => setProjectQuery((current) => ({ ...current, keyword, page: 1 }))}
+            onPageChange={(page) => setProjectQuery((current) => ({ ...current, page }))}
+            onPageSizeChange={(pageSize) => setProjectQuery((current) => ({ ...current, pageSize, page: 1 }))}
             onCreateProject={handleCreateProject}
             onImportProjectCopy={handleImportProjectCopy}
             onOpenProject={handleOpenProject}
@@ -941,7 +950,6 @@ export default function App() {
             onDirtyChange={setProjectDirty}
             onProjectUpdated={(updated) => {
               setActiveProject((current) => isCurrentProjectSnapshot(updated, current) ? updated : current);
-              loadProjects();
             }}
             settings={settings}
             commentTemplates={commentTemplates}
