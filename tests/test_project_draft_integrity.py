@@ -23,6 +23,8 @@ sys.path.insert(0, str(workspace / "backend"))
 
 import server
 from app.core import Project, Shot
+from app.draft import _package_shot_image
+from app.media import cropped_image, media_file_digest
 from fastapi.testclient import TestClient
 from studio_project_queue import ProjectQueue
 
@@ -40,6 +42,28 @@ async def check_queue_wakeup():
     finally:
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
+
+
+def check_draft_image_packaging():
+    folder = root / "image-packaging"
+    folder.mkdir()
+    plain, alpha, rotated = (folder / name for name in ("plain.png", "alpha.png", "rotation.png"))
+    out = folder / "out.png"
+    image = Image.new("RGB", (32, 64), "navy")
+    ImageDraw.Draw(image).rectangle((5, 7, 24, 35), fill="orange")
+    image.save(plain, compress_level=1)
+    image.convert("RGBA").save(alpha)
+    rotation = Image.Exif()
+    rotation[274] = 6
+    image.save(rotated, exif=rotation)
+    for source, crop in ((plain, [0, 0, 1, 1]), (plain, [0.25, 0, 0.75, 1]),
+                         (alpha, [0, 0, 1, 1]), (rotated, [0, 0, 1, 1])):
+        expected = cropped_image(source, crop)
+        assert _package_shot_image(source, crop, out) == expected.size
+        with Image.open(out) as actual:
+            assert actual.mode == "RGB" and actual.tobytes() == expected.tobytes()
+        if source == plain and crop == [0, 0, 1, 1]:
+            assert media_file_digest(out) == media_file_digest(plain)
 
 
 def check_mirrors():
@@ -206,6 +230,7 @@ def check_draft():
 
 if __name__ == "__main__":
     asyncio.run(check_queue_wakeup())
+    check_draft_image_packaging()
     check_mirrors()
     check_draft()
     print("PASS: mirror saves keep the latest version without a database write lock; preflight agrees with actual export")

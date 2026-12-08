@@ -6,7 +6,7 @@ from functools import lru_cache
 from PIL import Image
 from .storyboard_state import require_current_storyboard
 from .core import atomic_json,digest,uid,validate_subtitles
-from .media import (cropped_image,motion_values,audio_duration,audio_mix_safety,
+from .media import (cropped_image,motion_values,audio_duration,audio_mix_safety,media_file_digest,
     render_gained_audio,render_looped_bgm)
 from .subtitle_style import validate_subtitle_style,layout_subtitles
 from .image_quality import image_quality_issue,image_upscale_report
@@ -191,6 +191,19 @@ def validate_project(project, *, file_exists=None, picture_issue=draft_picture_i
         except (OSError, ValueError, RuntimeError) as error:
             raise ValueError("背景音乐无法读取或解码") from error
 
+def _package_shot_image(source, crop, destination):
+    if tuple(crop) == (0, 0, 1, 1):
+        with Image.open(source) as original:
+            # Plain RGB PNGs already match the draft format without conversion.
+            if original.format == "PNG" and original.mode == "RGB" and not original.info:
+                original.load()
+                shutil.copy2(source, destination)
+                return original.size
+    with cropped_image(source, crop) as rendered:
+        rendered.save(destination)
+        return rendered.size
+
+
 def build_draft(project,root,progress=lambda _:None):
     import pyJianYingDraft as d
     validate_project(project)
@@ -233,7 +246,7 @@ def build_draft(project,root,progress=lambda _:None):
             if quality["will_upscale"]:
                 image_warnings.append({"shot":n+1,"shot_id":shot.id,**quality})
             image_path=assets/f"{n+1:04d}_{shot.id[:8]}.png"
-            im=cropped_image(shot.image,shot.crop);im.save(image_path)
+            image_width,image_height=_package_shot_image(shot.image,shot.crop,image_path)
             if common_gain<-.0001:
                 audio_path=assets/f"{n+1:04d}_{shot.id[:8]}.wav"
                 render_gained_audio(shot.audio,audio_path,shot.duration_us,common_gain)
@@ -245,8 +258,8 @@ def build_draft(project,root,progress=lambda _:None):
                  else frame_boundary(cursor+shot.duration_us,project.fps))
             duration=end-start
             # Jianying's native still image at scale=1 fits inside the canvas.
-            fit=min(project.width/im.width,project.height/im.height)
-            cover=max(project.width/im.width,project.height/im.height)
+            fit=min(project.width/image_width,project.height/image_height)
+            cover=max(project.width/image_width,project.height/image_height)
             base=(cover/fit if shot.fit=="cover" else 1)*shot.scale
             resolved=resolve_dynamics(shot,project,n)
             z0,z1,x0,x1,y0,y1=motion_values(shot) if resolved['legacy'] else (1,1,shot.x,shot.x,shot.y,shot.y)
@@ -317,7 +330,7 @@ def build_draft(project,root,progress=lambda _:None):
                     tm_duration=timeline_end)
             atomic_json(stage/filename,data)
         for path in assets.iterdir():
-            manifest.append({"path":"materials/"+path.name,"sha256":digest(path.read_bytes()),"bytes":path.stat().st_size})
+            manifest.append({"path":"materials/"+path.name,"sha256":media_file_digest(path),"bytes":path.stat().st_size})
         audio_summary={"narration_count":len(project.shots),"narration_duration_us":timeline_end,
             "background_music_included":bool(bgm_source)}
         image_quality={"upscale_warning_count":len(image_warnings),"warnings":image_warnings}
