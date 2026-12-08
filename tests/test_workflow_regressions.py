@@ -67,6 +67,22 @@ with TestClient(server.app, base_url="http://127.0.0.1") as client:
     assert client.post("/api/session").status_code == 403
     assert client.post("/api/session", headers={"X-Studio-Client": "workbench", "Origin": "https://audit.example"}).status_code == 403
     client.post("/api/session", headers={"X-Studio-Client": "workbench"}).raise_for_status()
+    task_fixture = create(client, {"working_text": "Task fixture", "shots": [{"text": "Task fixture"}]})
+    fixture_pid = task_fixture["id"]
+    fixture_shot = task_fixture["shots"][0]["id"]
+    queue_args = {"pid": fixture_pid, "payload": {"shot_ref": fixture_shot}}
+    with patch.object(server.store, "load", wraps=server.store.load) as load:
+        signature, outputs = server._prepare_queue_request("images", queue_args)
+        assert load.call_count == 1 and outputs == {fixture_shot: ""}
+    change = server.store.load(fixture_pid)
+    change.shots[0].text = "New narration"
+    server.store.save(change)
+    assert server._queue_fingerprint("images", queue_args) != signature
+    routes = {route.path: route.endpoint for route in server.app.routes if "POST" in (getattr(route, "methods", None) or ())}
+    for old, current in (("shots/split", "split"), ("shots/prompts", "prompts"), ("shots/batch-images", "images"),
+                         ("audio/batch", "audio/tts"), ("cover/suggest", "cover/extract"), ("export/jianying", "export")):
+        assert routes[f"/api/projects/{{pid}}/{old}"] is routes[f"/api/projects/{{pid}}/{current}"]
+    print("PASS: compatible URLs share commands and task receipts use one snapshot with fresh revalidation")
     source_text = "第一段发生在1900年。第二段说的是同一个人。"
     copy_text = "这是一份独立的口播稿。"
     review_project = create(client, {"original_text": source_text, "working_text": copy_text})

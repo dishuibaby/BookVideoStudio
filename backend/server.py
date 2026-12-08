@@ -186,7 +186,7 @@ from app.workflow import (
 )
 
 queue_dispatch = QueueDispatch(tasks, lambda kind, args: _queue_fingerprint(kind, args),
-                               lambda row: _reconcile_queue_task(row), lambda kind, args: _queue_outputs(kind, args),
+                               lambda row: _reconcile_queue_task(row), lambda kind, args: _prepare_queue_request(kind, args),
                                lambda row: _resume_queue_provider(row))
 project_queue = ProjectQueue(tasks, lambda *args, **kwargs: _project_queue_inputs(*args, **kwargs),
                              lambda *args: _submit_project_step(*args))
@@ -1176,7 +1176,11 @@ def _draft_blockers(project, row, file_exists, material_inputs, validate_export)
         if not blockers:
             playlist = json.loads(row["playlist_json"]) if project.bgm_mode == "custom" and row["playlist_json"] else []
             _validate_draft_supplements(project, cover, playlist)
-            validate_export(_prepare_export_project(project))
+            export_project = _prepare_export_project(project)
+            if len(playlist) > 1:
+                # All inputs have passed decoding. Export replaces the old selection with their compiled track.
+                export_project.bgm = playlist[0]
+            validate_export(export_project)
     except (OSError, ValueError) as exc:
         blockers.append(str(exc))
     return blockers
@@ -2990,6 +2994,7 @@ def api_confirm_copy(pid: str, payload: dict[str, Any] = Body(...)):
 
 
 @app.post("/api/projects/{pid}/split")
+@app.post("/api/projects/{pid}/shots/split", name="api_project_shots_split")
 @queue_dispatch.operation("split", "force max_shots min_shots mode regenerate text")
 async def api_project_split(pid: str, payload: dict[str, Any] = Body(default_factory=dict)) -> dict[str, Any]:
     initial = _load_project_or_404(pid)
@@ -3225,6 +3230,7 @@ async def _prepare_image_prompts(project, indices, token, update, *, narration=N
 
 
 @app.post("/api/projects/{pid}/prompts")
+@app.post("/api/projects/{pid}/shots/prompts", name="api_project_shots_prompts")
 @queue_dispatch.operation("prompts", "narration shot_index shot_ref")
 async def api_project_prompts(pid: str, payload: dict[str, Any] = Body(default_factory=dict)) -> dict[str, Any]:
     _load_project_or_404(pid)
@@ -3350,6 +3356,7 @@ async def _limited(kind, call, *args, **kwargs):
 
 
 @app.post("/api/projects/{pid}/images")
+@app.post("/api/projects/{pid}/shots/batch-images", name="api_project_shots_batch_images")
 @queue_dispatch.operation("images", "concurrency duplicate_policy image_prompt only_missing shot_index shot_ref")
 async def api_project_images(pid: str, payload: dict[str, Any] = Body(default_factory=dict)) -> dict[str, Any]:
     initial = _load_project_or_404(pid)
@@ -3729,6 +3736,7 @@ def api_accept_material(pid: str, shot_ref: str, payload: dict[str, Any] = Body(
 
 
 @app.post("/api/projects/{pid}/cover/extract")
+@app.post("/api/projects/{pid}/cover/suggest", name="api_project_cover_suggest")
 @queue_dispatch.operation("cover_extract", "layout_style main_title style_key")
 async def api_cover_extract(pid: str, payload: dict[str, Any] = Body(default_factory=dict)) -> dict[str, Any]:
     _load_project_or_404(pid)
@@ -4062,6 +4070,7 @@ def _resegment_shot_subtitles(
 
 
 @app.post("/api/projects/{pid}/audio/tts")
+@app.post("/api/projects/{pid}/audio/batch", name="api_project_audio_batch")
 @queue_dispatch.operation("tts", "concurrency duplicate_policy only_missing shot_index shot_ref")
 async def api_project_tts(pid: str, payload: dict[str, Any] = Body(default_factory=dict)) -> dict[str, Any]:
     initial = _load_project_or_404(pid)
@@ -4421,6 +4430,7 @@ def _relocate_draft_folder(src_dir: Path, target_dir: Path) -> None:
 
 
 @app.post("/api/projects/{pid}/export")
+@app.post("/api/projects/{pid}/export/jianying", name="api_project_export_jianying")
 @queue_dispatch.operation("export", "draft_root only_missing overwrite_existing")
 async def api_project_export(pid: str, payload: dict[str, Any] = Body(default_factory=dict)) -> dict[str, Any]:
     _load_project_or_404(pid)
@@ -4865,6 +4875,14 @@ def _alignment_step_progress(update, total):
     return report
 
 
+async def _cut_project_recording(project, source, plan, full_text, update):
+    return await asyncio.to_thread(
+        apply_alignment_plan_to_project,
+        project, store.project_dir(project) / "recordings" / uid(),
+        source, plan, full_text, _alignment_step_progress(update, len(plan)),
+    )
+
+
 async def _submit_alignment(payload, plan: list[dict[str, Any]], preview_input=None):
     project_id = str(payload.get("project_id") or "").strip()
     src_path = str(payload.get("src_path") or "").strip()
@@ -4908,17 +4926,7 @@ async def _submit_alignment(payload, plan: list[dict[str, Any]], preview_input=N
         original = copy.deepcopy(proj.shots)
         original_text = _recording_text_snapshot(proj)
 
-        step_cb = _alignment_step_progress(update, len(plan))
-
-        applied = await asyncio.to_thread(
-            apply_alignment_plan_to_project,
-            proj,
-            store.project_dir(proj) / "recordings" / uid(),
-            src_path,
-            plan,
-            full_text,
-            step_cb,
-        )
+        applied = await _cut_project_recording(proj, src_path, plan, full_text, update)
         if token.event.is_set():
             bridge.remember_material_inputs(proj)
             bridge.preserve_task_candidate(proj)
@@ -5732,7 +5740,7 @@ def api_lab_history(kind: str):
 
 
 def _queue_project_and_shots(args):
-    project = _load_project_or_404(args["pid"]) if args.get("pid") else None
+    project = _load_project_or_404(args["pid"], track_changes=False) if args.get("pid") else None
     payload = args.get("payload") or {}
     ref = payload.get("shot_ref", payload.get("shot_index"))
     selected = project.shots if project else []
@@ -5741,8 +5749,8 @@ def _queue_project_and_shots(args):
     return project, selected
 
 
-def _queue_fingerprint(kind, args):
-    project, shots = _queue_project_and_shots(args)
+def _queue_fingerprint(kind, args, selection=None):
+    project, shots = selection if selection is not None else _queue_project_and_shots(args)
     payload = {key: value for key, value in (args.get("payload") or {}).items()
                if value is not None and key not in {"duplicate_policy", "concurrency", "only_missing", "shot_ref", "shot_index"}}
     if project is None:
@@ -5774,15 +5782,16 @@ def _queue_fingerprint(kind, args):
     return digest([kind, project.id, payload, source])
 
 
-def _queue_outputs(kind, args):
-    project, shots = _queue_project_and_shots(args)
+def _prepare_queue_request(kind, args):
+    selection = _queue_project_and_shots(args)
+    project, shots = selection
+    outputs = {}
     if kind in {"images", "tts"}:
         attribute = "image" if kind == "images" else "audio"
-        return {shot.id: getattr(shot, attribute) for shot in shots}
-    if kind == "export":
-        return {out["path"]: True for out in project.exports
-                if isinstance(out, dict) and out.get("path")}
-    return {}
+        outputs = {shot.id: getattr(shot, attribute) for shot in shots}
+    elif kind == "export":
+        outputs = {out["path"]: True for out in project.exports if isinstance(out, dict) and out.get("path")}
+    return _queue_fingerprint(kind, args, selection), outputs
 
 
 def _reconcile_queue_task(row):
@@ -5791,8 +5800,9 @@ def _reconcile_queue_task(row):
     if kind not in {"images", "tts", "export"}:
         return None
     try:
-        project, shots = _queue_project_and_shots(args)
-        if _queue_fingerprint(kind, args) != row["signature"]:
+        selection = _queue_project_and_shots(args)
+        project, shots = selection
+        if _queue_fingerprint(kind, args, selection) != row["signature"]:
             return None
         old_outputs = row["request"].get("outputs", {})
         if kind == "export":
@@ -5833,10 +5843,11 @@ def _resume_queue_provider(row):
         return ""
     args = row["request"]["args"]
     try:
-        project, shots = _queue_project_and_shots(args)
+        selection = _queue_project_and_shots(args)
+        project, shots = selection
         if not (args.get("payload") or {}).keys() & {"shot_index", "shot_ref"} or len(shots) != 1:
             return ""
-        if _queue_fingerprint("images", args) != row["signature"]:
+        if _queue_fingerprint("images", args, selection) != row["signature"]:
             return ""
         attempt = store.attempt_by_id(ids[0])
         if (not attempt or attempt["kind"] != "image" or attempt["scope"] != f"{project.id}/{shots[0].id}"
@@ -6348,24 +6359,9 @@ async def api_project_copy_rewrite(pid: str, payload: dict[str, Any] = Body(defa
     return await api_project_rewrite(pid, {**payload, "role": "rewrite"})
 
 
-@app.post("/api/projects/{pid}/shots/split")
-async def api_project_shots_split(pid: str, payload: dict[str, Any] = Body(default_factory=dict)) -> dict[str, Any]:
-    return await api_project_split(pid, payload)
-
-
-@app.post("/api/projects/{pid}/shots/prompts")
-async def api_project_shots_prompts(pid: str, payload: dict[str, Any] = Body(default_factory=dict)) -> dict[str, Any]:
-    return await api_project_prompts(pid, payload)
-
-
 @app.post("/api/projects/{pid}/shots/first-image")
 async def api_project_shots_first_image(pid: str, payload: dict[str, Any] = Body(default_factory=dict)) -> dict[str, Any]:
     return await api_project_images(pid, {**payload, "shot_index": 0})
-
-
-@app.post("/api/projects/{pid}/shots/batch-images")
-async def api_project_shots_batch_images(pid: str, payload: dict[str, Any] = Body(default_factory=dict)) -> dict[str, Any]:
-    return await api_project_images(pid, payload)
 
 
 @app.put("/api/projects/{pid}/shots/{shot_ref}")
@@ -6428,11 +6424,6 @@ def api_select_shot_image(pid: str, shot_ref: str, payload: dict[str, Any] = Bod
     if not in_history or not _managed_file(path, "projects"):
         raise HTTPException(status_code=404, detail="历史图片文件不存在")
     return api_restore_shot_history(pid, shot_ref, {"kind": "image", "path": path})
-
-
-@app.post("/api/projects/{pid}/audio/batch")
-async def api_project_audio_batch(pid: str, payload: dict[str, Any] = Body(default_factory=dict)) -> dict[str, Any]:
-    return await api_project_tts(pid, payload)
 
 
 @app.post("/api/projects/{pid}/audio/align-upload")
@@ -6618,16 +6609,6 @@ async def api_project_audio_apply_alignment(
         "project_updated": payload.get("project_updated"),
     }
     return await _submit_alignment(mapped, norm_plan, preview_input)
-
-
-@app.post("/api/projects/{pid}/cover/suggest")
-async def api_project_cover_suggest(pid: str, payload: dict[str, Any] = Body(default_factory=dict)) -> dict[str, Any]:
-    return await api_cover_extract(pid, payload)
-
-
-@app.post("/api/projects/{pid}/export/jianying")
-async def api_project_export_jianying(pid: str, payload: dict[str, Any] = Body(default_factory=dict)) -> dict[str, Any]:
-    return await api_project_export(pid, payload)
 
 
 # ── Standalone Tools Aliases ─────────────────────────────────────────────────
@@ -6930,15 +6911,7 @@ async def api_tools_subtitle_match_project(
             asr_stub["duration_us"] = actual_us
             update("正在按镜头定位字幕时间", phase="match")
             plan = _plan_recording_alignment(asr_stub, norm_cues, proj.shots)
-            await asyncio.to_thread(
-                apply_alignment_plan_to_project,
-                proj,
-                store.project_dir(proj) / "recordings" / uid(),
-                str(saved_path),
-                plan,
-                full_text,
-                _alignment_step_progress(update, len(plan)),
-            )
+            await _cut_project_recording(proj, str(saved_path), plan, full_text, update)
         else:
             update("正在将字幕分配到镜头", phase="match")
             if not proj.shots:

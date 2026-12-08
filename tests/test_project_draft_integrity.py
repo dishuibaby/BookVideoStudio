@@ -131,6 +131,22 @@ def check_draft():
         assert task["status"] == "succeeded", task["error"]
         assert (Path(task["result"]["export_path"]) / "draft_content.json").is_file()
 
+        # A multi-track playlist replaces the old selection when the draft is packed.
+        bgm_folder = folder / "bgm"
+        bgm_folder.mkdir()
+        old = bgm_folder / "old.wav"
+        old.write_bytes(b"invalid legacy selection")
+        playlist = [bgm_folder / f"part-{index}.wav" for index in range(2)]
+        for part in playlist:
+            part.write_bytes(audio.read_bytes())
+        editing = server.store.load(project.id)
+        editing.bgm_mode, editing.bgm = "custom", str(old)
+        server.store.save(editing)
+        server.store.set_setting(f"studio_bgm_playlist:{project.id}", list(map(str, playlist)))
+        assert not preflight()
+        task = export()
+        assert task["status"] == "succeeded", task["error"]
+
 
 if __name__ == "__main__":
     check_mirrors()
