@@ -282,8 +282,8 @@ def analyze_copy_overlap(
 
     # 2. 4-gram overlap percentage (closer to plagiarism detectors than full-text diff)
     gram_n = 4
-    if len(cand_norm) >= gram_n and len(src_norm) >= gram_n:
-        src_grams = {src_norm[i : i + gram_n] for i in range(len(src_norm) - gram_n + 1)}
+    src_grams = {src_norm[i : i + gram_n] for i in range(len(src_norm) - gram_n + 1)}
+    if len(cand_norm) >= gram_n and src_grams:
         cand_grams = [cand_norm[i : i + gram_n] for i in range(len(cand_norm) - gram_n + 1)]
         matched_grams = sum(1 for g in cand_grams if g in src_grams and not _is_protected_span(g, protected_norms, gram_n))
         gram_overlap_pct = round(matched_grams / max(1, len(cand_grams)) * 100.0, 1)
@@ -303,10 +303,9 @@ def analyze_copy_overlap(
     paragraphs = [p.strip() for p in re.split(r"\n+", cand) if p.strip()]
     for idx, para in enumerate(paragraphs, 1):
         p_norm, _ = _normalize_with_mapping(para)
-        if len(p_norm) >= gram_n and len(src_norm) >= gram_n:
-            src_grams_set = {src_norm[i : i + gram_n] for i in range(len(src_norm) - gram_n + 1)}
+        if len(p_norm) >= gram_n and src_grams:
             p_grams = [p_norm[i : i + gram_n] for i in range(len(p_norm) - gram_n + 1)]
-            hits = sum(1 for g in p_grams if g in src_grams_set and not _is_protected_span(g, protected_norms, gram_n))
+            hits = sum(1 for g in p_grams if g in src_grams and not _is_protected_span(g, protected_norms, gram_n))
             p_pct = round(hits / max(1, len(p_grams)) * 100.0, 1)
         else:
             p_pct = 0.0

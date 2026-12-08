@@ -96,7 +96,10 @@ class ProjectQueue:
         self.tasks.queue.save_plan(plan)
 
     async def _advance(self, plan):
-        current = self.inspect(plan["project_id"], plan["mode"])
+        current = await asyncio.to_thread(self.inspect, plan["project_id"], plan["mode"])
+        latest = self.tasks.queue.plan(plan["id"])
+        if latest is None or latest["updated"] != plan["updated"]:
+            return
         plan["progress"] = current["progress"]
         if current["signature"] != plan["signature"] or self._prompt_changed(plan, current):
             self._set(plan, "waiting_confirmation", "项目内容或生成设置已变化，请核对后继续")
