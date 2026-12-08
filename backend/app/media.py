@@ -1,9 +1,9 @@
 from __future__ import annotations
-import io,json,math,os,re,shutil,subprocess,sys
+import hashlib,io,json,math,os,re,shutil,subprocess,sys
 from functools import lru_cache
 from pathlib import Path
 from PIL import Image,ImageOps
-from .core import digest,uid
+from .core import uid
 from .dynamics import resolve_dynamics,preview_values
 
 def executable(name,configured=""):
@@ -155,16 +155,35 @@ def render_looped_bgm(source,destination,duration_us,*,gain_db=0.0,fade_out_us=2
         filters+=f",afade=t=out:ss={frames-fade_frames}:ns={fade_frames}"
     return _render_audio(source,destination,filters,channels=channels,
                          sample_rate=sample_rate,ffmpeg=ffmpeg,loop=True)
-def managed_copy(source,directory,kind="source"):
-    source=Path(source)
-    if not source.is_file():raise ValueError("素材文件不存在")
-    data=source.read_bytes()
-    if kind=="image":
-        with Image.open(io.BytesIO(data)) as im:im.verify()
-    dest=Path(directory)/(digest(data)[:20]+source.suffix.lower());dest.parent.mkdir(parents=True,exist_ok=True)
-    if not dest.exists():
-        tmp=dest.with_suffix(dest.suffix+".part");tmp.write_bytes(data);os.replace(tmp,dest)
-    return str(dest)
+def media_file_digest(path):
+    with Path(path).open("rb") as source:
+        return hashlib.file_digest(source, "sha256").hexdigest()
+
+
+def managed_copy(source,directory,kind="source",*,sha256=None):
+    source, directory = Path(source), Path(directory)
+    if not source.is_file():
+        raise ValueError("素材文件不存在")
+    directory.mkdir(parents=True, exist_ok=True)
+    tmp = directory / f".{uid()}.part"
+    try:
+        checksum = hashlib.sha256()
+        with source.open("rb") as reader, tmp.open("xb") as writer:
+            for block in iter(lambda: reader.read(1024 * 1024), b""):
+                writer.write(block)
+                checksum.update(block)
+        fingerprint = checksum.hexdigest()
+        if sha256 is not None and sha256 != fingerprint:
+            raise ValueError("素材在复制时发生变化，请重新选择")
+        if kind == "image":
+            with Image.open(tmp) as image:
+                image.verify()
+        dest = directory / (fingerprint[:20] + source.suffix.lower())
+        if not dest.exists():
+            os.replace(tmp,dest)
+        return str(dest)
+    finally:
+        tmp.unlink(missing_ok=True)
 def save_image(data,destination):
     destination=Path(destination);destination.parent.mkdir(parents=True,exist_ok=True)
     with Image.open(io.BytesIO(data)) as im:

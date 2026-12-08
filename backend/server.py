@@ -104,7 +104,7 @@ from app.intake import (
     save_intake_config,
     transcribe_via_doubao_asr,
 )
-from app.media import audio_duration, compose_frame, concat_audio, managed_copy
+from app.media import audio_duration, compose_frame, concat_audio, managed_copy, media_file_digest
 from app.paragraph_storyboard import (
     ECONOMY_MODE,
     lock_paragraph_budget,
@@ -153,6 +153,7 @@ from app.subtitle_style import (
     layout_subtitles,
     overlay_subtitle,
     split_caption_text,
+    validate_subtitle_style,
 )
 from app.title_results import (
     TITLE_OUTPUT_CONTRACT,
@@ -2108,16 +2109,23 @@ def _rule_format_paragraphs(text: str, target_chars: int = 120) -> str:
     if len(existing) >= 2 and max(len(p) for p in existing) <= 260:
         return "\n\n".join(existing)
     # Collapse single-line caption breaks into continuous text before re-paragraphing
-    compact = re.sub(r"\s*\n+\s*", "", raw)
+    compact = re.sub(
+        r"[^\S\n]*\n+[^\S\n]*",
+        lambda match: " " if (
+            re.fullmatch(r"[A-Za-z0-9]", raw[match.start() - 1:match.start()])
+            and re.fullmatch(r"[A-Za-z0-9]", raw[match.end():match.end() + 1])
+        ) else "",
+        raw,
+    )
     # Split by sentence-ending punctuation
-    sentences = [s.strip() for s in re.split(r"(?<=[。！？!?])", compact) if s.strip()]
+    sentences = [s for s in re.split(r"(?<=[。！？!?])", compact) if s.strip()]
     if len(sentences) <= 1:
         # No sentence punctuation: split by commas or fixed char window
-        clauses = [c.strip() for c in re.split(r"(?<=[，,；;])", compact) if c.strip()]
+        clauses = [c for c in re.split(r"(?<=[，,；;])", compact) if c.strip()]
         if len(clauses) <= 1:
-            chunks = [compact[i : i + target_chars] for i in range(0, len(compact), target_chars)]
-            return "\n\n".join(chunks)
-        sentences = clauses
+            sentences = re.findall(r"[A-Za-z0-9]+(?:[.'’_\-][A-Za-z0-9]+)*|\s+|.", compact)
+        else:
+            sentences = clauses
     paragraphs: list[str] = []
     buf = ""
     for sent in sentences:
@@ -2161,6 +2169,9 @@ async def _format_text_paragraphs_ai(
 
 
 def _paragraph_content_preserved(source: str, formatted: str) -> bool:
+    word = r"[A-Za-z0-9]+(?:[.'’_\-][A-Za-z0-9]+)*"
+    if re.findall(word, source) != re.findall(word, formatted):
+        return False
     original = "".join(source.split())
     position = 0
     for char in "".join(formatted.split()):
@@ -3558,6 +3569,20 @@ async def api_project_images(pid: str, payload: dict[str, Any] = Body(default_fa
     return _task_submission(rec)
 
 
+def _copy_upload(file, destination):
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with destination.open("xb") as stream:
+        shutil.copyfileobj(file.file, stream)
+
+
+async def _archive_uploaded_file(file, folder):
+    name = Path((file.filename or "audio.mp3").replace("\\", "/")).name
+    name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", name).rstrip(" .") or "audio.mp3"
+    destination = folder / f"{uid()[:10]}_{name}"
+    await asyncio.to_thread(_copy_upload, file, destination)
+    return destination
+
+
 @app.post("/api/projects/{pid}/shots/{shot_ref}/upload-image")
 async def api_upload_shot_image(
     pid: str, shot_ref: str, file: UploadFile = File(...)
@@ -3565,14 +3590,16 @@ async def api_upload_shot_image(
     p = _load_project_or_404(pid)
     shot_idx = _resolve_shot_index(p, shot_ref)
     suffix = Path(file.filename or "upload.png").suffix.lower() or ".png"
-    raw = await file.read()
     with tempfile.TemporaryDirectory(prefix="bv_up_img_") as td:
         tmp_path = Path(td) / f"upload{suffix}"
-        tmp_path.write_bytes(raw)
-        dest = managed_copy(tmp_path, store.project_dir(p) / "images" / "imported", kind="image")
+        await asyncio.to_thread(_copy_upload, file, tmp_path)
+        checksum = await asyncio.to_thread(media_file_digest, tmp_path)
+        dest = await asyncio.to_thread(
+            managed_copy, tmp_path, store.project_dir(p) / "images" / "imported", kind="image", sha256=checksum,
+        )
     shot = p.shots[shot_idx]
     shot.image = dest
-    shot.image_hash = digest(raw)
+    shot.image_hash = checksum
     shot.image_history.append(
         {
             "path": dest,
@@ -3596,13 +3623,19 @@ async def api_upload_shot_audio(
     shot_idx = _resolve_shot_index(p, shot_ref)
     original = copy.deepcopy(p.shots[shot_idx])
     suffix = Path(file.filename or "upload.mp3").suffix.lower() or ".mp3"
-    raw = await file.read()
+    staged = tempfile.TemporaryDirectory(prefix="bv_up_aud_")
+    tmp_path = Path(staged.name) / f"upload{suffix}"
+    try:
+        await asyncio.to_thread(_copy_upload, file, tmp_path)
+    except BaseException:
+        staged.cleanup()
+        raise
+
     async def work(token, update):
-        token.check()
-        update("正在读取音频并测量时长", phase="audio_process")
-        with tempfile.TemporaryDirectory(prefix="bv_up_aud_") as td:
-            tmp_path = Path(td) / f"upload{suffix}"
-            await asyncio.to_thread(tmp_path.write_bytes, raw)
+        with staged as td:
+            token.check()
+            update("正在读取音频并测量时长", phase="audio_process")
+            checksum = await asyncio.to_thread(media_file_digest, tmp_path)
             audio_source = tmp_path
             if suffix in (".mp4", ".mov", ".mkv", ".avi", ".webm", ".flv", ".m4v"):
                 extracted_wav = Path(td) / "extracted.wav"
@@ -3628,14 +3661,17 @@ async def api_upload_shot_audio(
                     ],
                 )
                 audio_source = extracted_wav
-            dest = await asyncio.to_thread(managed_copy, audio_source, store.project_dir(p) / "audio" / "imported", kind="audio")
+            dest = await asyncio.to_thread(
+                managed_copy, audio_source, store.project_dir(p) / "audio" / "imported",
+                kind="audio", sha256=checksum if audio_source == tmp_path else None,
+            )
         token.check()
         dur_us = await asyncio.to_thread(audio_duration, dest)
         token.check()
         shot = p.shots[shot_idx]
         shot.audio = dest
         shot.duration_us = dur_us
-        shot.audio_hash = digest(raw)
+        shot.audio_hash = checksum
         shot.subtitles = []
         if shot.text.strip():
             shot.subtitles = [
@@ -4293,9 +4329,9 @@ def api_preview_frame(pid: str, payload: dict[str, Any] = Body(default_factory=d
     for fld in (
         "subtitle_preset",
         "subtitle_font",
-    "subtitle_intro",
-    "subtitle_outro",
-    "subtitle_loop",
+        "subtitle_intro",
+        "subtitle_outro",
+        "subtitle_loop",
         "subtitle_size",
         "subtitle_y",
         "subtitle_color",
@@ -4317,7 +4353,18 @@ def api_preview_frame(pid: str, payload: dict[str, Any] = Body(default_factory=d
     ):
         if fld in payload and payload[fld] is not None:
             setattr(p, fld, payload[fld])
-    w, h = int(p.width or 1080), int(p.height or 1920)
+    try:
+        validate_subtitle_style(p)
+    except (ValueError, TypeError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if type(p.title_template_version) is not int or p.title_template_version not in (0, 1):
+        raise HTTPException(status_code=400, detail="标题样式版本无效")
+    w, h, invalid_canvas = _canvas_dimensions({"width": p.width, "height": p.height})
+    if invalid_canvas or any(type(shot.duration_us) is not int or shot.duration_us <= 0 for shot in p.shots):
+        raise HTTPException(status_code=400, detail="画布尺寸或镜头时长无效")
+    opacity = _validated_disclaimer_opacity(
+        payload["disclaimer_opacity"] if "disclaimer_opacity" in payload else _disclaimer_opacity(p)
+    )
     factor = 640 / max(w, h)
     canvas = (max(1, round(w * factor)), max(1, round(h * factor)))
 
@@ -4327,10 +4374,6 @@ def api_preview_frame(pid: str, payload: dict[str, Any] = Body(default_factory=d
     if p.shots and 0 <= shot_idx < len(p.shots):
         frame_us = sum(shot.duration_us for shot in p.shots[:shot_idx])
         shot = p.shots[shot_idx]
-        if shot.image and Path(shot.image).is_file():
-            frame = _preview_background(p, shot_idx, canvas)
-        else:
-            frame = Image.new("RGB", canvas, "#141821")
         laid_out = layout_subtitles(p, shot.subtitles) if shot.subtitles else []
         if cue_idx >= max(1, len(laid_out)):
             raise HTTPException(status_code=400, detail="预览字幕超出范围")
@@ -4339,6 +4382,11 @@ def api_preview_frame(pid: str, payload: dict[str, Any] = Body(default_factory=d
             frame_us += laid_out[cue_idx]["start_us"]
         else:
             caption = (shot.text or "").strip()[: max(4, p.subtitle_max_chars)]
+        try:
+            frame = (_preview_background(p, shot_idx, canvas) if shot.image and Path(shot.image).is_file()
+                     else Image.new("RGB", canvas, "#141821"))
+        except (OSError, TypeError, ValueError, Image.DecompressionBombError) as exc:
+            raise HTTPException(status_code=400, detail="无法读取镜头图片或构图参数无效") from exc
     else:
         if cue_idx:
             raise HTTPException(status_code=400, detail="预览字幕超出范围")
@@ -4346,7 +4394,6 @@ def api_preview_frame(pid: str, payload: dict[str, Any] = Body(default_factory=d
         caption = "字幕效果预览示例"
 
     total_us = sum(shot.duration_us for shot in p.shots) or 2_000_000
-    opacity = _validated_disclaimer_opacity(payload.get("disclaimer_opacity", _disclaimer_opacity(p)))
     rendered = overlay_project_titles(overlay_subtitle(frame, p, caption), p, frame_us, total_us, opacity)
     buf = io.BytesIO()
     rendered.save(buf, format="PNG")
@@ -4650,13 +4697,7 @@ async def api_whisper_transcribe(
     project_id: str = Form(""),
     merge_short_sec: float = Form(0),
 ) -> dict[str, Any]:
-    uploads_dir = store.root / "uploads"
-    uploads_dir.mkdir(parents=True, exist_ok=True)
-    orig_name = Path(file.filename or "audio.mp3").name
-    safe_name = f"{uid()[:10]}_{orig_name}"
-    saved_path = uploads_dir / safe_name
-    raw_bytes = await file.read()
-    saved_path.write_bytes(raw_bytes)
+    saved_path = await _archive_uploaded_file(file, store.root / "uploads")
 
     whisper_url, whisper_model = _whisper_configuration(model_override=model)
 
@@ -5720,7 +5761,7 @@ def api_lab_history(kind: str):
     if kind not in {"image", "tts", "subtitle"}:
         raise HTTPException(status_code=404, detail="未知工具")
     items = []
-    for entry in store.lab_list(kind)[:40]:
+    for entry in store.lab_list(kind, limit=40):
         try:
             info = json.loads(entry["data"])
             if not isinstance(info, dict):
@@ -6446,16 +6487,7 @@ async def api_project_audio_align_upload(
     effective_cal = (calibration_mode or calibrate_mode or cal_mode or "local").strip()
 
     original_dir = store.project_dir(project) / "audio" / "imported" / "full"
-    orig_name = Path((file.filename or "audio.mp3").replace("\\", "/")).name
-    safe_name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", orig_name).rstrip(" .") or "audio.mp3"
-    saved_path = original_dir / f"{uid()[:10]}_{safe_name}"
-
-    def archive_audio():
-        original_dir.mkdir(parents=True, exist_ok=True)
-        with saved_path.open("xb") as destination:
-            shutil.copyfileobj(file.file, destination)
-
-    await asyncio.to_thread(archive_audio)
+    saved_path = await _archive_uploaded_file(file, original_dir)
     whisper_url, whisper_model = _whisper_configuration(model_override=model)
 
     async def work(token, update):
@@ -6881,13 +6913,7 @@ async def api_tools_subtitle_match_project(
         "words": [],
     }
 
-    saved_path = None
-    if file is not None:
-        uploads_dir = store.root / "uploads"
-        uploads_dir.mkdir(parents=True, exist_ok=True)
-        orig_name = Path(file.filename or "audio.mp3").name
-        saved_path = uploads_dir / f"{uid()[:10]}_{orig_name}"
-        saved_path.write_bytes(await file.read())
+    saved_path = await _archive_uploaded_file(file, store.root / "uploads") if file is not None else None
 
     expected_input = _alignment_input(initial)
 

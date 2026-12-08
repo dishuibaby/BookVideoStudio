@@ -126,7 +126,9 @@ with TestClient(server.app, base_url="http://127.0.0.1") as client:
         server.store.set_setting("copy_strict_wenpp_gate", False)
 
     for invalid in ({"shot_index": "abc"}, {"cue_index": 1.5}, {"cue_index": True},
-                    {"shot_index": -1}, {"shot_index": 1}, {"cue_index": 1}):
+                    {"shot_index": -1}, {"shot_index": 1}, {"cue_index": 1},
+                    {"subtitle_y": []}, {"subtitle_size": "wrong"}, {"subtitle_color": "none"},
+                    {"title_template_version": 27}, {"disclaimer_opacity": 9}):
         assert client.post(review_route + "/preview-frame", json=invalid).status_code == 400
     assert client.post(review_route + "/preview-frame", json={"shot_index": "0"}).headers["content-type"] == "image/png"
     print("PASS: WenPP binds both texts, and invalid media preview indices return 400")
@@ -159,6 +161,12 @@ with TestClient(server.app, base_url="http://127.0.0.1") as client:
         model_output = "本书售价20.26元。"
         formatted = client.post(guard_route + "/format-paragraphs", json={"text": "本书售价2026元"}).raise_for_status().json()
         assert not formatted["used_ai"] and "2026" in formatted["text"]
+        model_output = "A boatis waiting."
+        formatted = client.post(guard_route + "/format-paragraphs", json={"text": "A boat\nis waiting."}).raise_for_status().json()
+        assert formatted == {"text": "A boat is waiting.", "used_ai": False}
+        model_output = "The boat? Is ready."
+        formatted = client.post(guard_route + "/format-paragraphs", json={"text": "The boat Is ready."}).raise_for_status().json()
+        assert formatted == {"text": model_output, "used_ai": True}
     print("PASS: truncated copy is rejected and paragraph formatting preserves facts")
 
     listing = create(client, {"working_text": copy_text, "shots": [{"text": copy_text}]})

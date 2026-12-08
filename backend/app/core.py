@@ -471,8 +471,9 @@ class Store:
         with self.connect() as c:
             return c.execute("SELECT 1 FROM lab WHERE kind=? AND path=? LIMIT 1",
                              (str(kind),str(path))).fetchone() is not None
-    def lab_list(self,kind):
-        with self.connect() as c:return [dict(r) for r in c.execute("SELECT * FROM lab WHERE kind=? ORDER BY created DESC",(kind,))]
+    def lab_list(self,kind,*,limit=-1):
+        with self.connect() as c:return [dict(r) for r in c.execute(
+            "SELECT * FROM lab WHERE kind=? ORDER BY created DESC LIMIT ?",(kind,limit))]
     def lab_job_create(self,kind,label="",data=None,batch_id=""):
         job_id=uid();stamp=now()
         with self.connect() as c:
