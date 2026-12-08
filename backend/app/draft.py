@@ -2,6 +2,7 @@ from __future__ import annotations
 import json,os,re,shutil,math
 from datetime import datetime
 from pathlib import Path
+from functools import lru_cache
 from PIL import Image
 from .storyboard_state import require_current_storyboard
 from .core import atomic_json,digest,uid,validate_subtitles
@@ -127,6 +128,14 @@ def prepare_draft_root(root):
     if not physical.is_dir():raise ValueError("剪映草稿根目录不是文件夹")
     return physical
 
+@lru_cache(maxsize=512)
+def _validate_draft_picture(path, crop, version):
+    with cropped_image(path, crop) as image:
+        if min(image.size) < 1:
+            raise ValueError("裁剪后的图片尺寸为空")
+    return image_quality_issue(path)
+
+
 def validate_project(project):
     validate_subtitle_style(project)
     if project.dynamics_template is not None:normalize_dynamics(project.dynamics_template)
@@ -152,17 +161,29 @@ def validate_project(project):
         if any(isinstance(v,bool) or not isinstance(v,(int,float)) or not math.isfinite(v) for v in [s.scale,s.x,s.y,*s.crop]) or s.scale<=0:
             raise ValueError(f'第 {n} 镜构图参数无效')
         try:
-            with cropped_image(s.image,s.crop) as im:
-                if min(im.size)<1:raise ValueError('裁剪后的图片尺寸为空')
-        except (OSError,ValueError,TypeError) as e:raise ValueError(f'第 {n} 镜图片无法读取或裁剪无效：{e}') from e
-        issue=image_quality_issue(s.image)
+            path = Path(s.image)
+            stat = path.stat()
+            issue = _validate_draft_picture(str(path.resolve()), tuple(s.crop),
+                                            (stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns))
+        except (OSError,ValueError,TypeError,Image.DecompressionBombError) as e:raise ValueError(f'第 {n} 镜图片无法读取或裁剪无效：{e}') from e
         if issue:raise ValueError(f'第 {n} 镜：{issue}')
-        if abs(audio_duration(s.audio)-s.duration_us)>80_000:raise ValueError(f"第 {n} 镜时长与音频不一致，请重新导入音频")
+        try:
+            duration = audio_duration(s.audio)
+        except (OSError, ValueError, RuntimeError) as error:
+            raise ValueError(f"第 {n} 镜配音无法读取或解码") from error
+        if duration <= 0 or abs(duration-s.duration_us)>80_000:raise ValueError(f"第 {n} 镜时长与音频不一致，请重新导入音频")
         if not s.subtitles:raise ValueError(f"第 {n} 镜没有字幕，请在字幕编辑中校对添加")
         validate_subtitles(s)
     if project.bgm and not Path(project.bgm).is_file():raise ValueError("背景音乐文件丢失")
-    if mode=="auto_reference" and not project.bgm and resolve_project_bgm(project) is None:
+    bgm = resolve_project_bgm(project)
+    if mode=="auto_reference" and bgm is None:
         raise ValueError("安装包内置的对标草稿背景音乐缺失，请重新安装BingVBox")
+    if bgm:
+        try:
+            if audio_duration(bgm) <= 0:
+                raise ValueError("空音频")
+        except (OSError, ValueError, RuntimeError) as error:
+            raise ValueError("背景音乐无法读取或解码") from error
 
 def build_draft(project,root,progress=lambda _:None):
     import pyJianYingDraft as d

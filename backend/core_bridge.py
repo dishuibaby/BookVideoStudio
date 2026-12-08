@@ -16,6 +16,7 @@ import threading
 import time
 from pathlib import Path
 from typing import Any, Awaitable, Callable
+from weakref import WeakValueDictionary
 
 BACKEND_DIR = Path(__file__).resolve().parent
 BINGVBOX_SRC = Path(os.environ.get("BINGVBOX_RUNTIME_ROOT") or BACKEND_DIR)
@@ -156,7 +157,8 @@ class StudioStore(Store):
 
     def __init__(self, root):
         super().__init__(root)
-        self._mirror_lock = threading.Lock()
+        self._mirror_locks_guard = threading.Lock()
+        self._mirror_locks = WeakValueDictionary()
         self._pending_mirrors: set[str] = set()
 
     @property
@@ -203,9 +205,10 @@ class StudioStore(Store):
     def list_project_snapshots(self) -> list[dict[str, Any]]:
         with self.connect() as connection:
             rows = connection.execute("""
-                SELECT p.id, p.title, p.updated, p.data, cover.value AS cover_json
+                SELECT p.id, p.title, p.updated, p.data, cover.value AS cover_json, playlist.value AS playlist_json
                 FROM projects AS p
                 LEFT JOIN settings AS cover ON cover.key = 'studio_cover:' || p.id
+                LEFT JOIN settings AS playlist ON playlist.key = 'studio_bgm_playlist:' || p.id
                 ORDER BY p.updated DESC
             """)
             return [dict(row) for row in rows]
@@ -240,11 +243,12 @@ class StudioStore(Store):
                         SELECT min(:page - 1, max(0, (total - 1) / :page_size)) * :page_size FROM totals
                     )
                 )
-                SELECT p.id, p.title, p.updated, p.data, cover.value AS cover_json, totals.total
+                SELECT p.id, p.title, p.updated, p.data, cover.value AS cover_json, playlist.value AS playlist_json, totals.total
                 FROM totals
                 LEFT JOIN selected ON 1
                 LEFT JOIN projects AS p ON p.id = selected.id
                 LEFT JOIN settings AS cover ON cover.key = 'studio_cover:' || p.id
+                LEFT JOIN settings AS playlist ON playlist.key = 'studio_bgm_playlist:' || p.id
                 ORDER BY selected.updated DESC, selected.id DESC
             """, {"page": page, "page_size": page_size}).fetchall()
             total = rows[0]["total"]
@@ -311,20 +315,44 @@ class StudioStore(Store):
     def project_mirror_pending(self, pid: str) -> bool:
         return pid in self._pending_mirrors
 
+    def _mirror_lock_for(self, pid):
+        with self._mirror_locks_guard:
+            lock = self._mirror_locks.get(pid)
+            if lock is None:
+                self._mirror_locks[pid] = lock = threading.Lock()
+            return lock
+
+    def delete_project(self, project_id):
+        pid = str(project_id or "").strip()
+        with self._mirror_lock_for(pid):
+            super().delete_project(pid)
+            self._pending_mirrors.discard(pid)
+
+    def _project_mirror_row(self, pid):
+        with closing(self.connect()) as connection:
+            return connection.execute("SELECT updated,data FROM projects WHERE id=?", (pid,)).fetchone()
+
     def _publish_project_mirror(self, pid: str, *, preserve_previous: bool = False) -> None:
         if not re.fullmatch(r"[a-f0-9]{32}", pid):
             return
-        with self._mirror_lock:
+        with self._mirror_lock_for(pid):
             try:
-                with self.connect() as connection:
-                    # Keep deletion and project commits out until the current snapshot is published.
-                    connection.execute("BEGIN IMMEDIATE")
-                    row = connection.execute("SELECT data FROM projects WHERE id=?", (pid,)).fetchone()
-                    if row is not None:
-                        data = parse_project_snapshot(row["data"])
-                        if data.get("id") != pid:
-                            raise ValueError("Project snapshot ID does not match")
-                        self._write_project_mirror(pid, data, preserve_previous)
+                row = self._project_mirror_row(pid)
+                for _ in range(3):
+                    if row is None:
+                        break
+                    data = parse_project_snapshot(row["data"])
+                    if data.get("id") != pid:
+                        raise ValueError("Project snapshot ID does not match")
+                    self._write_project_mirror(pid, data, preserve_previous)
+                    preserve_previous = False
+                    latest = self._project_mirror_row(pid)
+                    if latest == row:
+                        break
+                    row = latest
+                else:
+                    self._pending_mirrors.add(pid)
+                    return
                 self._pending_mirrors.discard(pid)
             except (OSError, ValueError, sqlite3.Error):
                 self._pending_mirrors.add(pid)

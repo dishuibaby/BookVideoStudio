@@ -12,7 +12,7 @@ class BlankImageError(ValueError):
     failure_kind="blank_image"
 
 @lru_cache(maxsize=512)
-def _issue(path,size,mtime):
+def _issue(path,size,mtime,ctime,inode):
     with Image.open(path) as source:
         # App-created fallback frames are deliberately flat; unmarked blank
         # provider output must still fail quality checks.
@@ -27,7 +27,7 @@ def _issue(path,size,mtime):
 
 def image_quality_issue(path):
     p=Path(path);stat=p.stat()
-    return _issue(str(p.resolve()),stat.st_size,stat.st_mtime_ns)
+    return _issue(str(p.resolve()),stat.st_size,stat.st_mtime_ns,stat.st_ctime_ns,stat.st_ino)
 
 def require_picture(path):
     issue=image_quality_issue(path)

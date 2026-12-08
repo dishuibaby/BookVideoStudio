@@ -89,7 +89,7 @@ from app.core import (
     uid,
     validate_subtitles,
 )
-from app.draft import build_draft
+from app.draft import build_draft, validate_project as validate_draft_project
 from app.draft_state import draft_content_hash
 from app.dynamics import ANIMATIONS, DEFAULT_ANIMATIONS, KEYFRAME_MOTIONS, normalize_dynamics
 from app.image_prompt_safety import neutralize_for_content_review
@@ -1095,7 +1095,7 @@ def _project_list_rows(snapshots):
             data, project, issues = read_snapshot(r["id"], serialized)
             if project is not None:
                 shots = project.shots
-            blockers = list(issues) if issues else _draft_blockers(project, r["cover_json"], file_exists, material_inputs)
+            blockers = list(issues) if issues else _draft_blockers(project, r, file_exists, material_inputs)
         except ProjectDataError as exc:
             blockers = [str(exc)]
         except (TypeError, ValueError, AttributeError, KeyError):
@@ -1146,7 +1146,7 @@ def _require_storyboard(project: Project, *, stale_message: str = "文案已修�
         raise ValueError(stale_message)
 
 
-def _draft_blockers(project, cover_json, file_exists, material_inputs):
+def _draft_blockers(project, row, file_exists, material_inputs):
     if not project.shots:
         return ["没有分镜"]
     blockers = []
@@ -1168,10 +1168,14 @@ def _draft_blockers(project, cover_json, file_exists, material_inputs):
     if zero_gain:
         blockers.append("背景音乐增益为 0")
     try:
-        cover = json.loads(cover_json) if cover_json is not None else {}
-        if isinstance(cover, dict) and cover.get("first_frame"):
-            _selected_cover(project, _normalize_cover_state(project, cover))
-    except ValueError as exc:
+        saved_cover = json.loads(row["cover_json"]) if row["cover_json"] is not None else {}
+        cover = (_selected_cover(project, _normalize_cover_state(project, saved_cover))
+                 if isinstance(saved_cover, dict) and saved_cover.get("first_frame") else None)
+        if not blockers:
+            playlist = json.loads(row["playlist_json"]) if project.bgm_mode == "custom" and row["playlist_json"] else []
+            _validate_draft_supplements(project, cover, playlist)
+            validate_draft_project(_prepare_export_project(project))
+    except (OSError, ValueError) as exc:
         blockers.append(str(exc))
     return blockers
 
@@ -1859,6 +1863,35 @@ def _selected_cover(project, state=None):
     if path and path.is_relative_to(store.project_dir(project).resolve() / "cover"):
         return path
     raise ValueError("选作首帧的封面已丢失，请重新选择或关闭首帧")
+
+
+def _prepare_export_project(project):
+    return replace(
+        project,
+        bgm=project.bgm if project.bgm_mode == "custom" else "",
+        dynamics_template=(_sanitize_dynamics_template(project.dynamics_template)
+                           if project.dynamics_template is not None else None),
+    )
+
+
+def _validate_draft_supplements(project, cover, playlist):
+    from PIL import Image
+
+    if cover:
+        try:
+            with Image.open(cover) as image:
+                image.load()
+        except (OSError, ValueError, Image.DecompressionBombError) as exc:
+            raise ValueError("选作首帧的封面无法读取，请重新选择或关闭首帧") from exc
+    for track in playlist:
+        path = _project_music_file(project, track)
+        if not path:
+            raise ValueError("配乐列表含不可用音频，请重新选择")
+        try:
+            if audio_duration(path) <= 0:
+                raise ValueError("空音频")
+        except (OSError, ValueError, RuntimeError) as exc:
+            raise ValueError("配乐列表含无法解码的音频，请重新选择") from exc
 
 
 def _studio_draft_inputs(project, cover_state) -> tuple[Path | None, str]:
@@ -4417,16 +4450,9 @@ async def api_project_export(pid: str, payload: dict[str, Any] = Body(default_fa
         playlist = _music_playlist(proj) if proj.bgm_mode == "custom" else []
         visual = store.setting("studio_visual_assets:" + pid, {})
         disclaimer_opacity = _disclaimer_opacity(proj)
-        if any(not _project_music_file(proj, track) for track in playlist):
-            raise ValueError("配乐列表含不可用音频，请重新选择")
-
         def _run_export():
-            # Disabled BGM must not validate or copy a legacy source path.
-            export_project = copy.deepcopy(proj)
-            if export_project.dynamics_template is not None:
-                export_project.dynamics_template = _sanitize_dynamics_template(export_project.dynamics_template)
-            if export_project.bgm_mode != "custom":
-                export_project.bgm = ""
+            _validate_draft_supplements(proj, cover, playlist)
+            export_project = _prepare_export_project(proj)
             with tempfile.TemporaryDirectory(prefix="studio-bgm-") as temporary:
                 if len(playlist) > 1:
                     compiled = Path(temporary) / "playlist.mp3"

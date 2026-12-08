@@ -24,10 +24,11 @@ def process(args):
     return r
 def audio_duration(path):
     path=Path(path)
-    return _audio_duration_cached(str(path.resolve()),path.stat().st_size,path.stat().st_mtime_ns)
+    stat=path.stat()
+    return _audio_duration_cached(str(path.resolve()),stat.st_size,stat.st_mtime_ns,stat.st_ctime_ns,stat.st_ino)
 
 @lru_cache(maxsize=512)
-def _audio_duration_cached(path,size,mtime_ns):
+def _audio_duration_cached(path,size,mtime_ns,ctime_ns,inode):
     import wave
     try:
         with wave.open(str(path),"rb") as f:return round(f.getnframes()/f.getframerate()*1_000_000)
