@@ -4442,8 +4442,10 @@ def _archive_latest_materials(pid, token, update):
     update("正在归档当前分镜图片和配音…")
     package = archive_shots(dest, project, token.check)
     cover, current_draft = _studio_draft_inputs(project, _cover_state(project))
-    latest = _existing_queue_draft(project, current_draft)
-    if latest and Path(latest["path"]).is_absolute() and _draft_media_matches(project, cover, latest):
+    latest = next((item for item in reversed(project.exports)
+                   if item.get("content_hash") == current_draft and Path(item.get("path") or "").is_absolute()), None)
+    if (latest and (Path(latest["path"]) / "hu-buddy-manifest.json").is_file()
+            and _draft_media_matches(project, cover, latest)):
         update("正在备份剪映草稿使用的音频…")
         archive_draft_audio(package, latest["path"], token.check)
     token.check()

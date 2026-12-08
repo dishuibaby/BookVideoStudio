@@ -1,3 +1,5 @@
+import atexit
+from contextlib import ExitStack
 import json
 import os
 import sys
@@ -28,7 +30,9 @@ Secrets.get = classmethod(lambda cls, *args: "")
 Secrets.set = classmethod(no_external)
 httpx.HTTPTransport.handle_request = no_external
 httpx.AsyncHTTPTransport.handle_async_request = no_external_async
-client = TestClient(server.app, base_url="http://127.0.0.1")
+test_scope = ExitStack()
+atexit.register(test_scope.close)
+client = test_scope.enter_context(TestClient(server.app, base_url="http://127.0.0.1"))
 client.post("/api/session", headers={"X-Studio-Client": "workbench"}).raise_for_status()
 
 results = []
@@ -291,9 +295,9 @@ if pid:
 
     # Cleanup test project
     deadline = time.monotonic() + 12
-    while client.get("/api/tasks", params={"active_project_id": pid}).raise_for_status().json()["tasks"]:
+    while active := client.get("/api/tasks", params={"active_project_id": pid}).raise_for_status().json()["tasks"]:
         if time.monotonic() >= deadline:
-            raise AssertionError("Project tasks did not settle before the deletion check")
+            raise AssertionError(f"Project tasks did not settle: {[(row['type'], row['status']) for row in active]}")
         time.sleep(0.025)
     check("DELETE /api/projects/{pid}", client.delete(f"/api/projects/{pid}"), {200})
 
