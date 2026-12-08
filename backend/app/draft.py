@@ -34,6 +34,12 @@ def _draft_font(d,name):
     return None if name=="default" else getattr(d.FontType,name)
 
 
+def add_script_track(script,d,track_type,name):
+    if hasattr(script,"add_track"):
+        return script.add_track(track_type,name)
+    return script.append_track(d.TrackSpec(track_type,name))
+
+
 # The title position and colours are measured from the user's Jianying
 # reference edit (2026-09-11): two centred lines in the portrait top safe area,
 # with a high-contrast yellow fill and red outline.  Keep these values here,
@@ -91,14 +97,14 @@ def add_project_titles(script,d,project,duration_us):
         )
         for name,enabled,text,title_duration,style,border,y,alpha in definitions:
             if not enabled or not text or title_duration<=0:continue
-            script.add_track(d.TrackType.text,name)
+            add_script_track(script,d,d.TrackType.text,name)
             script.add_segment(d.TextSegment(text,d.trange(0,title_duration),style=style,border=border,
                 clip_settings=d.ClipSettings(transform_y=y,alpha=alpha)),name)
             tracks.append({"name":name,"text":text,"duration_us":title_duration})
         return {"template_version":1,"tracks":tracks}
     cover=str(getattr(project,"cover_title","") or "").strip()
     if cover:
-        script.add_track(d.TrackType.text,"封面标题")
+        add_script_track(script,d,d.TrackType.text,"封面标题")
         title_duration=min(duration_us,2_000_000)
         script.add_segment(d.TextSegment(cover,d.trange(0,title_duration),
             style=d.TextStyle(size=12,bold=True,align=1,auto_wrapping=True),border=d.TextBorder(width=20),
@@ -190,9 +196,9 @@ def build_draft(project,root,progress=lambda _:None):
     manifest=[];cursor=0;caption_count=0;estimated_caption_count=0;image_warnings=[]
     try:
         script=d.DraftFolder(str(stage)).create_draft("draft",project.width,project.height,project.fps,maintrack_adsorb=False)
-        script.add_track(d.TrackType.video,"画面")
-        script.add_track(d.TrackType.audio,"配音")
-        script.add_track(d.TrackType.text,"字幕")
+        add_script_track(script,d,d.TrackType.video,"画面")
+        add_script_track(script,d,d.TrackType.audio,"配音")
+        add_script_track(script,d,d.TrackType.text,"字幕")
         for n,shot in enumerate(project.shots):
             progress(f"打包第 {n+1}/{len(project.shots)} 镜")
             quality=image_upscale_report(shot.image,project.width,project.height,
@@ -264,7 +270,7 @@ def build_draft(project,root,progress=lambda _:None):
             bgm_path=assets/"bgm.wav"
             render_looped_bgm(bgm_source,bgm_path,timeline_end,gain_db=common_gain,fade_out_us=bgm_fade_us)
             bgm_material=exact_audio_material(bgm_path)
-            script.add_track(d.TrackType.audio,"背景音乐")
+            add_script_track(script,d,d.TrackType.audio,"背景音乐")
             # The reference draft uses one full-timeline BGM segment.  Tail
             # fade is already baked into this draft-only WAV, so Jianying must
             # not add a second fade or split the music at loop boundaries.

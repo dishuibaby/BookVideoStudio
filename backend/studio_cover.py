@@ -3,7 +3,7 @@ from pathlib import Path
 from typing import NamedTuple
 
 from app.core import atomic_json, digest
-from app.draft import add_project_titles, validate_draft
+from app.draft import add_project_titles, add_script_track, validate_draft
 from app.image_prompt_safety import NO_READABLE_TEXT_RULE
 from app.providers import API
 
@@ -126,7 +126,7 @@ def prepend_cover_frame(draft, source, project):
     with Image.open(source) as image:
         ImageOps.fit(ImageOps.exif_transpose(image).convert("RGB"), (project.width, project.height)).save(cover)
     script = d.ScriptFile(project.width, project.height, project.fps, maintrack_adsorb=False)
-    script.add_track(d.TrackType.video, "画面")
+    add_script_track(script, d, d.TrackType.video, "画面")
     script.add_segment(d.VideoSegment(str(cover), d.trange(0, frame)), "画面")
     component = json.loads(script.dumps())
     segment = component["tracks"][0]["segments"][0]
