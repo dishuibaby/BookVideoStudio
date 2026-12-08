@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import copy
 from collections.abc import Iterator
-from contextlib import contextmanager, nullcontext
+from contextlib import closing, contextmanager, nullcontext
 from contextvars import ContextVar
 from itertools import chain
 import json
@@ -16,6 +16,7 @@ import threading
 import time
 from pathlib import Path
 from typing import Any, Awaitable, Callable
+from weakref import WeakValueDictionary
 
 BACKEND_DIR = Path(__file__).resolve().parent
 BINGVBOX_SRC = Path(os.environ.get("BINGVBOX_RUNTIME_ROOT") or BACKEND_DIR)
@@ -46,7 +47,7 @@ def setup_paths() -> None:
 setup_paths()
 
 from app.core import Project, Secrets, Store, atomic_json, digest, now, uid  # noqa: E402
-from app.jobs import Cancelled  # noqa: E402
+from app.jobs import Cancelled, CancelToken as BaseCancelToken  # noqa: E402
 from app.prompts import PromptLibrary  # noqa: E402
 from app.providers import (  # noqa: E402
     DEFAULT_PROFILES,
@@ -156,7 +157,8 @@ class StudioStore(Store):
 
     def __init__(self, root):
         super().__init__(root)
-        self._mirror_lock = threading.Lock()
+        self._mirror_locks_guard = threading.Lock()
+        self._mirror_locks = WeakValueDictionary()
         self._pending_mirrors: set[str] = set()
 
     @property
@@ -202,8 +204,65 @@ class StudioStore(Store):
 
     def list_project_snapshots(self) -> list[dict[str, Any]]:
         with self.connect() as connection:
-            rows = connection.execute("SELECT id, title, updated, data FROM projects ORDER BY updated DESC")
+            rows = connection.execute("""
+                SELECT p.id, p.title, p.updated, p.data, cover.value AS cover_json, playlist.value AS playlist_json
+                FROM projects AS p
+                LEFT JOIN settings AS cover ON cover.key = 'studio_cover:' || p.id
+                LEFT JOIN settings AS playlist ON playlist.key = 'studio_bgm_playlist:' || p.id
+                ORDER BY p.updated DESC
+            """)
             return [dict(row) for row in rows]
+
+    def page_project_snapshots(self, page, page_size, keyword):
+        source = "SELECT id, updated FROM projects"
+        with closing(self.connect()) as connection:
+            if keyword:
+                needle = keyword.lower()
+
+                def matches(title, fallback_title, book, category):
+                    return any(needle in str(value or "").lower() for value in (
+                        title or fallback_title or "未命名作品", book, category or "general",
+                    ))
+
+                connection.create_function("project_matches", 4, matches)
+                source = """
+                    SELECT id, updated FROM (
+                        SELECT id, updated, title, CASE WHEN json_valid(data) THEN data ELSE '{}' END AS snapshot
+                        FROM projects
+                    )
+                    WHERE project_matches(json_extract(snapshot, '$.title'), title,
+                                          json_extract(snapshot, '$.book_name'), json_extract(snapshot, '$.category'))
+                """
+            rows = connection.execute(f"""
+                WITH matched AS MATERIALIZED ({source}), totals AS (
+                    SELECT count(*) AS total FROM matched
+                ), selected AS (
+                    SELECT id, updated FROM matched
+                    ORDER BY updated DESC, id DESC
+                    LIMIT :page_size OFFSET (
+                        SELECT min(:page - 1, max(0, (total - 1) / :page_size)) * :page_size FROM totals
+                    )
+                )
+                SELECT p.id, p.title, p.updated, p.data, cover.value AS cover_json, playlist.value AS playlist_json, totals.total
+                FROM totals
+                LEFT JOIN selected ON 1
+                LEFT JOIN projects AS p ON p.id = selected.id
+                LEFT JOIN settings AS cover ON cover.key = 'studio_cover:' || p.id
+                LEFT JOIN settings AS playlist ON playlist.key = 'studio_bgm_playlist:' || p.id
+                ORDER BY selected.updated DESC, selected.id DESC
+            """, {"page": page, "page_size": page_size}).fetchall()
+            total = rows[0]["total"]
+            page = min(page, max(1, (total + page_size - 1) // page_size))
+            return [dict(row) for row in rows if row["id"] is not None], page, total
+
+    def project_titles(self, project_ids):
+        if not project_ids:
+            return {}
+        with closing(self.connect()) as connection:
+            rows = connection.execute("""
+                SELECT id, title FROM projects WHERE id IN (SELECT value FROM json_each(?))
+            """, (json.dumps(list(project_ids)),))
+            return {row["id"]: row["title"] or "未命名作品" for row in rows}
 
     def recent_attempts(self, cutoff: str, *, limit: int) -> list[dict[str, Any]]:
         with self.connect() as connection:
@@ -256,20 +315,44 @@ class StudioStore(Store):
     def project_mirror_pending(self, pid: str) -> bool:
         return pid in self._pending_mirrors
 
+    def _mirror_lock_for(self, pid):
+        with self._mirror_locks_guard:
+            lock = self._mirror_locks.get(pid)
+            if lock is None:
+                self._mirror_locks[pid] = lock = threading.Lock()
+            return lock
+
+    def delete_project(self, project_id):
+        pid = str(project_id or "").strip()
+        with self._mirror_lock_for(pid):
+            super().delete_project(pid)
+            self._pending_mirrors.discard(pid)
+
+    def _project_mirror_row(self, pid):
+        with closing(self.connect()) as connection:
+            return connection.execute("SELECT updated,data FROM projects WHERE id=?", (pid,)).fetchone()
+
     def _publish_project_mirror(self, pid: str, *, preserve_previous: bool = False) -> None:
         if not re.fullmatch(r"[a-f0-9]{32}", pid):
             return
-        with self._mirror_lock:
+        with self._mirror_lock_for(pid):
             try:
-                with self.connect() as connection:
-                    # Keep deletion and project commits out until the current snapshot is published.
-                    connection.execute("BEGIN IMMEDIATE")
-                    row = connection.execute("SELECT data FROM projects WHERE id=?", (pid,)).fetchone()
-                    if row is not None:
-                        data = parse_project_snapshot(row["data"])
-                        if data.get("id") != pid:
-                            raise ValueError("Project snapshot ID does not match")
-                        self._write_project_mirror(pid, data, preserve_previous)
+                row = self._project_mirror_row(pid)
+                for _ in range(3):
+                    if row is None:
+                        break
+                    data = parse_project_snapshot(row["data"])
+                    if data.get("id") != pid:
+                        raise ValueError("Project snapshot ID does not match")
+                    self._write_project_mirror(pid, data, preserve_previous)
+                    preserve_previous = False
+                    latest = self._project_mirror_row(pid)
+                    if latest == row:
+                        break
+                    row = latest
+                else:
+                    self._pending_mirrors.add(pid)
+                    return
                 self._pending_mirrors.discard(pid)
             except (OSError, ValueError, sqlite3.Error):
                 self._pending_mirrors.add(pid)
@@ -349,14 +432,15 @@ class StudioStore(Store):
         except (OSError, ValueError, sqlite3.Error):
             logger.exception("Could not recover project import for %s", pid)
 
-    def load(self, pid):
+    def load(self, pid, *, track_changes=True):
         with self.connect() as connection:
             row = connection.execute("SELECT updated,data FROM projects WHERE id=?", (pid,)).fetchone()
         if not row:
             raise ValueError("项目不存在")
-        project = decode_project_snapshot(parse_project_snapshot(row["data"]), pid)
+        project = decode_project_snapshot(parse_project_snapshot(row["data"]), pid, copy_nested=track_changes)
         project._stored_update = row["updated"]
-        project._stored_snapshot = project.snapshot()
+        if track_changes:
+            project._stored_snapshot = project.snapshot()
         return project
 
     @staticmethod
@@ -366,8 +450,13 @@ class StudioStore(Store):
     def project_llm_spec(self, project_id: str):
         return self.setting(self._project_llm_setting_key(project_id), "")
 
-    def copy_review(self, project_id: str, text: str) -> dict[str, Any]:
-        review = self.setting(f"{_COPY_REVIEW_SETTING}:{project_id}", {})
+    @staticmethod
+    def copy_review_key(project_id: str) -> str:
+        return f"{_COPY_REVIEW_SETTING}:{project_id}"
+
+    def copy_review(self, project_id: str, text: str, *, settings=None) -> dict[str, Any]:
+        key = self.copy_review_key(project_id)
+        review = self.setting(key, {}) if settings is None else settings.get(key, {})
         if isinstance(review, dict) and review.get("hash") == digest(text):
             return review
         return {}
@@ -682,21 +771,27 @@ def get_tts_profile(project: Project | None = None) -> dict[str, Any]:
     return resolve_model("tts", str(project.tts_profile_id or "") if project else "")
 
 
-def material_inputs(project):
-    def model(resolve):
-        try:
-            config = resolve(project)
-            return [config.get(key, "") for key in ("id", "model", "provider", "base_url", "quality")]
-        except ValueError:
-            return []
+def material_model_input(kind, spec):
+    try:
+        config = resolve_model(kind, spec)
+        return [config.get(key, "") for key in ("id", "model", "provider", "base_url", "quality")]
+    except ValueError:
+        return []
+
+
+def material_style_input(style_id):
     styles = store.setting("custom_styles", []) or []
     try:
-        style = PromptLibrary.style(prompts, project.style_id, styles if isinstance(styles, list) else [])
+        return PromptLibrary.style(prompts, style_id, styles if isinstance(styles, list) else [])
     except ValueError:
-        style = {}
+        return {}
+
+
+def material_inputs(project, *, model=material_model_input, style=material_style_input):
     return {
-        "image": [project.style_id, style, project.ratio, project.resolution, model(get_image_profile)],
-        "audio": [project.voice_id, project.speed, model(get_tts_profile)],
+        "image": [project.style_id, style(project.style_id), project.ratio, project.resolution,
+                  model("image", str(project.image_profile_id or ""))],
+        "audio": [project.voice_id, project.speed, model("tts", str(project.tts_profile_id or ""))],
     }
 
 
@@ -741,16 +836,18 @@ def remember_material_inputs(project):
                 entry["studio_input_hash"] = input_fingerprint(shot, kind, current_inputs)
 
 
-def stale_materials(project):
-    if not any(shot.image or shot.audio for shot in project.shots):
-        return {}
-    inputs = material_inputs(project)
+def stale_materials(project, *, get_inputs=material_inputs):
+    inputs = None
     stale = {}
     for shot in project.shots:
         for kind in ("image", "audio"):
-            entry = material_entry(shot, kind)
-            if not getattr(shot, kind) or not entry or not entry.get("studio_input_hash"):
+            if not getattr(shot, kind):
                 continue
+            entry = material_entry(shot, kind)
+            if not entry or not entry.get("studio_input_hash"):
+                continue
+            if inputs is None:
+                inputs = get_inputs(project)
             current = input_fingerprint(shot, kind, inputs)
             known = (entry["studio_input_hash"], entry.get("studio_accepted_hash"))
             if current in known:
@@ -834,16 +931,7 @@ def sanitize_profile_for_client(profile: dict[str, Any]) -> dict[str, Any]:
     return item
 
 
-class CancelToken:
-    """Cancellation token matching app/jobs.py semantics."""
-
-    def __init__(self) -> None:
-        self.event = threading.Event()
-
-    def check(self) -> None:
-        if self.event.is_set():
-            raise Cancelled("已停止当前任务")
-
+class CancelToken(BaseCancelToken):
     def cancel(self) -> None:
         self.event.set()
 
@@ -865,6 +953,8 @@ class TaskManager:
         self._durable_checks: dict[str, Callable[[], bool]] = {}
         self._suspended = False
         self._lock = threading.RLock()
+        self._journal_summary_lock = threading.Lock()
+        self._journal_summaries = {}
 
     @property
     def queue(self) -> QueueStore:
@@ -1210,7 +1300,7 @@ class TaskManager:
                 return durable["record"]
             return self._read_record(tid)
 
-    def list_all(self, limit: int = 50, *, project_id: str = "") -> list[dict[str, Any]]:
+    def list_all(self, limit: int = 50, *, project_id: str = "", summary: bool = False) -> list[dict[str, Any]]:
         if limit <= 0:
             return []
         with self._lock:
@@ -1235,7 +1325,103 @@ class TaskManager:
             if not project_id and hasattr(self, "_queue"):
                 recent.update({row["id"]: row for row in self.queue.recent_tasks(limit) if row["id"] not in self._tasks})
                 rows = sorted(recent.values(), key=lambda row: row["created"], reverse=True)
-            return [copy.deepcopy(r) for r in rows[:limit]]
+            return [copy.deepcopy(self._list_summary(row) if summary else row) for row in rows[:limit]]
+
+    @staticmethod
+    def _list_summary(row):
+        summary = {key: value for key, value in row.items() if key != "result"}
+        result = row.get("result")
+        if not isinstance(result, dict):
+            return summary
+        if result.get("errors"):
+            summary["result"] = {"errors": result["errors"]}
+        if row["status"] == "succeeded" and (preview := TaskManager._result_preview(row, result)):
+            summary["preview"] = preview
+        return summary
+
+    @staticmethod
+    def _result_preview(row, result):
+        kind = row.get("type")
+        project = result.get("project")
+        project = project if isinstance(project, dict) else {}
+        raw_shots = project.get("shots")
+        shots = [shot for shot in raw_shots if isinstance(shot, dict)] if isinstance(raw_shots, list) else []
+        text = ""
+        if kind in {"cover_generate", "lab_image"}:
+            url = next((result[key] for key in ("cover_image", "image_url", "url", "path") if result.get(key)), None)
+            if url:
+                return {"kind": "images", "urls": [url]}
+        elif kind == "images":
+            operation = row.get("operation")
+            urls = []
+            for shot in shots:
+                if operation and operation != "batch" and shot.get("id") != operation:
+                    continue
+                url = shot.get("image_url") or shot.get("image_path")
+                if url:
+                    urls.append(url)
+                if (operation and operation != "batch") or len(urls) == 3:
+                    break
+            if urls:
+                return {"kind": "images", "urls": urls}
+        elif kind == "rewrite":
+            text = (result.get("copy_candidate") or {}).get("after") or result.get("text")
+        elif kind == "intake":
+            text = ((result.get("intake_info") or {}).get("pending_transcript")
+                    or project.get("original_text") or project.get("source_text"))
+        elif kind == "cover_extract":
+            text = " · ".join(str(value) for value in (
+                result.get("main_title") or result.get("title"), result.get("subtitle"),
+                result.get("scene") or result.get("visual_prompt"),
+            ) if value)
+        elif kind == "video_titles":
+            titles = result.get("titles")
+            if isinstance(titles, list):
+                text = " / ".join(str(title) for title in titles[:3])
+        elif kind == "split":
+            candidates = (result.get("split_candidate") or {}).get("shots")
+            if not isinstance(candidates, list):
+                candidates = shots
+            text = " / ".join(str(value) for shot in candidates[:2]
+                              if isinstance(shot, dict) and (value := shot.get("text") or shot.get("narration")))
+        elif kind == "prompts":
+            text = next((value for shot in shots if (value := shot.get("image_prompt") or shot.get("prompt"))), "")
+        elif kind == "whisper_transcribe":
+            text = " ".join(str(cue.get("text") or "") for cue in (result.get("cues") or [])[:4])
+        text = str(text or "").strip()
+        return {"kind": "text", "text": text} if text else None
+
+    def _historical_cache_hits(self, active_ids):
+        summaries = {}
+        with self._journal_summary_lock:
+            try:
+                with os.scandir(self._journal_dir) as entries:
+                    for entry in entries:
+                        if not entry.name.endswith(".json"):
+                            continue
+                        task_id = entry.name[:-5]
+                        if task_id in active_ids:
+                            continue
+                        try:
+                            stat = entry.stat()
+                        except OSError:
+                            continue
+                        version = (stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+                        saved = self._journal_summaries.get(task_id)
+                        if saved is not None and saved[0] == version:
+                            summaries[task_id] = saved
+                            continue
+                        record = self._read_record(task_id) or {}
+                        hits = record.get("cache_hits")
+                        summaries[task_id] = (
+                            version,
+                            {"id": task_id, "project_id": record.get("project_id"), "cache_hits": hits}
+                            if isinstance(hits, list) and hits else None,
+                        )
+            except FileNotFoundError:
+                pass
+            self._journal_summaries = summaries
+        return (entry[1] for entry in summaries.values())
 
     def cache_hits_since(self, cutoff: str) -> Iterator[tuple[str, str | None, int, dict[str, Any]]]:
         with self._lock:
@@ -1243,7 +1429,7 @@ class TaskManager:
                 tid: {"id": tid, "project_id": task["project_id"], "cache_hits": copy.deepcopy(task.get("cache_hits"))}
                 for tid, task in self._tasks.items()
             }
-        historical = (self._read_record(path.stem) for path in self._journal_dir.glob("*.json") if path.stem not in live)
+        historical = self._historical_cache_hits(live)
         for task in chain(live.values(), historical):
             if task is None or not isinstance(hits := task.get("cache_hits"), list):
                 continue

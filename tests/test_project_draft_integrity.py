@@ -1,0 +1,192 @@
+"""Exercise mirror publication races and preflight/export parity using local assets."""
+
+from concurrent.futures import ThreadPoolExecutor
+import json
+import os
+from pathlib import Path
+import sqlite3
+import sys
+import tempfile
+import threading
+import time
+from unittest.mock import patch
+import wave
+
+from PIL import Image, ImageDraw
+
+workspace = Path(__file__).resolve().parent.parent
+root = Path(tempfile.mkdtemp(prefix="draft-integrity-", dir=workspace / "tmp"))
+os.environ["BINGVBOX_STUDIO_DATA_DIR"] = str(root / "data")
+sys.path.insert(0, str(workspace / "backend"))
+
+import server
+from app.core import Project, Shot
+from fastapi.testclient import TestClient
+
+
+def check_mirrors():
+    store = server.store
+    first = Project(title="Original")
+    other = Project(title="Independent")
+    store.save(first)
+    store.save(other)
+    entered, release = threading.Event(), threading.Event()
+    wrote = store._write_project_mirror
+
+    def pause_mirror(pid, data, preserve_previous):
+        if pid == first.id and data["title"] == "Original":
+            entered.set()
+            if not release.wait(5):
+                raise RuntimeError("test did not release the mirror")
+        wrote(pid, data, preserve_previous)
+
+    with ThreadPoolExecutor(max_workers=3) as pool, patch.object(store, "_write_project_mirror", pause_mirror):
+        publishing = pool.submit(store._publish_project_mirror, first.id)
+        try:
+            assert entered.wait(2)
+            with sqlite3.connect(store.db, timeout=0.2) as db:
+                db.execute("BEGIN IMMEDIATE")
+            other.title = "Independent edit"
+            pool.submit(store.save, other).result(timeout=2)
+            edit = store.load(first.id)
+            edit.title = "Latest edit"
+            saving = pool.submit(store.save, edit)
+            end = time.monotonic() + 2
+            while store.load(first.id).title != "Latest edit" and time.monotonic() < end:
+                time.sleep(0.02)
+            assert store.load(first.id).title == "Latest edit"
+        finally:
+            release.set()
+        publishing.result(timeout=2)
+        saving.result(timeout=2)
+    mirror = store.project_dir(first) / "project.json"
+    assert json.loads(mirror.read_text(encoding="utf-8"))["title"] == "Latest edit"
+    assert not store.project_mirror_pending(first.id)
+
+    edit = store.load(first.id)
+    edit.title = "Committed during mirror failure"
+    with patch.object(store, "_write_project_mirror", side_effect=OSError("fixture: disk temporarily unavailable")):
+        store.save(edit)
+    assert store.project_mirror_pending(first.id)
+    assert store.load(first.id).title == edit.title
+    store.repair_project_mirrors()
+    assert not store.project_mirror_pending(first.id)
+    assert json.loads(mirror.read_text(encoding="utf-8"))["title"] == edit.title
+
+
+def check_draft():
+    project = Project(title="Shared preflight", working_text="Fixture", bgm_mode="none")
+    folder = server.store.project_dir(project)
+    image, audio = folder / "scene.bmp", folder / "speech.wav"
+    Image.new("RGB", (180, 320), "navy").save(image)
+    with wave.open(str(audio), "wb") as speech:
+        speech.setparams((1, 2, 16000, 0, "NONE", "not compressed"))
+        speech.writeframes(b"\0\0" * 32000)
+    project.shots = [Shot(text="Fixture", image=str(image), audio=str(audio), duration_us=2_000_000,
+                         subtitles=[{"text": "Fixture", "start_us": 0, "end_us": 1_900_000}])]
+    server.store.save(project)
+
+    with TestClient(server.app, base_url="http://127.0.0.1") as client:
+        client.post("/api/session", headers={"X-Studio-Client": "workbench"}).raise_for_status()
+
+        def preflight():
+            rows = client.get("/api/projects/page", params={"q": project.title}).raise_for_status().json()["projects"]
+            return rows[0]["export_blockers"]
+
+        def export(**options):
+            payload = {"draft_root": str(root / "drafts"), **options}
+            response = client.post(f"/api/projects/{project.id}/export", json=payload)
+            task_id = response.raise_for_status().json()["task_id"]
+            deadline = time.monotonic() + 12
+            while time.monotonic() < deadline:
+                task = client.get(f"/api/tasks/{task_id}").raise_for_status().json()
+                if task["status"] not in {"queued", "running", "cancelling"}:
+                    return task
+                time.sleep(0.025)
+            raise AssertionError("Export did not finish")
+
+        def same_error(fragment):
+            blockers = preflight()
+            task = export()
+            assert task["status"] == "failed"
+            assert fragment in blockers[0] and task["error"] == blockers[0]
+
+        same_error("图片近乎纯色")
+        frame = Image.new("RGB", (180, 320), "navy")
+        ImageDraw.Draw(frame).rectangle((30, 80, 150, 240), fill="orange")
+        frame.save(image)
+        editing = server.store.load(project.id)
+        editing.shots[0].duration_us = 2_500_000
+        server.store.save(editing)
+        same_error("时长与音频不一致")
+        editing.shots[0].duration_us = 2_000_000
+        server.store.save(editing)
+        (folder / "cover").mkdir()
+        cover = folder / "cover" / "cover.png"
+        cover.write_bytes(b"not a picture")
+        server.store.set_setting(f"studio_cover:{project.id}", {"first_frame": True})
+        same_error("封面无法读取")
+        frame.save(cover)
+        assert not preflight()
+        task = export()
+        assert task["status"] == "succeeded", task["error"]
+        first_path = task["result"]["export_path"]
+        assert (Path(first_path) / "draft_content.json").is_file()
+        assert export(only_missing=True)["result"]["export_path"] == first_path
+        before = image.stat()
+        ImageDraw.Draw(frame).rectangle((30, 80, 150, 240), fill="yellow")
+        frame.save(image)
+        os.utime(image, ns=(before.st_atime_ns, before.st_mtime_ns))
+        assert (image.stat().st_size, image.stat().st_mtime_ns) == (before.st_size, before.st_mtime_ns)
+        task = export(only_missing=True, overwrite_existing=False)
+        assert task["status"] == "succeeded", task["error"]
+        replacement_path = task["result"]["export_path"]
+        assert replacement_path != first_path and (Path(replacement_path) / "draft_content.json").is_file()
+        assert export(only_missing=True)["result"]["export_path"] == replacement_path
+        other_root = root / "drafts-other"
+        task = export(only_missing=True, draft_root=str(other_root))
+        assert task["status"] == "succeeded", task["error"]
+        assert Path(task["result"]["export_path"]).parent == other_root
+        server.store.set_setting("draft_root", str(other_root))
+        previous = server.store.load(project.id)
+        previous_media_hash = previous.exports[-1]["source_media_hash"]
+        server.store.save_copy_review(previous, previous.working_text, 0)
+        ImageDraw.Draw(frame).rectangle((30, 80, 150, 240), fill="green")
+        frame.save(image)
+        os.utime(image, ns=(before.st_atime_ns, before.st_mtime_ns))
+        queue_uri = f"/api/projects/{project.id}/queue"
+        preview = client.post(queue_uri + "/preview", json={"mode": "export"}).raise_for_status().json()
+        assert preview["export_path"] == task["result"]["export_path"]
+        plan = client.post(queue_uri, json={"mode": "export", "signature": preview["signature"]})
+        plan_id = plan.raise_for_status().json()["plan"]["id"]
+        deadline = time.monotonic() + 12
+        while time.monotonic() < deadline:
+            plans = client.get("/api/project-queue").raise_for_status().json()["plans"]
+            queued = next(plan for plan in plans if plan["id"] == plan_id)
+            if queued["status"] not in {"queued", "running"}:
+                break
+            time.sleep(0.025)
+        assert queued["status"] == "succeeded", queued
+        assert server.store.load(project.id).exports[-1]["source_media_hash"] != previous_media_hash
+
+        # A multi-track playlist replaces the old selection when the draft is packed.
+        bgm_folder = folder / "bgm"
+        bgm_folder.mkdir()
+        old = bgm_folder / "old.wav"
+        old.write_bytes(b"invalid legacy selection")
+        playlist = [bgm_folder / f"part-{index}.wav" for index in range(2)]
+        for part in playlist:
+            part.write_bytes(audio.read_bytes())
+        editing = server.store.load(project.id)
+        editing.bgm_mode, editing.bgm = "custom", str(old)
+        server.store.save(editing)
+        server.store.set_setting(f"studio_bgm_playlist:{project.id}", list(map(str, playlist)))
+        assert not preflight()
+        task = export()
+        assert task["status"] == "succeeded", task["error"]
+
+
+if __name__ == "__main__":
+    check_mirrors()
+    check_draft()
+    print("PASS: mirror saves keep the latest version without a database write lock; preflight agrees with actual export")

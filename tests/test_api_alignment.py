@@ -1,7 +1,10 @@
+import atexit
+from contextlib import ExitStack
 import json
 import os
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 workspace = Path(__file__).resolve().parent.parent
@@ -27,7 +30,9 @@ Secrets.get = classmethod(lambda cls, *args: "")
 Secrets.set = classmethod(no_external)
 httpx.HTTPTransport.handle_request = no_external
 httpx.AsyncHTTPTransport.handle_async_request = no_external_async
-client = TestClient(server.app, base_url="http://127.0.0.1")
+test_scope = ExitStack()
+atexit.register(test_scope.close)
+client = test_scope.enter_context(TestClient(server.app, base_url="http://127.0.0.1"))
 client.post("/api/session", headers={"X-Studio-Client": "workbench"}).raise_for_status()
 
 results = []
@@ -289,6 +294,11 @@ if pid:
     )
 
     # Cleanup test project
+    deadline = time.monotonic() + 12
+    while active := client.get("/api/tasks", params={"active_project_id": pid}).raise_for_status().json()["tasks"]:
+        if time.monotonic() >= deadline:
+            raise AssertionError(f"Project tasks did not settle: {[(row['type'], row['status']) for row in active]}")
+        time.sleep(0.025)
     check("DELETE /api/projects/{pid}", client.delete(f"/api/projects/{pid}"), {200})
 
 print(f"\n=== API ALIGNMENT AUDIT: {len(results) - len(failures)}/{len(results)} PASSED ===")

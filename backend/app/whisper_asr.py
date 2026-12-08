@@ -1,5 +1,6 @@
 from __future__ import annotations
 import asyncio, copy, difflib, json, re, tempfile
+from contextlib import nullcontext
 from pathlib import Path
 import httpx
 from .core import Shot, uid, now, digest
@@ -86,6 +87,7 @@ async def transcribe_local_whisper(
     token=None,
     progress=None,
     step_cb=None,
+    prepared_duration_us: int | None = None,
 ) -> dict:
     def _emit(stage: int, pct: int, msg: str):
         if progress:
@@ -97,14 +99,18 @@ async def transcribe_local_whisper(
     src = Path(src_path)
     if not src.is_file():
         raise ValueError(f"文件不存在：{src}")
-    _emit(0, 6, f"① 正在提取 16kHz 音轨：{src.name}…")
     if token:
         token.check()
 
-    with tempfile.TemporaryDirectory(prefix="bv_asr_") as td:
-        wav_path = Path(td) / "asr_input.wav"
-        await asyncio.to_thread(extract_audio_for_asr, src, wav_path)
-        total_dur_us = await asyncio.to_thread(audio_duration, wav_path)
+    # Chunked transcription provides already normalized, duration-checked PCM.
+    temporary = tempfile.TemporaryDirectory(prefix="bv_asr_") if prepared_duration_us is None else nullcontext()
+    with temporary as td:
+        wav_path, total_dur_us = src, prepared_duration_us
+        if td is not None:
+            _emit(0, 6, f"① 正在提取 16kHz 音轨：{src.name}…")
+            wav_path = Path(td) / "asr_input.wav"
+            await asyncio.to_thread(extract_audio_for_asr, src, wav_path)
+            total_dur_us = await asyncio.to_thread(audio_duration, wav_path)
         dur_sec = total_dur_us / 1_000_000.0
         dur_fmt = f"{int(dur_sec//60):02d}:{dur_sec%60:05.2f}"
         if token:

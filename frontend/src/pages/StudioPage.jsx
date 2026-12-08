@@ -258,7 +258,7 @@ export default function StudioPage({
   const [embedBook, setEmbedBook] = useState(false);
   const [openingLikeCta, setOpeningLikeCta] = useState(false);
   const [wenppLoading, setWenppLoading] = useState(false);
-  const [wenppResult, setWenppResult] = useState(project?.wenpp_check || null);
+  const [wenppError, setWenppError] = useState(null);
   const [manualFlaggedText, setManualFlaggedText] = useState('');
   const [showFlaggedInput, setShowFlaggedInput] = useState(false);
   const [showWenppEvidence, setShowWenppEvidence] = useState(false);
@@ -793,6 +793,7 @@ export default function StudioPage({
 
   const handleWenppCheck = async () => {
     setWenppLoading(true);
+    setWenppError(null);
     setSlotErrors((prev) => ({ ...prev, copy: '' }));
     setCopyCheckReport('正在通过 Ego Lite 后台访问文PP（http://www.wenpipi.com/sim）执行全文检测…');
     try {
@@ -808,21 +809,27 @@ export default function StudioPage({
       }
       const nextWenpp = out?.wenpp_check || null;
       if (nextWenpp) {
-        setWenppResult(nextWenpp);
-        if (nextWenpp.similarity != null) {
-          setSimilarity(String(nextWenpp.similarity));
-        }
-        if (Array.isArray(nextWenpp.flagged_phrases) && nextWenpp.flagged_phrases.length) {
-          setManualFlaggedText(nextWenpp.flagged_phrases.join('\n'));
-        }
         if (nextWenpp.status === 'completed') {
-          await refreshProject();
+          const fresh = await refreshProject();
+          if (nextWenpp.stale || fresh.wenpp_check?.stale
+              || fresh.wenpp_check?.source_sha256 !== nextWenpp.source_sha256
+              || fresh.wenpp_check?.copy_sha256 !== nextWenpp.copy_sha256) {
+            const msg = '文PP结果已过期，请对当前稿件重新检测';
+            setCopyCheckReport(msg);
+            notify?.(msg, 'error');
+            return;
+          }
+          if (nextWenpp.similarity != null) setSimilarity(String(nextWenpp.similarity));
+          if (Array.isArray(nextWenpp.flagged_phrases) && nextWenpp.flagged_phrases.length) {
+            setManualFlaggedText(nextWenpp.flagged_phrases.join('\n'));
+          }
           const msg = nextWenpp.passed
             ? `文PP实测通过：相似度 ${nextWenpp.similarity}%（< 10%）`
             : `文PP实测未达标：相似度 ${nextWenpp.similarity}%（需严格 < 10%，可点击定向降重）`;
           setCopyCheckReport(msg);
           notify?.(msg, nextWenpp.passed ? 'success' : 'error');
         } else {
+          setWenppError(nextWenpp);
           const errMsg = nextWenpp.message || '文PP检测未完成';
           setSlotErrors((prev) => ({ ...prev, copy: `文PP：${errMsg}` }));
           setCopyCheckReport(errMsg);
@@ -1956,6 +1963,10 @@ export default function StudioPage({
 
   const draftChars = (localProj.draft_text || '').trim().length;
   const sourceChars = (localProj.source_text || '').trim().length;
+  const activeWenpp = wenppError || savedProject?.wenpp_check;
+  const wenppStale = activeWenpp?.stale
+    || localProj.source_text?.trim() !== savedProject?.source_text?.trim()
+    || localProj.draft_text?.trim() !== savedProject?.draft_text?.trim();
   const promptCount = shots.filter((s) => String(s?.prompt || s?.image_prompt || '').trim()).length;
   const imageCount = shots.filter((s) => Boolean(s?.image_url || s?.image)).length;
   const audioCount = shots.filter((s) => Boolean(s?.audio_url || s?.audio)).length;
@@ -3147,21 +3158,19 @@ export default function StudioPage({
                 </div>
                 <div className="flex flex-wrap items-center gap-2">
                   {(() => {
-                    const activeWenpp = wenppResult || localProj.wenpp_check;
-                    const isStale = !activeWenpp || activeWenpp.stale || localProj.draft_text !== savedProject?.draft_text;
                     if (!activeWenpp || !activeWenpp.status) return null;
                     if (activeWenpp.status === 'completed') {
                       return (
                         <span
                           className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-[11px] font-semibold ${
-                            isStale
+                            wenppStale
                               ? 'border-amber-200 bg-amber-50 text-amber-800'
                               : activeWenpp.passed
                                 ? 'border-emerald-200 bg-emerald-50 text-emerald-700'
                                 : 'border-rose-200 bg-rose-50 text-rose-700'
                           }`}
                         >
-                          {isStale
+                          {wenppStale
                             ? '文PP结果已过期（稿件已改）'
                             : activeWenpp.passed
                               ? `文PP通过 · ${activeWenpp.similarity}%`
@@ -3189,14 +3198,14 @@ export default function StudioPage({
                 </div>
               </div>
 
-              {(showFlaggedInput || wenppResult?.evidence_url || localProj.wenpp_check?.evidence_url || manualFlaggedText) ? (
+              {(showFlaggedInput || activeWenpp?.evidence_url || manualFlaggedText) ? (
                 <div className="flex flex-col gap-2 rounded-lg border border-[#E5E9F2] bg-white p-2.5">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <span className="text-[11px] font-semibold text-slate-600">
                       文PP标红重复句 / 定向降重区（可粘贴外部标红句，每行一条）
                     </span>
                     <div className="flex items-center gap-2">
-                      {(wenppResult?.evidence_url || localProj.wenpp_check?.evidence_url) ? (
+                      {activeWenpp?.evidence_url ? (
                         <button
                           type="button"
                           onClick={() => setShowWenppEvidence((v) => !v)}
@@ -3223,9 +3232,9 @@ export default function StudioPage({
                     placeholder="自动提取或手动粘贴文PP标红的重复句子（每行一条），点击右侧「按标红句定向降重」只重写受影响段落..."
                     className="wb-input w-full text-[11px] leading-relaxed"
                   />
-                  {showWenppEvidence && (wenppResult?.evidence_url || localProj.wenpp_check?.evidence_url) ? (
+                  {showWenppEvidence && activeWenpp?.evidence_url ? (
                     <img
-                      src={mediaUrl(wenppResult?.evidence_url || localProj.wenpp_check?.evidence_url)}
+                      src={mediaUrl(activeWenpp.evidence_url)}
                       alt="文PP检测结果截图"
                       className="max-h-72 w-auto rounded-lg border border-slate-200 object-contain"
                     />

@@ -13,11 +13,11 @@ log = logging.getLogger(__name__)
 
 
 class QueueDispatch:
-    def __init__(self, tasks, fingerprint, reconcile, outputs, resume_provider):
+    def __init__(self, tasks, fingerprint, reconcile, prepare, resume_provider):
         self.tasks = tasks
         self.fingerprint = fingerprint
         self.reconcile = reconcile
-        self.outputs = outputs
+        self.prepare = prepare
         self.resume_provider = resume_provider
         self.handlers = {}
 
@@ -29,14 +29,15 @@ class QueueDispatch:
 
             async def run(args, restore=None):
                 queue = self.tasks.queue
-                expected = restore["signature"] if restore else self.fingerprint(kind, args)
+                if restore:
+                    expected, request = restore["signature"], restore["request"]
+                else:
+                    expected, outputs = self.prepare(kind, args)
+                    request = {"args": args, "outputs": outputs, "plan_step": plan_step.get()}
 
                 def input_matches():
                     return self.fingerprint(kind, args) == expected
 
-                request = restore["request"] if restore else {
-                    "args": args, "outputs": self.outputs(kind, args), "plan_step": plan_step.get(),
-                }
                 spec = TaskSubmission(request, expected, queue, input_matches,
                                       restore["id"] if restore else "", kind,
                                       restore.get("resume_attempt", "") if restore else "")

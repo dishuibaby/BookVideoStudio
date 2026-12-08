@@ -24,7 +24,7 @@ def _valid_shot_id(value: object) -> bool:
     return isinstance(value, str) and bool(value)
 
 
-def decode_project_snapshot(raw: dict, project_id: str) -> Project:
+def decode_project_snapshot(raw: dict, project_id: str, *, copy_nested=True) -> Project:
     view = {key: value for key, value in raw.items() if key in Project.__dataclass_fields__}
     view["id"] = project_id
     warnings = []
@@ -54,7 +54,7 @@ def decode_project_snapshot(raw: dict, project_id: str) -> Project:
         seen.add(shot_id)
         valid.append(shot)
     view["shots"] = valid
-    project = Project.from_dict(view)
+    project = Project.from_dict(view, copy_nested=copy_nested)
     project._structure_warnings = warnings
     project._projected_shot_ids = repaired
     if warnings:

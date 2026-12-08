@@ -15,11 +15,13 @@ import secrets
 import shutil
 import sqlite3
 import tempfile
+import threading
 import time
 from contextlib import asynccontextmanager
-from collections import Counter
+from collections import Counter, OrderedDict
 from dataclasses import replace
 from difflib import SequenceMatcher
+from functools import cache, lru_cache, partial
 from pathlib import Path
 from weakref import WeakKeyDictionary
 from typing import Any
@@ -87,7 +89,8 @@ from app.core import (
     uid,
     validate_subtitles,
 )
-from app.draft import build_draft
+from app.bgm_library import resolve_project_bgm
+from app.draft import build_draft, draft_picture_issue, validate_project as validate_draft_project
 from app.draft_state import draft_content_hash
 from app.dynamics import ANIMATIONS, DEFAULT_ANIMATIONS, KEYFRAME_MOTIONS, normalize_dynamics
 from app.image_prompt_safety import neutralize_for_content_review
@@ -102,7 +105,7 @@ from app.intake import (
     save_intake_config,
     transcribe_via_doubao_asr,
 )
-from app.media import audio_duration, compose_frame, concat_audio, managed_copy
+from app.media import audio_duration, compose_frame, concat_audio, managed_copy, media_file_digest
 from app.paragraph_storyboard import (
     ECONOMY_MODE,
     lock_paragraph_budget,
@@ -130,6 +133,7 @@ from app.stepfun_compat import (
     title_response_format,
 )
 from app.storyboard_policy import (
+    content_char_count,
     first_sentence_end,
     long_shot_issues,
     normalize_long_shots,
@@ -150,6 +154,7 @@ from app.subtitle_style import (
     layout_subtitles,
     overlay_subtitle,
     split_caption_text,
+    validate_subtitle_style,
 )
 from app.title_results import (
     TITLE_OUTPUT_CONTRACT,
@@ -183,7 +188,7 @@ from app.workflow import (
 )
 
 queue_dispatch = QueueDispatch(tasks, lambda kind, args: _queue_fingerprint(kind, args),
-                               lambda row: _reconcile_queue_task(row), lambda kind, args: _queue_outputs(kind, args),
+                               lambda row: _reconcile_queue_task(row), lambda kind, args: _prepare_queue_request(kind, args),
                                lambda row: _resume_queue_provider(row))
 project_queue = ProjectQueue(tasks, lambda *args, **kwargs: _project_queue_inputs(*args, **kwargs),
                              lambda *args: _submit_project_step(*args))
@@ -358,9 +363,9 @@ def _task_submission(record: dict[str, Any]) -> dict[str, Any]:
     return {"task_id": record["id"], "status": record["status"], "task": record}
 
 
-def _load_project_or_404(pid: str) -> Project:
+def _load_project_or_404(pid: str, *, track_changes=True) -> Project:
     try:
-        return store.load(pid)
+        return store.load(pid) if track_changes else store.load(pid, track_changes=False)
     except ProjectDataError:
         raise
     except ValueError as exc:
@@ -506,28 +511,43 @@ def _validated_disclaimer_opacity(value):
 
 
 def _project_payload(p: Project) -> dict[str, Any]:
+    metadata_keys = (
+        "studio_cover", "studio_disclaimer_opacity", "studio_bgm_playlist", "studio_visual_assets",
+        "studio_cover_draft", "studio_wenpp_check", "project_llm", "studio_llm_models",
+        "studio_archive_root", "studio_archive_path",
+    )
+    metadata = store.read_settings(
+        *(f"{key}:{p.id}" for key in metadata_keys), store.copy_review_key(p.id), "copy_strict_wenpp_gate",
+    )
+
+    def setting(key, default):
+        return metadata.get(f"{key}:{p.id}", default)
+
     snap = p.snapshot()
     if store.project_mirror_pending(p.id):
         snap["mirror_sync_pending"] = True
     cover_file = store.root / "projects" / p.id / "cover" / "cover.png"
-    cover_state = _cover_state(p)
+    cover_state = _normalize_cover_state(p, setting("studio_cover", {}))
     active_cover = _find_cover(cover_state["history"], cover_state["active"])
     snap["cover_image"] = active_cover["path"] if active_cover else str(cover_file) if cover_file.is_file() else ""
     snap["cover_url"] = _media_url_for(snap["cover_image"])
-    snap["disclaimer_opacity"] = _disclaimer_opacity(p)
-    snap["bgm_playlist"] = _music_playlist(p)
-    snap["visual_assets"] = store.setting("studio_visual_assets:" + p.id, {})
+    snap["disclaimer_opacity"] = setting("studio_disclaimer_opacity", DEFAULT_DISCLAIMER_OPACITY)
+    snap["bgm_playlist"] = setting("studio_bgm_playlist", [])
+    snap["visual_assets"] = setting("studio_visual_assets", {})
     snap["cover_history"] = cover_state["history"]
     snap["cover_id"] = active_cover["id"] if active_cover else ""
     snap["cover_config"] = active_cover.get("config", {}) if active_cover else {}
-    snap["cover_draft"] = store.setting("studio_cover_draft:" + p.id, {})
+    snap["cover_draft"] = setting("studio_cover_draft", {})
     snap["cover_first_frame"] = bool(cover_state.get("first_frame"))
     bgm_folder = store.root / "projects" / p.id / "bgm"
     snap["bgm_options"] = [{"path": str(path), "name": path.name.partition("-")[2] or path.name}
                            for path in bgm_folder.glob("*") if path.is_file() and path.suffix.lower() in BGM_EXTENSIONS
                            and _is_selectable_bgm(path.resolve(), bgm_folder.resolve())]
-    snap["copy_review"] = store.copy_review(p.id, _copy_text_for_review(p))
-    snap["wenpp_check"] = _wenpp_state_for_project(p)
+    snap["copy_review"] = store.copy_review(p.id, _copy_text_for_review(p), settings=metadata)
+    snap["wenpp_check"] = _wenpp_state_for_project(p, setting("studio_wenpp_check", {}) or {})
+    if (snap["copy_review"] and _copy_strict_wenpp_gate_enabled(metadata)
+            and not _wenpp_passed(snap["wenpp_check"])):
+        snap["copy_review"] = {}
     title_text = _video_title_text(p)
     snap["video_titles_stale"] = bool(title_text and (p.hook_title.strip() or p.person_name.strip())
                                       and p.title_source_hash != digest(title_text))
@@ -540,11 +560,10 @@ def _project_payload(p: Project) -> dict[str, Any]:
     if issues:
         snap["data_warning"] = "；".join(issues)
         snap["structure_repair_required"] = bool(getattr(p, "_structure_warnings", []))
-    snap["llm_profile_id"] = store.project_llm_spec(p.id)
-    snap["llm_profile_id"] = store.setting("project_llm:" + p.id, "")
-    snap["llm_models"] = _project_llm_models(p)
-    snap["archive_root"] = store.setting("studio_archive_root:" + p.id, "")
-    snap["archive_path"] = store.setting("studio_archive_path:" + p.id, "")
+    snap["llm_profile_id"] = setting("project_llm", "")
+    snap["llm_models"] = setting("studio_llm_models", {})
+    snap["archive_root"] = setting("studio_archive_root", "")
+    snap["archive_path"] = setting("studio_archive_path", "")
     for item in reversed(p.exports or []):
         saved_path = item.get("path") if isinstance(item, dict) else ""
         if isinstance(saved_path, str) and saved_path and Path(saved_path).is_absolute():
@@ -921,9 +940,9 @@ def _all_pyjy_animation_catalog() -> dict[str, list[dict[str, str]]]:
     return catalog
 
 
-def _visible_jianying_options() -> dict[str, list[str]]:
+def _visible_jianying_options(settings=None) -> dict[str, list[str]]:
     catalog = _all_pyjy_animation_catalog()
-    saved = store.setting("visible_jianying_options", None)
+    saved = store.setting("visible_jianying_options", None) if settings is None else settings.get("visible_jianying_options")
     defaults = {
         "group_animations": list(DEFAULT_ANIMATIONS.keys()),
         "text_intros": [],
@@ -948,9 +967,10 @@ def _visible_jianying_options() -> dict[str, list[str]]:
     return result
 
 
-def _jianying_options() -> dict[str, list[dict[str, str]]]:
+def _jianying_options(visible=None) -> dict[str, list[dict[str, str]]]:
     catalog = _all_pyjy_animation_catalog()
-    visible = _visible_jianying_options()
+    if visible is None:
+        visible = _visible_jianying_options()
     vis_sets = {k: set(v) for k, v in visible.items()}
     return {
         "subtitle_fonts": [{"label": lbl, "value": val} for lbl, val in SUBTITLE_FONT_OPTIONS],
@@ -1008,23 +1028,84 @@ def api_media(request: Request, path: str = Query(..., description="Absolute loc
 # ─────────────────────────────────────────────────────────────────────────────
 
 
+def _project_list_snapshot(pid, serialized):
+    data = parse_project_snapshot(serialized)
+    summary = {key: data[key] for key in (
+        "title", "book_name", "category", "width", "height", "ratio", "updated", "source_url",
+    ) if key in data}
+    project = None
+    try:
+        # The list never mutates a decoded snapshot.
+        project = decode_project_snapshot(data, pid, copy_nested=False)
+        issues = tuple(project_issues(project))
+    except ProjectDataError as exc:
+        issues = (str(exc),)
+    except (TypeError, ValueError, AttributeError, KeyError):
+        issues = ("项目数据格式异常",)
+    return summary, project, issues
+
+
+_cached_project_list_snapshot = lru_cache(maxsize=512)(_project_list_snapshot)
+
+
 @app.get("/api/projects")
 def api_list_projects() -> dict[str, Any]:
+    return {"projects": _project_list_rows(store.list_project_snapshots())}
+
+
+@app.get("/api/projects/page")
+def api_page_projects(
+    page: int = Query(1, ge=1, le=1_000_000),
+    page_size: int = Query(25, ge=1, le=100),
+    q: str = Query("", max_length=200),
+) -> dict[str, Any]:
+    snapshots, current_page, total = store.page_project_snapshots(page, page_size, q.strip())
+    return {
+        "projects": _project_list_rows(snapshots),
+        "page": current_page,
+        "page_size": page_size,
+        "total": total,
+        "total_pages": max(1, (total + page_size - 1) // page_size),
+    }
+
+
+def _project_list_rows(snapshots):
     rows: list[dict[str, Any]] = []
-    for r in store.list_project_snapshots():
+    cached_file_exists = cache(_file_exists)
+    model_input = cache(bridge.material_model_input)
+    cached_style_input = cache(bridge.material_style_input)
+
+    def file_exists(path):
+        return bool(path) and cached_file_exists(str(path))
+
+    def style_input(style_id):
+        lookup = cached_style_input if isinstance(style_id, str) else bridge.material_style_input
+        return lookup(style_id)
+
+    def material_inputs(project):
+        return bridge.material_inputs(project, model=model_input, style=style_input)
+
+    validate_export = partial(validate_draft_project, file_exists=file_exists,
+                              picture_issue=cache(draft_picture_issue), duration_of=cache(audio_duration))
+    for r in snapshots:
         data = {}
         shots = []
         try:
-            data = parse_project_snapshot(r["data"])
-            project = decode_project_snapshot(data, r["id"])
-            shots = project.shots
-            blockers = _draft_blockers(project)
+            serialized = r["data"]
+            # Cache only small snapshots and keep all settings and disk checks request-local.
+            read_snapshot = (_cached_project_list_snapshot
+                             if isinstance(serialized, str) and len(serialized) <= 32_768
+                             else _project_list_snapshot)
+            data, project, issues = read_snapshot(r["id"], serialized)
+            if project is not None:
+                shots = project.shots
+            blockers = list(issues) if issues else _draft_blockers(project, r, file_exists, material_inputs, validate_export)
         except ProjectDataError as exc:
             blockers = [str(exc)]
         except (TypeError, ValueError, AttributeError, KeyError):
             blockers = ["项目数据格式异常"]
-        img_done = sum(1 for shot in shots if _file_exists(shot.image))
-        audio_done = sum(1 for shot in shots if _file_exists(shot.audio))
+        img_done = sum(1 for shot in shots if file_exists(shot.image))
+        audio_done = sum(1 for shot in shots if file_exists(shot.audio))
         w, h, invalid_canvas = _canvas_dimensions(data)
         ratio_val = str(data.get("ratio") or ("16:9" if w > h else "9:16"))
         title_val = str(data.get("title") or r["title"] or "未命名作品")
@@ -1052,13 +1133,13 @@ def api_list_projects() -> dict[str, Any]:
                 "export_blockers": blockers,
             }
         )
-    return {"projects": rows}
+    return rows
 
 
-def _draft_bgm_issues(project: Project) -> tuple[bool, bool]:
+def _draft_bgm_issues(project: Project, *, file_exists=_file_exists) -> tuple[bool, bool]:
     custom = project.bgm_mode == "custom"
     music_enabled = project.bgm_mode == "auto_reference" or (custom and bool(project.bgm))
-    return custom and not _file_exists(project.bgm), music_enabled and project.bgm_volume == 0
+    return custom and not file_exists(project.bgm), music_enabled and project.bgm_volume == 0
 
 
 def _require_storyboard(project: Project, *, stale_message: str = "文案已修改，请先重新分镜") -> None:
@@ -1069,9 +1150,7 @@ def _require_storyboard(project: Project, *, stale_message: str = "文案已修�
         raise ValueError(stale_message)
 
 
-def _draft_blockers(project):
-    if issues := project_issues(project):
-        return issues
+def _draft_blockers(project, row, file_exists, material_inputs, validate_export):
     if not project.shots:
         return ["没有分镜"]
     blockers = []
@@ -1079,22 +1158,32 @@ def _draft_blockers(project):
         _require_storyboard(project, stale_message="文案已修改，请更新分镜")
     except ValueError as exc:
         blockers.append(str(exc))
-    if bridge.stale_materials(project):
+    if bridge.stale_materials(project, get_inputs=material_inputs):
         blockers.append("素材需要确认")
     for index, shot in enumerate(project.shots, start=1):
-        missing = [label for attr, label in (("image", "图片"), ("audio", "配音")) if not _file_exists(getattr(shot, attr))]
+        missing = [label for attr, label in (("image", "图片"), ("audio", "配音")) if not file_exists(getattr(shot, attr))]
         if not shot.subtitles:
             missing.append("字幕")
         if missing:
             blockers.append(f"第 {index} 镜缺少{'、'.join(missing)}")
-    missing_bgm, zero_gain = _draft_bgm_issues(project)
+    missing_bgm, zero_gain = _draft_bgm_issues(project, file_exists=file_exists)
     if missing_bgm:
         blockers.append("背景音乐文件丢失")
     if zero_gain:
         blockers.append("背景音乐增益为 0")
     try:
-        _selected_cover(project)
-    except ValueError as exc:
+        saved_cover = json.loads(row["cover_json"]) if row["cover_json"] is not None else {}
+        cover = (_selected_cover(project, _normalize_cover_state(project, saved_cover))
+                 if isinstance(saved_cover, dict) and saved_cover.get("first_frame") else None)
+        if not blockers:
+            playlist = json.loads(row["playlist_json"]) if project.bgm_mode == "custom" and row["playlist_json"] else []
+            _validate_draft_supplements(project, cover, playlist)
+            export_project = _prepare_export_project(project)
+            if len(playlist) > 1:
+                # All inputs have passed decoding. Export replaces the old selection with their compiled track.
+                export_project.bgm = playlist[0]
+            validate_export(export_project)
+    except (OSError, ValueError) as exc:
         blockers.append(str(exc))
     return blockers
 
@@ -1406,7 +1495,7 @@ def api_create_project(payload: dict[str, Any] = Body(default_factory=dict)) -> 
 
 @app.get("/api/projects/{pid}")
 def api_get_project(pid: str) -> dict[str, Any]:
-    p = _load_project_or_404(pid)
+    p = _load_project_or_404(pid, track_changes=False)
     return {"project": _project_payload(p)}
 
 
@@ -1660,13 +1749,16 @@ LLM_ROLES = ("copy", "storyboard", "calibration")
 COPY_REWRITE_ROUND_ROLES = ("copy_rewrite_r1", "copy_rewrite_r2", "copy_rewrite_r3", "copy_rewrite_r4")
 
 
-def _wenpp_state_for_project(project: Project) -> dict[str, Any]:
-    saved = store.setting(f"studio_wenpp_check:{project.id}", {})
+def _wenpp_state_for_project(project: Project, saved=None) -> dict[str, Any]:
+    if saved is None:
+        saved = store.setting(f"studio_wenpp_check:{project.id}", {})
     if not isinstance(saved, dict) or not saved:
         return {}
+    source_text = project.original_text.strip()
     current_text = _copy_text_for_review(project)
-    current_sha = hashlib.sha256(current_text.encode("utf-8")).hexdigest() if current_text else ""
-    stale = bool(saved.get("copy_sha256") and current_sha and saved.get("copy_sha256") != current_sha)
+    stale = (not source_text or not current_text
+             or saved.get("source_sha256") != hashlib.sha256(source_text.encode("utf-8")).hexdigest()
+             or saved.get("copy_sha256") != hashlib.sha256(current_text.encode("utf-8")).hexdigest())
     ev_path = str(saved.get("evidence_path") or "")
     return {
         **saved,
@@ -1675,12 +1767,18 @@ def _wenpp_state_for_project(project: Project) -> dict[str, Any]:
     }
 
 
-def _copy_strict_wenpp_gate_enabled() -> bool:
-    return str(store.setting("copy_strict_wenpp_gate", "")).strip().lower() in ("1", "true", "yes", "on")
+def _copy_strict_wenpp_gate_enabled(settings=None) -> bool:
+    value = store.setting("copy_strict_wenpp_gate", "") if settings is None else settings.get("copy_strict_wenpp_gate", "")
+    return str(value).strip().lower() in ("1", "true", "yes", "on")
 
 
-def _configured_copy_rewrite_rounds() -> int:
-    raw = str(store.setting("copy_rewrite_rounds", "3") or "3").strip()
+def _wenpp_passed(report: dict[str, Any]) -> bool:
+    return report.get("status") == "completed" and report.get("stale") is False and report.get("passed") is True
+
+
+def _configured_copy_rewrite_rounds(settings=None) -> int:
+    saved = store.setting("copy_rewrite_rounds", "3") if settings is None else settings.get("copy_rewrite_rounds", "3")
+    raw = str(saved or "3").strip()
     return 4 if raw == "4" else 3
 
 
@@ -1749,6 +1847,10 @@ def _find_cover(history: list[dict[str, Any]], cover_id: Any) -> dict[str, Any] 
 
 def _cover_state(project):
     saved = store.setting("studio_cover:" + project.id, {})
+    return _normalize_cover_state(project, saved)
+
+
+def _normalize_cover_state(project, saved):
     state = {"history": [], "active": "", "first_frame": False}
     if isinstance(saved, dict):
         state.update(saved)
@@ -1771,6 +1873,35 @@ def _selected_cover(project, state=None):
     raise ValueError("选作首帧的封面已丢失，请重新选择或关闭首帧")
 
 
+def _prepare_export_project(project):
+    return replace(
+        project,
+        bgm=project.bgm if project.bgm_mode == "custom" else "",
+        dynamics_template=(_sanitize_dynamics_template(project.dynamics_template)
+                           if project.dynamics_template is not None else None),
+    )
+
+
+def _validate_draft_supplements(project, cover, playlist):
+    from PIL import Image
+
+    if cover:
+        try:
+            with Image.open(cover) as image:
+                image.load()
+        except (OSError, ValueError, Image.DecompressionBombError) as exc:
+            raise ValueError("选作首帧的封面无法读取，请重新选择或关闭首帧") from exc
+    for track in playlist:
+        path = _project_music_file(project, track)
+        if not path:
+            raise ValueError("配乐列表含不可用音频，请重新选择")
+        try:
+            if audio_duration(path) <= 0:
+                raise ValueError("空音频")
+        except (OSError, ValueError, RuntimeError) as exc:
+            raise ValueError("配乐列表含无法解码的音频，请重新选择") from exc
+
+
 def _studio_draft_inputs(project, cover_state) -> tuple[Path | None, str]:
     cover = _selected_cover(project, cover_state)
     baseline = draft_content_hash(project)
@@ -1785,6 +1916,23 @@ def _studio_draft_inputs(project, cover_state) -> tuple[Path | None, str]:
         baseline = digest([baseline, [(path, Path(path).stat().st_mtime_ns if _file_exists(path) else None) for path in playlist]])
     info = cover.stat() if cover else None
     return cover, digest([baseline, str(cover), info.st_size, info.st_mtime_ns]) if info else baseline
+
+
+def _draft_media_hash(project, cover, playlist):
+    paths = {path for shot in project.shots for path in (shot.image, shot.audio) if path}
+    if cover:
+        paths.add(str(cover))
+    if len(playlist) > 1:
+        paths.update(playlist)
+    else:
+        bgm = resolve_project_bgm(project)
+        if bgm:
+            paths.add(str(bgm))
+    try:
+        return digest({path: media_file_digest(path) for path in sorted(paths)})
+    except OSError:
+        # The export validator reports which source cannot be read.
+        return None
 
 
 def _sanitize_shot_subtitles(
@@ -1979,16 +2127,23 @@ def _rule_format_paragraphs(text: str, target_chars: int = 120) -> str:
     if len(existing) >= 2 and max(len(p) for p in existing) <= 260:
         return "\n\n".join(existing)
     # Collapse single-line caption breaks into continuous text before re-paragraphing
-    compact = re.sub(r"\s*\n+\s*", "", raw)
+    compact = re.sub(
+        r"[^\S\n]*\n+[^\S\n]*",
+        lambda match: " " if (
+            re.fullmatch(r"[A-Za-z0-9]", raw[match.start() - 1:match.start()])
+            and re.fullmatch(r"[A-Za-z0-9]", raw[match.end():match.end() + 1])
+        ) else "",
+        raw,
+    )
     # Split by sentence-ending punctuation
-    sentences = [s.strip() for s in re.split(r"(?<=[。！？!?])", compact) if s.strip()]
+    sentences = [s for s in re.split(r"(?<=[。！？!?])", compact) if s.strip()]
     if len(sentences) <= 1:
         # No sentence punctuation: split by commas or fixed char window
-        clauses = [c.strip() for c in re.split(r"(?<=[，,；;])", compact) if c.strip()]
+        clauses = [c for c in re.split(r"(?<=[，,；;])", compact) if c.strip()]
         if len(clauses) <= 1:
-            chunks = [compact[i : i + target_chars] for i in range(0, len(compact), target_chars)]
-            return "\n\n".join(chunks)
-        sentences = clauses
+            sentences = re.findall(r"[A-Za-z0-9]+(?:[.'’_\-][A-Za-z0-9]+)*|\s+|.", compact)
+        else:
+            sentences = clauses
     paragraphs: list[str] = []
     buf = ""
     for sent in sentences:
@@ -2022,15 +2177,30 @@ async def _format_text_paragraphs_ai(
         cfg = _get_project_llm_profile(proj, llm_model_spec)
         llm_api = API(store, cfg, token, lambda _m: None)
         out = (await _limited("text", llm_api.llm, PARAGRAPH_FORMAT_SYSTEM_PROMPT, raw, proj.id + "/paragraph")).strip()
-        clean_in = re.sub(r"\s+", "", raw)
-        clean_out = re.sub(r"\s+", "", out)
-        if out and clean_in and 0.85 <= len(clean_out) / len(clean_in) <= 1.25:
+        if out and _paragraph_content_preserved(raw, out):
             out_norm = "\n\n".join(p.strip() for p in re.split(r"\n\s*\n+", out.replace("\r\n", "\n")) if p.strip())
-            if "\n\n" in out_norm or len(clean_in) < 100:
+            if "\n\n" in out_norm or content_char_count(raw) < 100:
                 return out_norm, True
     except Exception:
         pass
     return _rule_format_paragraphs(raw), False
+
+
+def _paragraph_content_preserved(source: str, formatted: str) -> bool:
+    word = r"[A-Za-z0-9]+(?:[.'’_\-][A-Za-z0-9]+)*"
+    if re.findall(word, source) != re.findall(word, formatted):
+        return False
+    original = "".join(source.split())
+    position = 0
+    for char in "".join(formatted.split()):
+        if position < len(original) and char == original[position]:
+            position += 1
+        elif char not in "。！？!?，,." or (
+            0 < position < len(original)
+            and original[position - 1].isdigit() and original[position].isdigit()
+        ):
+            return False
+    return position == len(original)
 
 
 @app.post("/api/projects/{pid}/intake")
@@ -2304,6 +2474,13 @@ def _extract_raw_copy_text(raw: str) -> str:
     return re.sub(r"^(?:最终文案|改写后文案|正文)\s*[:：]\s*", "", result).strip()
 
 
+def _complete_copy_candidate(api, source: str, candidate: str, *, minimum_retained: float) -> None:
+    if getattr(api, "llm_finish_reason", None) in {"length", "max_tokens"}:
+        raise ValueError("模型输出达到长度上限，正文可能不完整，请重新生成")
+    if content_char_count(candidate) < content_char_count(source) * minimum_retained:
+        raise ValueError("模型返回的正文缩短过多，可能缺失内容，请重新生成")
+
+
 def _copy_numeric_changed(before: str, after: str) -> bool:
     return re.findall(r"\d+(?:\.\d+)?", before or "") != re.findall(r"\d+(?:\.\d+)?", after or "")
 
@@ -2356,6 +2533,7 @@ async def api_project_copy_clean(pid: str, payload: dict[str, Any] = Body(defaul
         cleaned = copy_pipeline.extract_clean_copy_text(raw)
         if not cleaned:
             raise ValueError("模型未返回整理后的有效正文")
+        _complete_copy_candidate(api, source_text, cleaned, minimum_retained=0.65)
         flags = _copy_review_flags(source_text, cleaned, proj.book_name, proj.person_name)
         update("对标稿整理完成，请核对后应用到左侧原文", stage=1, percent=100)
         return {
@@ -2652,6 +2830,7 @@ async def api_project_targeted_revise(pid: str, payload: dict[str, Any] = Body(d
         revised = copy_pipeline.extract_clean_copy_text(raw)
         if not revised:
             raise ValueError("定向降重未返回有效正文")
+        _complete_copy_candidate(api, current_text, revised, minimum_retained=0.8)
         flags = _copy_review_flags(current_text, revised, proj.book_name, proj.person_name)
         numeric_changed = _copy_numeric_changed(current_text, revised)
         overlap_report = copy_pipeline.analyze_copy_overlap(reference_source, revised, protected_terms=protected_terms)
@@ -2700,7 +2879,8 @@ async def api_project_wenpp_check(pid: str, payload: dict[str, Any] = Body(defau
             evidence_path=evidence_path,
         )
         token.check()
-        if result.get("status") == "completed":
+        state = _wenpp_state_for_project(_load_project_or_404(pid), result)
+        if result.get("status") == "completed" and not state.get("stale"):
             store.set_setting(f"studio_wenpp_check:{proj.id}", result)
             if result.get("passed"):
                 update(f"文PP实测通过：相似度 {result.get('similarity')}%", stage=1, percent=100)
@@ -2708,13 +2888,7 @@ async def api_project_wenpp_check(pid: str, payload: dict[str, Any] = Body(defau
                 update(f"文PP实测未达标：相似度 {result.get('similarity')}%（需严格 <10%）", stage=1, percent=100)
         else:
             update(result.get("message") or "文PP检测未完成", stage=1, percent=100)
-        return {
-            "wenpp_check": {
-                **result,
-                "stale": False,
-                "evidence_url": _media_url_for(str(result.get("evidence_path") or "")) if result.get("evidence_path") else "",
-            }
-        }
+        return {"wenpp_check": state}
 
     rec = tasks.submit("wenpp_check", work, project_id=pid, initial_message="正在运行文PP全文检测…")
     return _task_submission(rec)
@@ -2840,7 +3014,7 @@ def api_confirm_copy(pid: str, payload: dict[str, Any] = Body(...)):
         raise HTTPException(status_code=400, detail="相似度须为 0 至 100 的百分数")
     wenpp = _wenpp_state_for_project(project)
     if _copy_strict_wenpp_gate_enabled():
-        if not wenpp or wenpp.get("stale") or wenpp.get("passed") is not True:
+        if not _wenpp_passed(wenpp):
             raise HTTPException(status_code=409, detail="已开启文PP <10% 强门禁：请先对当前口播稿完成文PP检测并达到 <10%")
     if similarity is None and wenpp and not wenpp.get("stale") and wenpp.get("similarity") is not None:
         similarity = wenpp.get("similarity")
@@ -2849,6 +3023,7 @@ def api_confirm_copy(pid: str, payload: dict[str, Any] = Body(...)):
 
 
 @app.post("/api/projects/{pid}/split")
+@app.post("/api/projects/{pid}/shots/split", name="api_project_shots_split")
 @queue_dispatch.operation("split", "force max_shots min_shots mode regenerate text")
 async def api_project_split(pid: str, payload: dict[str, Any] = Body(default_factory=dict)) -> dict[str, Any]:
     initial = _load_project_or_404(pid)
@@ -2864,9 +3039,9 @@ async def api_project_split(pid: str, payload: dict[str, Any] = Body(default_fac
     requested = _copy_text_for_review(initial, payload.get("text"))
     if requested and not store.copy_review(pid, requested):
         raise HTTPException(status_code=409, detail="请先确认当前口播稿，再开始拆分分镜")
-    if _copy_strict_wenpp_gate_enabled():
+    if strict_wenpp := _copy_strict_wenpp_gate_enabled():
         wenpp = _wenpp_state_for_project(initial)
-        if not wenpp or wenpp.get("stale") or wenpp.get("passed") is not True:
+        if requested != initial_text or not _wenpp_passed(wenpp):
             raise HTTPException(status_code=409, detail="已开启文PP <10% 强门禁：当前口播稿需先通过文PP检测（相似度 <10%）才能拆镜")
 
     async def work(token, update):
@@ -2875,6 +3050,8 @@ async def api_project_split(pid: str, payload: dict[str, Any] = Body(default_fac
         text = _copy_text_for_review(proj, payload.get("text"))
         if _copy_text_for_review(proj) != initial_text or not store.copy_review(pid, text):
             raise ValueError("口播稿已修改，请确认后重新提交拆分")
+        if strict_wenpp and not _wenpp_passed(_wenpp_state_for_project(proj)):
+            raise ValueError("原文或口播稿已修改，请重新检测后再拆分")
         if not text:
             raise ValueError("请先输入文案后再分镜")
         proj.working_text = text
@@ -3082,6 +3259,7 @@ async def _prepare_image_prompts(project, indices, token, update, *, narration=N
 
 
 @app.post("/api/projects/{pid}/prompts")
+@app.post("/api/projects/{pid}/shots/prompts", name="api_project_shots_prompts")
 @queue_dispatch.operation("prompts", "narration shot_index shot_ref")
 async def api_project_prompts(pid: str, payload: dict[str, Any] = Body(default_factory=dict)) -> dict[str, Any]:
     _load_project_or_404(pid)
@@ -3151,8 +3329,10 @@ def _requested_concurrency(payload):
     return MAX_GENERATION_CONCURRENCY
 
 
-def _generation_limit(kind):
-    return int(store.setting(f"{kind}_concurrency", GENERATION_DEFAULTS[kind]))
+def _generation_limit(kind, settings=None):
+    key = f"{kind}_concurrency"
+    default = GENERATION_DEFAULTS[kind]
+    return int(store.setting(key, default) if settings is None else settings.get(key, default))
 
 
 async def _limited(kind, call, *args, **kwargs):
@@ -3205,6 +3385,7 @@ async def _limited(kind, call, *args, **kwargs):
 
 
 @app.post("/api/projects/{pid}/images")
+@app.post("/api/projects/{pid}/shots/batch-images", name="api_project_shots_batch_images")
 @queue_dispatch.operation("images", "concurrency duplicate_policy image_prompt only_missing shot_index shot_ref")
 async def api_project_images(pid: str, payload: dict[str, Any] = Body(default_factory=dict)) -> dict[str, Any]:
     initial = _load_project_or_404(pid)
@@ -3406,6 +3587,20 @@ async def api_project_images(pid: str, payload: dict[str, Any] = Body(default_fa
     return _task_submission(rec)
 
 
+def _copy_upload(file, destination):
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with destination.open("xb") as stream:
+        shutil.copyfileobj(file.file, stream)
+
+
+async def _archive_uploaded_file(file, folder):
+    name = Path((file.filename or "audio.mp3").replace("\\", "/")).name
+    name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", name).rstrip(" .") or "audio.mp3"
+    destination = folder / f"{uid()[:10]}_{name}"
+    await asyncio.to_thread(_copy_upload, file, destination)
+    return destination
+
+
 @app.post("/api/projects/{pid}/shots/{shot_ref}/upload-image")
 async def api_upload_shot_image(
     pid: str, shot_ref: str, file: UploadFile = File(...)
@@ -3413,14 +3608,16 @@ async def api_upload_shot_image(
     p = _load_project_or_404(pid)
     shot_idx = _resolve_shot_index(p, shot_ref)
     suffix = Path(file.filename or "upload.png").suffix.lower() or ".png"
-    raw = await file.read()
     with tempfile.TemporaryDirectory(prefix="bv_up_img_") as td:
         tmp_path = Path(td) / f"upload{suffix}"
-        tmp_path.write_bytes(raw)
-        dest = managed_copy(tmp_path, store.project_dir(p) / "images" / "imported", kind="image")
+        await asyncio.to_thread(_copy_upload, file, tmp_path)
+        checksum = await asyncio.to_thread(media_file_digest, tmp_path)
+        dest = await asyncio.to_thread(
+            managed_copy, tmp_path, store.project_dir(p) / "images" / "imported", kind="image", sha256=checksum,
+        )
     shot = p.shots[shot_idx]
     shot.image = dest
-    shot.image_hash = digest(raw)
+    shot.image_hash = checksum
     shot.image_history.append(
         {
             "path": dest,
@@ -3444,13 +3641,19 @@ async def api_upload_shot_audio(
     shot_idx = _resolve_shot_index(p, shot_ref)
     original = copy.deepcopy(p.shots[shot_idx])
     suffix = Path(file.filename or "upload.mp3").suffix.lower() or ".mp3"
-    raw = await file.read()
+    staged = tempfile.TemporaryDirectory(prefix="bv_up_aud_")
+    tmp_path = Path(staged.name) / f"upload{suffix}"
+    try:
+        await asyncio.to_thread(_copy_upload, file, tmp_path)
+    except BaseException:
+        staged.cleanup()
+        raise
+
     async def work(token, update):
-        token.check()
-        update("正在读取音频并测量时长", phase="audio_process")
-        with tempfile.TemporaryDirectory(prefix="bv_up_aud_") as td:
-            tmp_path = Path(td) / f"upload{suffix}"
-            await asyncio.to_thread(tmp_path.write_bytes, raw)
+        with staged as td:
+            token.check()
+            update("正在读取音频并测量时长", phase="audio_process")
+            checksum = await asyncio.to_thread(media_file_digest, tmp_path)
             audio_source = tmp_path
             if suffix in (".mp4", ".mov", ".mkv", ".avi", ".webm", ".flv", ".m4v"):
                 extracted_wav = Path(td) / "extracted.wav"
@@ -3476,14 +3679,17 @@ async def api_upload_shot_audio(
                     ],
                 )
                 audio_source = extracted_wav
-            dest = await asyncio.to_thread(managed_copy, audio_source, store.project_dir(p) / "audio" / "imported", kind="audio")
+            dest = await asyncio.to_thread(
+                managed_copy, audio_source, store.project_dir(p) / "audio" / "imported",
+                kind="audio", sha256=checksum if audio_source == tmp_path else None,
+            )
         token.check()
         dur_us = await asyncio.to_thread(audio_duration, dest)
         token.check()
         shot = p.shots[shot_idx]
         shot.audio = dest
         shot.duration_us = dur_us
-        shot.audio_hash = digest(raw)
+        shot.audio_hash = checksum
         shot.subtitles = []
         if shot.text.strip():
             shot.subtitles = [
@@ -3584,6 +3790,7 @@ def api_accept_material(pid: str, shot_ref: str, payload: dict[str, Any] = Body(
 
 
 @app.post("/api/projects/{pid}/cover/extract")
+@app.post("/api/projects/{pid}/cover/suggest", name="api_project_cover_suggest")
 @queue_dispatch.operation("cover_extract", "layout_style main_title style_key")
 async def api_cover_extract(pid: str, payload: dict[str, Any] = Body(default_factory=dict)) -> dict[str, Any]:
     _load_project_or_404(pid)
@@ -3917,6 +4124,7 @@ def _resegment_shot_subtitles(
 
 
 @app.post("/api/projects/{pid}/audio/tts")
+@app.post("/api/projects/{pid}/audio/batch", name="api_project_audio_batch")
 @queue_dispatch.operation("tts", "concurrency duplicate_policy only_missing shot_index shot_ref")
 async def api_project_tts(pid: str, payload: dict[str, Any] = Body(default_factory=dict)) -> dict[str, Any]:
     initial = _load_project_or_404(pid)
@@ -4092,16 +4300,56 @@ async def api_project_tts(pid: str, payload: dict[str, Any] = Body(default_facto
     return _task_submission(rec)
 
 
+_PREVIEW_BACKGROUNDS = OrderedDict()
+_PREVIEW_BACKGROUNDS_LOCK = threading.Lock()
+
+
+def _preview_background(project, shot_index, canvas):
+    from PIL import Image
+
+    shot = project.shots[shot_index]
+    path = Path(shot.image)
+    info = path.stat()
+    key = (
+        path, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns, canvas, shot_index, len(project.shots),
+        digest([shot.crop, shot.fit, shot.scale, shot.x, shot.y, shot.motion, shot.duration_us,
+                shot.dynamics_override, project.dynamics_template]),
+    )
+    with _PREVIEW_BACKGROUNDS_LOCK:
+        pixels = _PREVIEW_BACKGROUNDS.get(key)
+        if pixels is not None:
+            _PREVIEW_BACKGROUNDS.move_to_end(key)
+    if pixels is not None:
+        return Image.frombytes("RGB", canvas, pixels)
+    frame = compose_frame(shot, canvas, 0.0, project, shot_index)
+    with _PREVIEW_BACKGROUNDS_LOCK:
+        _PREVIEW_BACKGROUNDS[key] = frame.tobytes()
+        if len(_PREVIEW_BACKGROUNDS) > 16:
+            _PREVIEW_BACKGROUNDS.popitem(last=False)
+    return frame
+
+
 @app.post("/api/projects/{pid}/preview-frame")
 def api_preview_frame(pid: str, payload: dict[str, Any] = Body(default_factory=dict)) -> Response:
-    p = copy.deepcopy(_load_project_or_404(pid))
+    p = _load_project_or_404(pid, track_changes=False)
+    indices = []
+    for field in ("shot_index", "cue_index"):
+        raw_index = payload.get(field)
+        if raw_index is None or raw_index == "":
+            raw_index = 0
+        if not re.fullmatch(r"[0-9]{1,10}", str(raw_index)):
+            raise HTTPException(status_code=400, detail=f"{field} 必须是非负整数")
+        indices.append(int(raw_index))
+    shot_idx, cue_idx = indices
+    if shot_idx >= max(1, len(p.shots)):
+        raise HTTPException(status_code=400, detail="预览镜头超出范围")
     # Apply temporary preview overrides if passed from frontend so live preview reacts immediately
     for fld in (
         "subtitle_preset",
         "subtitle_font",
-    "subtitle_intro",
-    "subtitle_outro",
-    "subtitle_loop",
+        "subtitle_intro",
+        "subtitle_outro",
+        "subtitle_loop",
         "subtitle_size",
         "subtitle_y",
         "subtitle_color",
@@ -4123,9 +4371,18 @@ def api_preview_frame(pid: str, payload: dict[str, Any] = Body(default_factory=d
     ):
         if fld in payload and payload[fld] is not None:
             setattr(p, fld, payload[fld])
-    shot_idx = int(payload.get("shot_index") or 0)
-    cue_idx = int(payload.get("cue_index") or 0)
-    w, h = int(p.width or 1080), int(p.height or 1920)
+    try:
+        validate_subtitle_style(p)
+    except (ValueError, TypeError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if type(p.title_template_version) is not int or p.title_template_version not in (0, 1):
+        raise HTTPException(status_code=400, detail="标题样式版本无效")
+    w, h, invalid_canvas = _canvas_dimensions({"width": p.width, "height": p.height})
+    if invalid_canvas or any(type(shot.duration_us) is not int or shot.duration_us <= 0 for shot in p.shots):
+        raise HTTPException(status_code=400, detail="画布尺寸或镜头时长无效")
+    opacity = _validated_disclaimer_opacity(
+        payload["disclaimer_opacity"] if "disclaimer_opacity" in payload else _disclaimer_opacity(p)
+    )
     factor = 640 / max(w, h)
     canvas = (max(1, round(w * factor)), max(1, round(h * factor)))
 
@@ -4135,24 +4392,26 @@ def api_preview_frame(pid: str, payload: dict[str, Any] = Body(default_factory=d
     if p.shots and 0 <= shot_idx < len(p.shots):
         frame_us = sum(shot.duration_us for shot in p.shots[:shot_idx])
         shot = p.shots[shot_idx]
-        if shot.image and Path(shot.image).is_file():
-            frame = compose_frame(shot, canvas, 0.0, p, shot_idx)
-        else:
-            frame = Image.new("RGB", canvas, "#141821")
         laid_out = layout_subtitles(p, shot.subtitles) if shot.subtitles else []
-        if laid_out and 0 <= cue_idx < len(laid_out):
+        if cue_idx >= max(1, len(laid_out)):
+            raise HTTPException(status_code=400, detail="预览字幕超出范围")
+        if laid_out:
             caption = laid_out[cue_idx]["text"]
             frame_us += laid_out[cue_idx]["start_us"]
-        elif laid_out:
-            caption = laid_out[0]["text"]
         else:
             caption = (shot.text or "").strip()[: max(4, p.subtitle_max_chars)]
+        try:
+            frame = (_preview_background(p, shot_idx, canvas) if shot.image and Path(shot.image).is_file()
+                     else Image.new("RGB", canvas, "#141821"))
+        except (OSError, TypeError, ValueError, Image.DecompressionBombError) as exc:
+            raise HTTPException(status_code=400, detail="无法读取镜头图片或构图参数无效") from exc
     else:
+        if cue_idx:
+            raise HTTPException(status_code=400, detail="预览字幕超出范围")
         frame = Image.new("RGB", canvas, "#141821")
         caption = "字幕效果预览示例"
 
     total_us = sum(shot.duration_us for shot in p.shots) or 2_000_000
-    opacity = _validated_disclaimer_opacity(payload.get("disclaimer_opacity", _disclaimer_opacity(p)))
     rendered = overlay_project_titles(overlay_subtitle(frame, p, caption), p, frame_us, total_us, opacity)
     buf = io.BytesIO()
     rendered.save(buf, format="PNG")
@@ -4182,10 +4441,11 @@ def _archive_latest_materials(pid, token, update):
     )
     update("正在归档当前分镜图片和配音…")
     package = archive_shots(dest, project, token.check)
-    _, current_draft = _studio_draft_inputs(project, _cover_state(project))
+    cover, current_draft = _studio_draft_inputs(project, _cover_state(project))
     latest = next((item for item in reversed(project.exports)
                    if item.get("content_hash") == current_draft and Path(item.get("path") or "").is_absolute()), None)
-    if latest and (Path(latest["path"]) / "hu-buddy-manifest.json").is_file():
+    if (latest and (Path(latest["path"]) / "hu-buddy-manifest.json").is_file()
+            and _draft_media_matches(project, cover, latest)):
         update("正在备份剪映草稿使用的音频…")
         archive_draft_audio(package, latest["path"], token.check)
     token.check()
@@ -4236,6 +4496,7 @@ def _relocate_draft_folder(src_dir: Path, target_dir: Path) -> None:
 
 
 @app.post("/api/projects/{pid}/export")
+@app.post("/api/projects/{pid}/export/jianying", name="api_project_export_jianying")
 @queue_dispatch.operation("export", "draft_root only_missing overwrite_existing")
 async def api_project_export(pid: str, payload: dict[str, Any] = Body(default_factory=dict)) -> dict[str, Any]:
     _load_project_or_404(pid)
@@ -4251,8 +4512,9 @@ async def api_project_export(pid: str, payload: dict[str, Any] = Body(default_fa
         if bridge.stale_materials(proj):
             raise ValueError("部分镜头素材对应的输入已变更，请先确认沿用或重新生成")
         cover, export_hash = _studio_draft_inputs(proj, _cover_state(proj))
-        if payload.get("only_missing") and (existing := _existing_queue_draft(proj, export_hash)):
-            return {"export_path": existing, "project": _project_payload(proj)}
+        existing = _existing_queue_draft(proj, export_hash, draft_root) if payload.get("only_missing") else None
+        if existing and await _limited("export", asyncio.to_thread, _draft_media_matches, proj, cover, existing):
+            return {"export_path": existing["path"], "project": _project_payload(proj)}
         missing_bgm, zero_gain = _draft_bgm_issues(proj)
         if zero_gain:
             raise ValueError("配乐增益为 0，请调高增益或选择不加背景音乐")
@@ -4267,22 +4529,18 @@ async def api_project_export(pid: str, payload: dict[str, Any] = Body(default_fa
         playlist = _music_playlist(proj) if proj.bgm_mode == "custom" else []
         visual = store.setting("studio_visual_assets:" + pid, {})
         disclaimer_opacity = _disclaimer_opacity(proj)
-        if any(not _project_music_file(proj, track) for track in playlist):
-            raise ValueError("配乐列表含不可用音频，请重新选择")
-
         def _run_export():
-            # Disabled BGM must not validate or copy a legacy source path.
-            export_project = copy.deepcopy(proj)
-            if export_project.dynamics_template is not None:
-                export_project.dynamics_template = _sanitize_dynamics_template(export_project.dynamics_template)
-            if export_project.bgm_mode != "custom":
-                export_project.bgm = ""
+            _validate_draft_supplements(proj, cover, playlist)
+            export_project = _prepare_export_project(proj)
+            source_media_hash = _draft_media_hash(export_project, cover, playlist)
             with tempfile.TemporaryDirectory(prefix="studio-bgm-") as temporary:
                 if len(playlist) > 1:
                     compiled = Path(temporary) / "playlist.mp3"
                     concat_audio(playlist, compiled)
                     export_project.bgm = str(compiled)
                 result = build_draft(export_project, draft_root, progress=report_export)
+            if source_media_hash:
+                result["source_media_hash"] = source_media_hash
             apply_visual_assets(result["path"], visual)
             set_export_disclaimer_opacity(result["path"], disclaimer_opacity)
             if cover:
@@ -4462,13 +4720,7 @@ async def api_whisper_transcribe(
     project_id: str = Form(""),
     merge_short_sec: float = Form(0),
 ) -> dict[str, Any]:
-    uploads_dir = store.root / "uploads"
-    uploads_dir.mkdir(parents=True, exist_ok=True)
-    orig_name = Path(file.filename or "audio.mp3").name
-    safe_name = f"{uid()[:10]}_{orig_name}"
-    saved_path = uploads_dir / safe_name
-    raw_bytes = await file.read()
-    saved_path.write_bytes(raw_bytes)
+    saved_path = await _archive_uploaded_file(file, store.root / "uploads")
 
     whisper_url, whisper_model = _whisper_configuration(model_override=model)
 
@@ -4687,6 +4939,14 @@ def _alignment_step_progress(update, total):
     return report
 
 
+async def _cut_project_recording(project, source, plan, full_text, update):
+    return await asyncio.to_thread(
+        apply_alignment_plan_to_project,
+        project, store.project_dir(project) / "recordings" / uid(),
+        source, plan, full_text, _alignment_step_progress(update, len(plan)),
+    )
+
+
 async def _submit_alignment(payload, plan: list[dict[str, Any]], preview_input=None):
     project_id = str(payload.get("project_id") or "").strip()
     src_path = str(payload.get("src_path") or "").strip()
@@ -4730,17 +4990,7 @@ async def _submit_alignment(payload, plan: list[dict[str, Any]], preview_input=N
         original = copy.deepcopy(proj.shots)
         original_text = _recording_text_snapshot(proj)
 
-        step_cb = _alignment_step_progress(update, len(plan))
-
-        applied = await asyncio.to_thread(
-            apply_alignment_plan_to_project,
-            proj,
-            store.project_dir(proj) / "recordings" / uid(),
-            src_path,
-            plan,
-            full_text,
-            step_cb,
-        )
+        applied = await _cut_project_recording(proj, src_path, plan, full_text, update)
         if token.event.is_set():
             bridge.remember_material_inputs(proj)
             bridge.preserve_task_candidate(proj)
@@ -4804,7 +5054,13 @@ def _save_local_preferences(payload: dict[str, Any]) -> None:
 
 @app.get("/api/settings")
 def api_get_settings() -> dict[str, Any]:
-    saved = store.read_settings(*_LOCAL_PREFERENCE_KEYS)
+    role_keys = [f"{role}_llm_{suffix}" for role in (*LLM_ROLES, *COPY_REWRITE_ROUND_ROLES)
+                 for suffix in ("provider_id", "model")]
+    saved = store.read_settings(
+        *_LOCAL_PREFERENCE_KEYS, *role_keys, *(f"{kind}_concurrency" for kind in GENERATION_DEFAULTS),
+        "asset_library_root", "archive_root", "copy_rewrite_rounds", "copy_strict_wenpp_gate",
+        "visible_jianying_options",
+    )
     selectable = list_profiles()
     profiles = [sanitize_profile_for_client(p) for p in selectable]
     intake = get_intake_config(store)
@@ -4814,8 +5070,10 @@ def api_get_settings() -> dict[str, Any]:
         active_key, model_key = bridge.model_preference_keys(kind)
         preferences[active_key], preferences[model_key] = bridge.model_preference_for_client(kind, saved, selectable)
     whisper_url, whisper_model = _whisper_configuration(saved=saved)
-    visual_assets = asset_choices(store.setting("asset_library_root", ""))
-    base_fonts = _jianying_options()["subtitle_fonts"]
+    visual_assets = asset_choices(saved.get("asset_library_root", ""))
+    visible_options = _visible_jianying_options(saved)
+    jianying_options = _jianying_options(visible_options)
+    base_fonts = jianying_options["subtitle_fonts"]
     seen_font_vals = {item["value"] for item in base_fonts}
     merged_fonts = list(base_fonts) + [item for item in visual_assets.get("fonts", []) if item.get("value") not in seen_font_vals]
     return {
@@ -4824,12 +5082,11 @@ def api_get_settings() -> dict[str, Any]:
         "whisper_url": whisper_url,
         "whisper_model": whisper_model,
         "jianying_assets": visual_assets,
-        **{f"{role}_llm_{suffix}": store.setting(f"{role}_llm_{suffix}", "")
-           for role in (*LLM_ROLES, *COPY_REWRITE_ROUND_ROLES) for suffix in ("provider_id", "model")},
-        "copy_rewrite_rounds": _configured_copy_rewrite_rounds(),
-        "copy_strict_wenpp_gate": _copy_strict_wenpp_gate_enabled(),
-        **{f"{kind}_concurrency": _generation_limit(kind) for kind in GENERATION_DEFAULTS},
-        "archive_root": store.setting("archive_root", ""),
+        **{key: saved.get(key, "") for key in role_keys},
+        "copy_rewrite_rounds": _configured_copy_rewrite_rounds(saved),
+        "copy_strict_wenpp_gate": _copy_strict_wenpp_gate_enabled(saved),
+        **{f"{kind}_concurrency": _generation_limit(kind, saved) for kind in GENERATION_DEFAULTS},
+        "archive_root": saved.get("archive_root", ""),
         "default_archive_root": str(_default_archive_root()),
         "storage": api_data_directory(),
         "profiles": profiles,
@@ -4837,8 +5094,8 @@ def api_get_settings() -> dict[str, Any]:
         "comment_templates": _load_all_comment_templates(),
         "jianying_presets": _load_jianying_presets(),
         "all_jianying_animations": _all_pyjy_animation_catalog(),
-        "visible_jianying_options": _visible_jianying_options(),
-        **_jianying_options(),
+        "visible_jianying_options": visible_options,
+        **jianying_options,
         "subtitle_fonts": merged_fonts,
         "voice_options": _load_voice_options(),
         "llm_choices": llm_choices_for_client(profiles),
@@ -5527,7 +5784,7 @@ def api_lab_history(kind: str):
     if kind not in {"image", "tts", "subtitle"}:
         raise HTTPException(status_code=404, detail="未知工具")
     items = []
-    for entry in store.lab_list(kind)[:40]:
+    for entry in store.lab_list(kind, limit=40):
         try:
             info = json.loads(entry["data"])
             if not isinstance(info, dict):
@@ -5547,7 +5804,7 @@ def api_lab_history(kind: str):
 
 
 def _queue_project_and_shots(args):
-    project = _load_project_or_404(args["pid"]) if args.get("pid") else None
+    project = _load_project_or_404(args["pid"], track_changes=False) if args.get("pid") else None
     payload = args.get("payload") or {}
     ref = payload.get("shot_ref", payload.get("shot_index"))
     selected = project.shots if project else []
@@ -5556,8 +5813,8 @@ def _queue_project_and_shots(args):
     return project, selected
 
 
-def _queue_fingerprint(kind, args):
-    project, shots = _queue_project_and_shots(args)
+def _queue_fingerprint(kind, args, selection=None):
+    project, shots = selection if selection is not None else _queue_project_and_shots(args)
     payload = {key: value for key, value in (args.get("payload") or {}).items()
                if value is not None and key not in {"duplicate_policy", "concurrency", "only_missing", "shot_ref", "shot_index"}}
     if project is None:
@@ -5589,15 +5846,16 @@ def _queue_fingerprint(kind, args):
     return digest([kind, project.id, payload, source])
 
 
-def _queue_outputs(kind, args):
-    project, shots = _queue_project_and_shots(args)
+def _prepare_queue_request(kind, args):
+    selection = _queue_project_and_shots(args)
+    project, shots = selection
+    outputs = {}
     if kind in {"images", "tts"}:
         attribute = "image" if kind == "images" else "audio"
-        return {shot.id: getattr(shot, attribute) for shot in shots}
-    if kind == "export":
-        return {out["path"]: True for out in project.exports
-                if isinstance(out, dict) and out.get("path")}
-    return {}
+        outputs = {shot.id: getattr(shot, attribute) for shot in shots}
+    elif kind == "export":
+        outputs = {out["path"]: True for out in project.exports if isinstance(out, dict) and out.get("path")}
+    return _queue_fingerprint(kind, args, selection), outputs
 
 
 def _reconcile_queue_task(row):
@@ -5606,19 +5864,22 @@ def _reconcile_queue_task(row):
     if kind not in {"images", "tts", "export"}:
         return None
     try:
-        project, shots = _queue_project_and_shots(args)
-        if _queue_fingerprint(kind, args) != row["signature"]:
+        selection = _queue_project_and_shots(args)
+        project, shots = selection
+        if _queue_fingerprint(kind, args, selection) != row["signature"]:
             return None
         old_outputs = row["request"].get("outputs", {})
         if kind == "export":
-            _, expected = _studio_draft_inputs(project, _cover_state(project))
+            cover, expected = _studio_draft_inputs(project, _cover_state(project))
             for out in reversed(project.exports):
                 path = out.get("path", "")
                 if (path and path not in old_outputs and out.get("content_hash") == expected
-                        and (Path(path) / "hu-buddy-manifest.json").is_file()):
+                        and (Path(path) / "hu-buddy-manifest.json").is_file()
+                        and _draft_media_matches(project, cover, out)):
                     return {"export_path": path}
             receipt = row["record"].get("draft_receipt")
-            if receipt and receipt.get("content_hash") == expected:
+            if (receipt and receipt.get("content_hash") == expected
+                    and _draft_media_matches(project, cover, receipt)):
                 path = Path(receipt["path"])
                 root = Path((args.get("payload") or {}).get("draft_root") or
                             _configured_draft_root(store.setting("draft_root", ""))).resolve()
@@ -5648,10 +5909,11 @@ def _resume_queue_provider(row):
         return ""
     args = row["request"]["args"]
     try:
-        project, shots = _queue_project_and_shots(args)
+        selection = _queue_project_and_shots(args)
+        project, shots = selection
         if not (args.get("payload") or {}).keys() & {"shot_index", "shot_ref"} or len(shots) != 1:
             return ""
-        if _queue_fingerprint("images", args) != row["signature"]:
+        if _queue_fingerprint("images", args, selection) != row["signature"]:
             return ""
         attempt = store.attempt_by_id(ids[0])
         if (not attempt or attempt["kind"] != "image" or attempt["scope"] != f"{project.id}/{shots[0].id}"
@@ -5731,7 +5993,9 @@ def _project_queue_inputs(project_id, mode, validate=False):
         _, export_hash = _studio_draft_inputs(project, cover)
         if not images and not tts and media["subtitles"]:
             raise ValueError("部分分镜缺少可用字幕，请先补齐")
-        export_path = _existing_queue_draft(project, export_hash)
+        existing = _existing_queue_draft(project, export_hash, _configured_draft_root(store.setting("draft_root", "")))
+        if existing:
+            export_path = existing["path"]
         export_inputs = copy.deepcopy(project)
         for shot in export_inputs.shots:
             shot.image = shot.audio = ""
@@ -5750,14 +6014,24 @@ def _project_queue_inputs(project_id, mode, validate=False):
     }
 
 
-def _existing_queue_draft(project, export_hash):
+def _existing_queue_draft(project, export_hash, draft_root=None):
+    root = Path(draft_root).resolve() if draft_root else None
     for entry in reversed(project.exports):
         path = entry.get("path")
         if (path and entry.get("content_hash") == export_hash
+                and (root is None or Path(path).resolve().parent == root)
                 and (Path(path) / "draft_content.json").is_file()
                 and (Path(path) / "hu-buddy-manifest.json").is_file()):
-            return path
-    return ""
+            return entry
+    return None
+
+
+def _draft_media_matches(project, cover, entry):
+    expected = entry.get("source_media_hash")
+    if not expected:
+        return True  # Preserve historical drafts, which may have been edited in Jianying.
+    playlist = _music_playlist(project) if project.bgm_mode == "custom" else []
+    return expected == _draft_media_hash(_prepare_export_project(project), cover, playlist)
 
 
 async def _submit_project_step(kind, project_id, payload):
@@ -5812,11 +6086,15 @@ async def api_project_queue_control(plan_id: str, action: str, payload: dict[str
 
 
 @app.get("/api/tasks")
-def api_list_tasks(active_project_id: str = "") -> dict[str, Any]:
+def api_list_tasks(active_project_id: str = "", include_project_titles: bool = False, summary: bool = False) -> dict[str, Any]:
     if active_project_id:
         return {"tasks": tasks.active_for_project(active_project_id),
                 "archive_path": store.setting("studio_archive_path:" + active_project_id, "")}
-    return {"tasks": tasks.list_all(limit=50)}
+    rows = tasks.list_all(limit=50, summary=summary)
+    response = {"tasks": rows}
+    if include_project_titles:
+        response["project_titles"] = store.project_titles({row["project_id"] for row in rows if row.get("project_id")})
+    return response
 
 
 @app.get("/api/tasks/{tid}")
@@ -6159,24 +6437,9 @@ async def api_project_copy_rewrite(pid: str, payload: dict[str, Any] = Body(defa
     return await api_project_rewrite(pid, {**payload, "role": "rewrite"})
 
 
-@app.post("/api/projects/{pid}/shots/split")
-async def api_project_shots_split(pid: str, payload: dict[str, Any] = Body(default_factory=dict)) -> dict[str, Any]:
-    return await api_project_split(pid, payload)
-
-
-@app.post("/api/projects/{pid}/shots/prompts")
-async def api_project_shots_prompts(pid: str, payload: dict[str, Any] = Body(default_factory=dict)) -> dict[str, Any]:
-    return await api_project_prompts(pid, payload)
-
-
 @app.post("/api/projects/{pid}/shots/first-image")
 async def api_project_shots_first_image(pid: str, payload: dict[str, Any] = Body(default_factory=dict)) -> dict[str, Any]:
     return await api_project_images(pid, {**payload, "shot_index": 0})
-
-
-@app.post("/api/projects/{pid}/shots/batch-images")
-async def api_project_shots_batch_images(pid: str, payload: dict[str, Any] = Body(default_factory=dict)) -> dict[str, Any]:
-    return await api_project_images(pid, payload)
 
 
 @app.put("/api/projects/{pid}/shots/{shot_ref}")
@@ -6241,11 +6504,6 @@ def api_select_shot_image(pid: str, shot_ref: str, payload: dict[str, Any] = Bod
     return api_restore_shot_history(pid, shot_ref, {"kind": "image", "path": path})
 
 
-@app.post("/api/projects/{pid}/audio/batch")
-async def api_project_audio_batch(pid: str, payload: dict[str, Any] = Body(default_factory=dict)) -> dict[str, Any]:
-    return await api_project_tts(pid, payload)
-
-
 @app.post("/api/projects/{pid}/audio/align-upload")
 async def api_project_audio_align_upload(
     pid: str,
@@ -6266,16 +6524,7 @@ async def api_project_audio_align_upload(
     effective_cal = (calibration_mode or calibrate_mode or cal_mode or "local").strip()
 
     original_dir = store.project_dir(project) / "audio" / "imported" / "full"
-    orig_name = Path((file.filename or "audio.mp3").replace("\\", "/")).name
-    safe_name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", orig_name).rstrip(" .") or "audio.mp3"
-    saved_path = original_dir / f"{uid()[:10]}_{safe_name}"
-
-    def archive_audio():
-        original_dir.mkdir(parents=True, exist_ok=True)
-        with saved_path.open("xb") as destination:
-            shutil.copyfileobj(file.file, destination)
-
-    await asyncio.to_thread(archive_audio)
+    saved_path = await _archive_uploaded_file(file, original_dir)
     whisper_url, whisper_model = _whisper_configuration(model_override=model)
 
     async def work(token, update):
@@ -6429,16 +6678,6 @@ async def api_project_audio_apply_alignment(
         "project_updated": payload.get("project_updated"),
     }
     return await _submit_alignment(mapped, norm_plan, preview_input)
-
-
-@app.post("/api/projects/{pid}/cover/suggest")
-async def api_project_cover_suggest(pid: str, payload: dict[str, Any] = Body(default_factory=dict)) -> dict[str, Any]:
-    return await api_cover_extract(pid, payload)
-
-
-@app.post("/api/projects/{pid}/export/jianying")
-async def api_project_export_jianying(pid: str, payload: dict[str, Any] = Body(default_factory=dict)) -> dict[str, Any]:
-    return await api_project_export(pid, payload)
 
 
 # ── Standalone Tools Aliases ─────────────────────────────────────────────────
@@ -6711,13 +6950,7 @@ async def api_tools_subtitle_match_project(
         "words": [],
     }
 
-    saved_path = None
-    if file is not None:
-        uploads_dir = store.root / "uploads"
-        uploads_dir.mkdir(parents=True, exist_ok=True)
-        orig_name = Path(file.filename or "audio.mp3").name
-        saved_path = uploads_dir / f"{uid()[:10]}_{orig_name}"
-        saved_path.write_bytes(await file.read())
+    saved_path = await _archive_uploaded_file(file, store.root / "uploads") if file is not None else None
 
     expected_input = _alignment_input(initial)
 
@@ -6741,15 +6974,7 @@ async def api_tools_subtitle_match_project(
             asr_stub["duration_us"] = actual_us
             update("正在按镜头定位字幕时间", phase="match")
             plan = _plan_recording_alignment(asr_stub, norm_cues, proj.shots)
-            await asyncio.to_thread(
-                apply_alignment_plan_to_project,
-                proj,
-                store.project_dir(proj) / "recordings" / uid(),
-                str(saved_path),
-                plan,
-                full_text,
-                _alignment_step_progress(update, len(plan)),
-            )
+            await _cut_project_recording(proj, str(saved_path), plan, full_text, update)
         else:
             update("正在将字幕分配到镜头", phase="match")
             if not proj.shots:

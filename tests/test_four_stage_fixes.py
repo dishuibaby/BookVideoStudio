@@ -17,7 +17,7 @@ import server  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 from PIL import Image  # noqa: E402
 from app.core import Shot  # noqa: E402
-from app.dynamics import ANIMATIONS, KEYFRAME_MOTIONS, normalize_dynamics  # noqa: E402
+from app.dynamics import ANIMATIONS, DEFAULT_ANIMATIONS, KEYFRAME_MOTIONS, normalize_dynamics  # noqa: E402
 from app.providers import ContentReviewRejected, SpeechContentReviewRejected  # noqa: E402
 from studio_cover import prepend_cover_frame  # noqa: E402
 
@@ -392,10 +392,10 @@ def run_tests() -> None:
         assert sanitized["animation"] == [] and sanitized["motion"] == [expected_motion]
         assert normalize_dynamics(sanitized)["motion"] == [expected_motion]
 
-    assert len(ANIMATIONS) == 21 and len(KEYFRAME_MOTIONS) == 6
+    assert DEFAULT_ANIMATIONS.keys() <= ANIMATIONS.keys()
     meta = client.get("/api/meta").raise_for_status().json()
-    assert len(meta["dynamics_animations"]) == 21
-    assert len(meta["dynamics_motions"]) == 6
+    assert {item["value"] for item in meta["dynamics_animations"]} == DEFAULT_ANIMATIONS.keys()
+    assert {item["value"] for item in meta["dynamics_motions"]} == KEYFRAME_MOTIONS.keys()
 
     upd = client.put(f"/api/projects/{p3_id}", json={
         "dynamics_template": {"animation": ["左移"], "motion": [], "strength": 1.4},

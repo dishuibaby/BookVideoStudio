@@ -11,7 +11,7 @@ Web 前端（Vite）+ Python FastAPI 本地后端（`127.0.0.1:8765`）+ Tauri v
 - [`启动新版工作台.bat`](./启动新版工作台.bat)（内部调用 [`launch_studio.ps1`](./launch_studio.ps1)）
 
 启动流程：
-1. 检测 `http://127.0.0.1:8765/api/health`，若未运行则静默拉起 `backend/start_backend.py`（默认使用 `C:\Users\m1368\AppData\Local\Programs\Python\Python313\python.exe`，亦可通过环境变量 `BINGVBOX_PYTHON` 覆盖）。
+1. 检测 `http://127.0.0.1:8765/api/health` 的工作台标识，若未运行则静默拉起 `backend/start_backend.py`。启动脚本优先使用 `BINGVBOX_PYTHON`，其次是项目的 `.venv\Scripts\python.exe`，最后使用本机 Python。
 2. FastAPI 后端直接托管已构建的 `frontend/dist` 静态资源。
 3. 以 Microsoft Edge App 模式（`msedge --app=http://127.0.0.1:8765 --window-size=1180,780`）打开无地址栏的独立桌面窗口。
 
@@ -21,9 +21,16 @@ Web 前端（Vite）+ Python FastAPI 本地后端（`127.0.0.1:8765`）+ Tauri v
 
 ## 2. 开发模式（前后端热重载）
 
+在干净的 Windows 源码目录里，可用 Python 3.13 单独安装后端依赖。锁定清单在本机的独立虚拟环境完成了全部后端回归。
+
+```powershell
+py -3.13 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements-windows.lock.txt
+```
+
 **终端 1 — 启动 Python FastAPI 后端：**
 ```powershell
-C:\Users\m1368\AppData\Local\Programs\Python\Python313\python.exe backend\start_backend.py
+.\.venv\Scripts\python.exe backend\start_backend.py
 ```
 
 **终端 2 — 启动前端开发服务器（默认 `http://localhost:5173`）：**

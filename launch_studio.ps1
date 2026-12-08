@@ -12,7 +12,8 @@ $ErrLog = Join-Path $LogDir "backend_stderr.log"
 function Test-BackendHealth {
     try {
         $resp = Invoke-WebRequest -Uri $HealthUrl -UseBasicParsing -TimeoutSec 2
-        return ($resp.StatusCode -eq 200)
+        $health = $resp.Content | ConvertFrom-Json
+        return ($resp.StatusCode -eq 200 -and $health.ok -is [bool] -and $health.ok -and $health.application -eq 'bingvbox-studio')
     } catch {
         return $false
     }
@@ -21,6 +22,10 @@ function Test-BackendHealth {
 function Resolve-PythonExe {
     if ($env:BINGVBOX_PYTHON -and (Test-Path $env:BINGVBOX_PYTHON)) {
         return $env:BINGVBOX_PYTHON
+    }
+    $projectPython = Join-Path $ProjectRoot ".venv\Scripts\python.exe"
+    if (Test-Path -LiteralPath $projectPython -PathType Leaf) {
+        return $projectPython
     }
     if (Test-Path $PreferredPython) {
         return $PreferredPython

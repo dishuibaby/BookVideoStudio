@@ -1,6 +1,6 @@
 [package]
 name = "bingvbox-studio"
-version = "2.0.0"
+version = "2.0.1"
 description = "BingVBox AI 图书带货工作台"
 authors = ["BingVBox"]
 edition = "2021"

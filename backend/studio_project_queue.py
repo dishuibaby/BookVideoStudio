@@ -142,9 +142,7 @@ class ProjectQueue:
             return
         if plan["mode"] == "export":
             plan["phase"] = "export"
-            if current["export_path"]:
-                plan["export_path"] = current["export_path"]
-            elif "export" not in jobs:
+            if "export" not in jobs:
                 await self._launch(plan, "export", "export", {"only_missing": True})
                 return
             elif jobs["export"]["status"] == "succeeded":

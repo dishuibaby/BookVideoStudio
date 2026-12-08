@@ -2,6 +2,7 @@ from __future__ import annotations
 import ctypes
 from ctypes import wintypes
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -26,12 +27,20 @@ def backend_healthy() -> bool:
         return False
 
 
+def resolve_backend_python():
+    configured = os.environ.get("BINGVBOX_PYTHON")
+    candidates = [WORK_DIR / ".venv" / "Scripts" / "python.exe", PYTHON_EXE]
+    if configured:
+        candidates.insert(0, Path(configured))
+    return next((str(path) for path in candidates if path.is_file()), None) or shutil.which("python")
+
+
 def ensure_backend():
     if backend_healthy():
         return
     if not BACKEND_SCRIPT.is_file():
         raise RuntimeError("找不到工作台后端文件。请把启动器放在项目目录。")
-    py = str(PYTHON_EXE) if PYTHON_EXE.is_file() else shutil.which("python")
+    py = resolve_backend_python()
     if not py:
         raise RuntimeError("找不到本机 Python，无法启动工作台。")
     log_dir = WORK_DIR / "tmp"

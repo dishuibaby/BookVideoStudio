@@ -165,8 +165,9 @@ class Project:
     updated: str = field(default_factory=now)
     exports: list[dict] = field(default_factory=list)
     @classmethod
-    def from_dict(cls, value):
-        value = copy.deepcopy(value); value["shots"] = [Shot(**s) for s in value.get("shots",[])]
+    def from_dict(cls, value, *, copy_nested=True):
+        value = copy.deepcopy(value) if copy_nested else dict(value)
+        value["shots"] = [Shot(**s) for s in value.get("shots", [])]
         value.setdefault("auto_title", False)
         if "bgm_mode" not in value:
             # 0.1.17/0.1.18 stored only an optional path. Preserve a chosen
@@ -470,8 +471,9 @@ class Store:
         with self.connect() as c:
             return c.execute("SELECT 1 FROM lab WHERE kind=? AND path=? LIMIT 1",
                              (str(kind),str(path))).fetchone() is not None
-    def lab_list(self,kind):
-        with self.connect() as c:return [dict(r) for r in c.execute("SELECT * FROM lab WHERE kind=? ORDER BY created DESC",(kind,))]
+    def lab_list(self,kind,*,limit=-1):
+        with self.connect() as c:return [dict(r) for r in c.execute(
+            "SELECT * FROM lab WHERE kind=? ORDER BY created DESC LIMIT ?",(kind,limit))]
     def lab_job_create(self,kind,label="",data=None,batch_id=""):
         job_id=uid();stamp=now()
         with self.connect() as c:

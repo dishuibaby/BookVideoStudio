@@ -2,6 +2,7 @@ from __future__ import annotations
 import json,os,re,shutil,math
 from datetime import datetime
 from pathlib import Path
+from functools import lru_cache
 from PIL import Image
 from .storyboard_state import require_current_storyboard
 from .core import atomic_json,digest,uid,validate_subtitles
@@ -32,6 +33,12 @@ def _rgb(value):
 
 def _draft_font(d,name):
     return None if name=="default" else getattr(d.FontType,name)
+
+
+def add_script_track(script,d,track_type,name):
+    if hasattr(script,"add_track"):
+        return script.add_track(track_type,name)
+    return script.append_track(d.TrackSpec(track_type,name))
 
 
 # The title position and colours are measured from the user's Jianying
@@ -91,14 +98,14 @@ def add_project_titles(script,d,project,duration_us):
         )
         for name,enabled,text,title_duration,style,border,y,alpha in definitions:
             if not enabled or not text or title_duration<=0:continue
-            script.add_track(d.TrackType.text,name)
+            add_script_track(script,d,d.TrackType.text,name)
             script.add_segment(d.TextSegment(text,d.trange(0,title_duration),style=style,border=border,
                 clip_settings=d.ClipSettings(transform_y=y,alpha=alpha)),name)
             tracks.append({"name":name,"text":text,"duration_us":title_duration})
         return {"template_version":1,"tracks":tracks}
     cover=str(getattr(project,"cover_title","") or "").strip()
     if cover:
-        script.add_track(d.TrackType.text,"封面标题")
+        add_script_track(script,d,d.TrackType.text,"封面标题")
         title_duration=min(duration_us,2_000_000)
         script.add_segment(d.TextSegment(cover,d.trange(0,title_duration),
             style=d.TextStyle(size=12,bold=True,align=1,auto_wrapping=True),border=d.TextBorder(width=20),
@@ -121,7 +128,24 @@ def prepare_draft_root(root):
     if not physical.is_dir():raise ValueError("剪映草稿根目录不是文件夹")
     return physical
 
-def validate_project(project):
+@lru_cache(maxsize=512)
+def _validate_draft_picture(path, crop, version):
+    with cropped_image(path, crop) as image:
+        if min(image.size) < 1:
+            raise ValueError("裁剪后的图片尺寸为空")
+    return image_quality_issue(path)
+
+
+def draft_picture_issue(path, crop):
+    path = Path(path)
+    stat = path.stat()
+    version = (stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+    return _validate_draft_picture(str(path.resolve()), crop, version)
+
+
+def validate_project(project, *, file_exists=None, picture_issue=draft_picture_issue, duration_of=audio_duration):
+    if file_exists is None:
+        file_exists = lambda path: bool(path) and Path(path).is_file()
     validate_subtitle_style(project)
     if project.dynamics_template is not None:normalize_dynamics(project.dynamics_template)
     if not project.shots:raise ValueError("请先创建分镜")
@@ -141,22 +165,31 @@ def validate_project(project):
     for n,s in enumerate(project.shots,1):
         if s.dynamics_override is not None:normalize_dynamics(s.dynamics_override)
         for field,label in (("image","图片"),("audio","配音")):
-            if not getattr(s,field) or not Path(getattr(s,field)).is_file():raise ValueError(f"第 {n} 镜缺少{label}")
+            if not file_exists(getattr(s,field)):raise ValueError(f"第 {n} 镜缺少{label}")
         if type(s.duration_us) is not int or s.duration_us<round(1_000_000/project.fps):raise ValueError(f"第 {n} 镜时长不足一帧")
         if any(isinstance(v,bool) or not isinstance(v,(int,float)) or not math.isfinite(v) for v in [s.scale,s.x,s.y,*s.crop]) or s.scale<=0:
             raise ValueError(f'第 {n} 镜构图参数无效')
         try:
-            with cropped_image(s.image,s.crop) as im:
-                if min(im.size)<1:raise ValueError('裁剪后的图片尺寸为空')
-        except (OSError,ValueError,TypeError) as e:raise ValueError(f'第 {n} 镜图片无法读取或裁剪无效：{e}') from e
-        issue=image_quality_issue(s.image)
+            issue = picture_issue(s.image, tuple(s.crop))
+        except (OSError,ValueError,TypeError,Image.DecompressionBombError) as e:raise ValueError(f'第 {n} 镜图片无法读取或裁剪无效：{e}') from e
         if issue:raise ValueError(f'第 {n} 镜：{issue}')
-        if abs(audio_duration(s.audio)-s.duration_us)>80_000:raise ValueError(f"第 {n} 镜时长与音频不一致，请重新导入音频")
+        try:
+            duration = duration_of(s.audio)
+        except (OSError, ValueError, RuntimeError) as error:
+            raise ValueError(f"第 {n} 镜配音无法读取或解码") from error
+        if duration <= 0 or abs(duration-s.duration_us)>80_000:raise ValueError(f"第 {n} 镜时长与音频不一致，请重新导入音频")
         if not s.subtitles:raise ValueError(f"第 {n} 镜没有字幕，请在字幕编辑中校对添加")
         validate_subtitles(s)
-    if project.bgm and not Path(project.bgm).is_file():raise ValueError("背景音乐文件丢失")
-    if mode=="auto_reference" and not project.bgm and resolve_project_bgm(project) is None:
+    if project.bgm and not file_exists(project.bgm):raise ValueError("背景音乐文件丢失")
+    bgm = resolve_project_bgm(project)
+    if mode=="auto_reference" and bgm is None:
         raise ValueError("安装包内置的对标草稿背景音乐缺失，请重新安装BingVBox")
+    if bgm:
+        try:
+            if duration_of(bgm) <= 0:
+                raise ValueError("空音频")
+        except (OSError, ValueError, RuntimeError) as error:
+            raise ValueError("背景音乐无法读取或解码") from error
 
 def build_draft(project,root,progress=lambda _:None):
     import pyJianYingDraft as d
@@ -190,9 +223,9 @@ def build_draft(project,root,progress=lambda _:None):
     manifest=[];cursor=0;caption_count=0;estimated_caption_count=0;image_warnings=[]
     try:
         script=d.DraftFolder(str(stage)).create_draft("draft",project.width,project.height,project.fps,maintrack_adsorb=False)
-        script.add_track(d.TrackType.video,"画面")
-        script.add_track(d.TrackType.audio,"配音")
-        script.add_track(d.TrackType.text,"字幕")
+        add_script_track(script,d,d.TrackType.video,"画面")
+        add_script_track(script,d,d.TrackType.audio,"配音")
+        add_script_track(script,d,d.TrackType.text,"字幕")
         for n,shot in enumerate(project.shots):
             progress(f"打包第 {n+1}/{len(project.shots)} 镜")
             quality=image_upscale_report(shot.image,project.width,project.height,
@@ -264,7 +297,7 @@ def build_draft(project,root,progress=lambda _:None):
             bgm_path=assets/"bgm.wav"
             render_looped_bgm(bgm_source,bgm_path,timeline_end,gain_db=common_gain,fade_out_us=bgm_fade_us)
             bgm_material=exact_audio_material(bgm_path)
-            script.add_track(d.TrackType.audio,"背景音乐")
+            add_script_track(script,d,d.TrackType.audio,"背景音乐")
             # The reference draft uses one full-timeline BGM segment.  Tail
             # fade is already baked into this draft-only WAV, so Jianying must
             # not add a second fade or split the music at loop boundaries.
