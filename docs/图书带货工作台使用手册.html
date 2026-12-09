@@ -1,0 +1,731 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>宾格 AI 图书带货工作台 · 使用手册与上下集改写指南</title>
+  <style>
+    :root {
+      --bg: #FAF8F4;
+      --card: #FFFFFF;
+      --border: #E7E2D8;
+      --ink: #1C1F26;
+      --muted: #5A6270;
+      --amber: #B45309;
+      --amber-bg: #FEF3C7;
+      --amber-soft: #FFFBEB;
+      --green: #15803D;
+      --green-bg: #DCFCE7;
+      --rose: #BE123C;
+      --rose-bg: #FFE4E6;
+      --indigo: #3730A3;
+      --indigo-bg: #EEF2FF;
+      --shadow: 0 4px 20px rgba(28, 31, 38, 0.05);
+      --radius: 16px;
+    }
+    * { box-sizing: border-box; }
+    html { scroll-behavior: smooth; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", "Segoe UI", sans-serif;
+      background: var(--bg);
+      color: var(--ink);
+      line-height: 1.72;
+      font-size: 15px;
+    }
+    .layout {
+      max-width: 1360px;
+      margin: 0 auto;
+      padding: 28px 24px 72px;
+      display: grid;
+      grid-template-columns: 260px minmax(0, 1fr);
+      gap: 28px;
+      align-items: start;
+    }
+    .sidebar {
+      position: sticky;
+      top: 20px;
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 20px 18px;
+      box-shadow: var(--shadow);
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding-bottom: 14px;
+      margin-bottom: 14px;
+      border-bottom: 1px solid var(--border);
+    }
+    .brand-badge {
+      width: 34px;
+      height: 34px;
+      border-radius: 10px;
+      background: linear-gradient(135deg, #D97706, #92400E);
+      color: #fff;
+      font-weight: 800;
+      display: grid;
+      place-items: center;
+      font-size: 16px;
+      flex-shrink: 0;
+    }
+    .brand-title { font-weight: 700; font-size: 15px; line-height: 1.3; }
+    .brand-sub { font-size: 12px; color: var(--muted); }
+    .toc { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; }
+    .toc a {
+      display: block;
+      padding: 8px 10px;
+      border-radius: 10px;
+      color: var(--muted);
+      text-decoration: none;
+      font-size: 13.5px;
+      font-weight: 500;
+      transition: all 0.15s ease;
+    }
+    .toc a:hover { background: var(--amber-soft); color: var(--amber); }
+    .toc .toc-highlight {
+      background: var(--amber-bg);
+      color: var(--amber);
+      font-weight: 700;
+    }
+
+    main { max-width: 1040px; display: grid; gap: 26px; }
+    .hero {
+      background: linear-gradient(135deg, #FFFDF9 0%, #FEF6E6 100%);
+      border: 1px solid #EBD9B5;
+      border-radius: 20px;
+      padding: 32px 34px;
+      box-shadow: var(--shadow);
+    }
+    .hero-tag {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      background: var(--amber-bg);
+      color: var(--amber);
+      font-weight: 700;
+      font-size: 12.5px;
+      padding: 4px 12px;
+      border-radius: 999px;
+      margin-bottom: 12px;
+    }
+    .hero h1 { margin: 0 0 10px; font-size: 28px; line-height: 1.3; letter-spacing: -0.01em; }
+    .hero p { margin: 0; color: var(--muted); font-size: 15.5px; }
+    .hero-stats {
+      margin-top: 20px;
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 12px;
+    }
+    .stat-pill {
+      background: #FFFFFF;
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 12px 14px;
+    }
+    .stat-pill .num { font-size: 20px; font-weight: 800; color: var(--amber); }
+    .stat-pill .lbl { font-size: 12.5px; color: var(--muted); }
+
+    section.card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 28px 30px;
+      box-shadow: var(--shadow);
+    }
+    .sec-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 16px;
+      padding-bottom: 12px;
+      border-bottom: 1px solid var(--border);
+    }
+    .sec-head h2 { margin: 0; font-size: 21px; display: flex; align-items: center; gap: 10px; }
+    .sec-num {
+      display: inline-grid;
+      place-items: center;
+      width: 28px;
+      height: 28px;
+      border-radius: 8px;
+      background: var(--amber);
+      color: #fff;
+      font-size: 14px;
+      font-weight: 700;
+      flex-shrink: 0;
+    }
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      padding: 3px 10px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 700;
+    }
+    .badge-amber { background: var(--amber-bg); color: var(--amber); }
+    .badge-green { background: var(--green-bg); color: var(--green); }
+    .badge-rose { background: var(--rose-bg); color: var(--rose); }
+    .badge-indigo { background: var(--indigo-bg); color: var(--indigo); }
+
+    .svg-box {
+      background: #FCFBF8;
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 16px;
+      margin: 16px 0;
+      overflow-x: auto;
+    }
+    .svg-box svg { width: 100%; height: auto; display: block; min-width: 700px; }
+
+    .grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
+    .grid-3 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; }
+    .grid-4 { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }
+
+    .subcard {
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 18px;
+      background: #FFFEFC;
+    }
+    .subcard h3 { margin: 0 0 8px; font-size: 16px; }
+    .subcard p { margin: 0; font-size: 13.8px; color: var(--muted); }
+
+    .callout {
+      border-radius: 12px;
+      padding: 14px 16px;
+      margin: 14px 0;
+      font-size: 14px;
+    }
+    .callout-amber { background: var(--amber-soft); border: 1px solid #FDE68A; color: #78350F; }
+    .callout-rose { background: #FFF1F2; border: 1px solid #FECDD3; color: #881337; }
+    .callout-green { background: #F0FDF4; border: 1px solid #BBF7D0; color: #14532D; }
+    .callout strong { display: block; margin-bottom: 4px; }
+
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 14px 0;
+      font-size: 13.8px;
+    }
+    th, td {
+      border: 1px solid var(--border);
+      padding: 10px 12px;
+      text-align: left;
+      vertical-align: top;
+    }
+    th { background: #F6F3EC; font-weight: 700; color: var(--ink); }
+    tr:nth-child(even) td { background: #FCFBF9; }
+
+    .step-list { display: grid; gap: 12px; }
+    .step-item {
+      display: grid;
+      grid-template-columns: 44px minmax(0, 1fr);
+      gap: 14px;
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 16px;
+      background: #fff;
+    }
+    .step-idx {
+      width: 44px;
+      height: 44px;
+      border-radius: 12px;
+      background: var(--amber-soft);
+      border: 1px solid #FDE68A;
+      color: var(--amber);
+      font-weight: 800;
+      font-size: 17px;
+      display: grid;
+      place-items: center;
+    }
+    .step-item h4 { margin: 0 0 6px; font-size: 15.5px; }
+    .step-meta { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 6px; font-size: 13px; color: var(--muted); }
+    .step-meta span { background: #F5F2EB; padding: 2px 9px; border-radius: 6px; }
+
+    code {
+      font-family: Consolas, "Courier New", monospace;
+      font-size: 12.5px;
+      background: #F3EFE6;
+      padding: 2px 6px;
+      border-radius: 5px;
+      color: #7C2D12;
+    }
+
+    @media (max-width: 960px) {
+      .layout { grid-template-columns: 1fr; }
+      .sidebar { position: static; }
+      .hero-stats, .grid-2, .grid-3, .grid-4 { grid-template-columns: 1fr; }
+    }
+    @media print {
+      .sidebar { display: none; }
+      .layout { grid-template-columns: 1fr; padding: 0; }
+      section.card, .hero { box-shadow: none; break-inside: avoid; }
+    }
+  </style>
+</head>
+<body>
+  <div class="layout">
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="brand-badge">书</div>
+        <div>
+          <div class="brand-title">AI 图书带货工作台</div>
+          <div class="brand-sub">实战操作手册 · 2026 版</div>
+        </div>
+      </div>
+      <ul class="toc">
+        <li><a href="#overview">1. 一图看懂全流程</a></li>
+        <li><a href="#series" class="toc-highlight">2. 上下集改写逻辑与实操</a></li>
+        <li><a href="#modes">3. 图书二创 8 大模式</a></li>
+        <li><a href="#steps">4. 8 步出片保姆级指南</a></li>
+        <li><a href="#toolbox">5. 独立工具箱（生图/配音/字幕）</a></li>
+        <li><a href="#test-report">6. 《北大荒的燕子-下》实测报告</a></li>
+        <li><a href="#faq">7. 高频避坑清单</a></li>
+      </ul>
+    </aside>
+
+    <main>
+      <header class="hero">
+        <div class="hero-tag">微信视频号 · 图书带货全自动流水线</div>
+        <h1>宾格 AI 图书带货工作台 · 可视化使用手册</h1>
+        <p>从对标爆款链接提取口播、深度合规二创、分镜拆段、批量生图配音，到本地 Whisper 字幕对齐与一键导出剪映草稿，全程零门槛跑通。</p>
+        <div class="hero-stats">
+          <div class="stat-pill">
+            <div class="num">8 步</div>
+            <div class="lbl">对标视频 → 剪映成片</div>
+          </div>
+          <div class="stat-pill">
+            <div class="num">8 大模式</div>
+            <div class="lbl">单集 / 赛马 / 上下集 / 复盘</div>
+          </div>
+          <div class="stat-pill">
+            <div class="num">2 种路径</div>
+            <div class="lbl">长稿拆上下集 / 原片分上下集</div>
+          </div>
+          <div class="stat-pill">
+            <div class="num">62 镜实测</div>
+            <div class="lbl">《北大荒的燕子-下》全通</div>
+          </div>
+        </div>
+      </header>
+
+      <!-- 1. Overview -->
+      <section id="overview" class="card">
+        <div class="sec-head">
+          <h2><span class="sec-num">1</span>一图看懂：工作台全流程</h2>
+          <span class="badge badge-indigo">桌面版双击即用</span>
+        </div>
+        <p>整个工作台围绕“<strong>先保合规、再出爆款、最后一键进剪映</strong>”设计。新用户推荐直接走默认「<strong>极简向导模式</strong>」，需要逐项微调提纲或段落时再切到「<strong>专业工作台模式</strong>」。</p>
+        <div class="svg-box">
+          <svg viewBox="0 0 980 210" xmlns="http://www.w3.org/2000/svg">
+            <defs>
+              <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M 0 1 L 10 5 L 0 9 z" fill="#B45309"/>
+              </marker>
+            </defs>
+            <!-- Row 1 -->
+            <rect x="12" y="20" width="165" height="68" rx="12" fill="#FFFBEB" stroke="#F59E0B" stroke-width="1.5"/>
+            <text x="94" y="47" text-anchor="middle" font-size="14" font-weight="700" fill="#92400E">① 导对标 / 填书名</text>
+            <text x="94" y="69" text-anchor="middle" font-size="12" fill="#78350F">粘贴视频号链接自动提词</text>
+
+            <line x1="177" y1="54" x2="207" y2="54" stroke="#B45309" stroke-width="2" marker-end="url(#arrow)"/>
+
+            <rect x="211" y="20" width="170" height="68" rx="12" fill="#FEF3C7" stroke="#D97706" stroke-width="1.5"/>
+            <text x="296" y="47" text-anchor="middle" font-size="14" font-weight="700" fill="#92400E">② 图书二创改写</text>
+            <text x="296" y="69" text-anchor="middle" font-size="12" fill="#78350F">3开头+正文+封面大字小字</text>
+
+            <line x1="381" y1="54" x2="411" y2="54" stroke="#B45309" stroke-width="2" marker-end="url(#arrow)"/>
+
+            <rect x="415" y="20" width="165" height="68" rx="12" fill="#EEF2FF" stroke="#6366F1" stroke-width="1.5"/>
+            <text x="497" y="47" text-anchor="middle" font-size="14" font-weight="700" fill="#312E81">③ 采用并确认工作稿</text>
+            <text x="497" y="69" text-anchor="middle" font-size="12" fill="#4338CA">合规通过才能进分镜</text>
+
+            <line x1="580" y1="54" x2="610" y2="54" stroke="#B45309" stroke-width="2" marker-end="url(#arrow)"/>
+
+            <rect x="614" y="20" width="165" height="68" rx="12" fill="#F0FDF4" stroke="#22C55E" stroke-width="1.5"/>
+            <text x="696" y="47" text-anchor="middle" font-size="14" font-weight="700" fill="#14532D">④ AI 智能分镜</text>
+            <text x="696" y="69" text-anchor="middle" font-size="12" fill="#166534">拆为 40–65 镜短口播</text>
+
+            <line x1="779" y1="54" x2="809" y2="54" stroke="#B45309" stroke-width="2" marker-end="url(#arrow)"/>
+
+            <rect x="813" y="20" width="155" height="68" rx="12" fill="#F0FDF4" stroke="#22C55E" stroke-width="1.5"/>
+            <text x="890" y="47" text-anchor="middle" font-size="14" font-weight="700" fill="#14532D">⑤ 批量画面提示词</text>
+            <text x="890" y="69" text-anchor="middle" font-size="12" fill="#166534">贴合画风与年代场景</text>
+
+            <!-- Connector down -->
+            <path d="M 890 88 L 890 114 L 94 114 L 94 128" fill="none" stroke="#B45309" stroke-width="2" marker-end="url(#arrow)"/>
+
+            <!-- Row 2 -->
+            <rect x="12" y="132" width="195" height="66" rx="12" fill="#FFFFFF" stroke="#D6CFC2" stroke-width="1.5"/>
+            <text x="109" y="158" text-anchor="middle" font-size="14" font-weight="700" fill="#1C1F26">⑥ 批量生图（支持 Codex）</text>
+            <text x="109" y="179" text-anchor="middle" font-size="12" fill="#5A6270">后台隐性出图，不弹黑框</text>
+
+            <line x1="207" y1="165" x2="237" y2="165" stroke="#B45309" stroke-width="2" marker-end="url(#arrow)"/>
+
+            <rect x="241" y="132" width="190" height="66" rx="12" fill="#FFFFFF" stroke="#D6CFC2" stroke-width="1.5"/>
+            <text x="336" y="158" text-anchor="middle" font-size="14" font-weight="700" fill="#1C1F26">⑦ 批量配音 + 字幕对齐</text>
+            <text x="336" y="179" text-anchor="middle" font-size="12" fill="#5A6270">TTS 合成 + Whisper 逐句校轴</text>
+
+            <line x1="431" y1="165" x2="461" y2="165" stroke="#B45309" stroke-width="2" marker-end="url(#arrow)"/>
+
+            <rect x="465" y="132" width="215" height="66" rx="12" fill="#FFFBEB" stroke="#F59E0B" stroke-width="1.5"/>
+            <text x="572" y="158" text-anchor="middle" font-size="14" font-weight="700" fill="#92400E">⑧ 封面建议 + 生成封面</text>
+            <text x="572" y="179" text-anchor="middle" font-size="12" fill="#78350F">自动加 (上集)/(下集) 角标</text>
+
+            <line x1="680" y1="165" x2="710" y2="165" stroke="#B45309" stroke-width="2" marker-end="url(#arrow)"/>
+
+            <rect x="714" y="132" width="254" height="66" rx="12" fill="#DCFCE7" stroke="#16A34A" stroke-width="2"/>
+            <text x="841" y="158" text-anchor="middle" font-size="14.5" font-weight="800" fill="#14532D">⑨ 一键导出剪映草稿</text>
+            <text x="841" y="179" text-anchor="middle" font-size="12" fill="#166534">含 BGM 响度平衡 + 底部免责声明</text>
+          </svg>
+        </div>
+      </section>
+
+      <!-- 2. Series Rewrite Logic (Core Focus) -->
+      <section id="series" class="card">
+        <div class="sec-head">
+          <h2><span class="sec-num">2</span>核心专题：上下集改写的使用与底层逻辑</h2>
+          <span class="badge badge-amber">必读 · 两种用法别混用</span>
+        </div>
+        <p>做图书带货时，“上下集”其实对应<strong>两种完全不同的业务场景</strong>。工作台把这两种路径做了明确区分，选对入口才能既留住完播率，又不被系统拦截。</p>
+
+        <div class="svg-box">
+          <svg viewBox="0 0 980 280" xmlns="http://www.w3.org/2000/svg">
+            <rect x="20" y="16" width="940" height="44" rx="10" fill="#FEF3C7" stroke="#F59E0B"/>
+            <text x="490" y="43" text-anchor="middle" font-size="15" font-weight="800" fill="#92400E">判断起点：你手里现在有几条原稿？</text>
+
+            <!-- Left Branch -->
+            <rect x="20" y="82" width="450" height="184" rx="14" fill="#FFFFFF" stroke="#6366F1" stroke-width="1.8"/>
+            <rect x="20" y="82" width="450" height="38" rx="14" fill="#EEF2FF"/>
+            <text x="245" y="106" text-anchor="middle" font-size="14.5" font-weight="800" fill="#312E81">场景 A：只有 1 篇长稿，想拆成 2–3 集连载</text>
+            <text x="40" y="142" font-size="13" font-weight="700" fill="#1C1F26">操作入口：图书二创 → 选择「上下集续写」模式</text>
+            <text x="40" y="166" font-size="12.5" fill="#5A6270">• 选择生成集数：2 集（上下集）或 3 集（上中下）</text>
+            <text x="40" y="188" font-size="12.5" fill="#5A6270">• 铁律 1：每集必须独立成立（有开头钩子 + 中段回报 + 结尾收束）</text>
+            <text x="40" y="210" font-size="12.5" fill="#5A6270">• 铁律 2：上集结尾只留 1 句具体未解问题引出下集，绝不硬拖水文</text>
+            <text x="40" y="232" font-size="12.5" fill="#5A6270">• 铁律 3：每集都要自然承接带货，不把卖点全压在最后一集</text>
+            <text x="40" y="254" font-size="12.5" font-weight="700" fill="#3730A3">→ 生成后点「第1集 / 第2集」卡片切换，分别采用到对应项目</text>
+
+            <!-- Right Branch -->
+            <rect x="510" y="82" width="450" height="184" rx="14" fill="#FFFFFF" stroke="#D97706" stroke-width="1.8"/>
+            <rect x="510" y="82" width="450" height="38" rx="14" fill="#FFFBEB"/>
+            <text x="735" y="106" text-anchor="middle" font-size="14.5" font-weight="800" fill="#92400E">场景 B：对标本身就分上、下集（如《北大荒的燕子-上/下》）</text>
+            <text x="530" y="142" font-size="13" font-weight="700" fill="#1C1F26">操作入口：分别建 2 个项目，各自用「单集深度二创」</text>
+            <text x="530" y="166" font-size="12.5" fill="#5A6270">• 上集项目：导上集链接 → 清洗时自动保留末尾“留悬念 + 预告下集”</text>
+            <text x="530" y="188" font-size="12.5" fill="#5A6270">• 下集项目：导下集链接 → 用「单集深度二创」完整承接“上集说到…”</text>
+            <text x="530" y="210" font-size="12.5" fill="#5A6270">• 封面角标：在封面工坊分别填入集数标签 (上集) / (下集)</text>
+            <text x="530" y="232" font-size="12.5" fill="#BE123C">• 必查项：核对书名是否填对、是否误绑了别的文案库草稿！</text>
+            <text x="530" y="254" font-size="12.5" font-weight="700" fill="#B45309">→ 两集各走各的 8 步流水线，互不覆盖工作稿与分镜</text>
+          </svg>
+        </div>
+
+        <table>
+          <thead>
+            <tr>
+              <th style="width: 18%;">对比维度</th>
+              <th style="width: 41%;">场景 A：用「上下集续写」一拆多</th>
+              <th style="width: 41%;">场景 B：原视频已分集，各自「单集二创」</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>适用情况</strong></td>
+              <td>单篇原稿很长（3000+ 字）或想把一个完整故事拆成 2～3 天连发</td>
+              <td>你已经分别采集了《xxx-上》和《xxx-下》两个视频号链接</td>
+            </tr>
+            <tr>
+              <td><strong>AI 改写规则</strong></td>
+              <td>强制把 1 篇拆成多集，给每集配 3 个新开头 + 独立封面标题 + 分集衔接句</td>
+              <td>在清洗和二创时识别“分集结构”，保留上集的“追更悬念”，下集直接延续故事线</td>
+            </tr>
+            <tr>
+              <td><strong>合规复查机制</strong></td>
+              <td><strong>逐集独立复查</strong>：第 1 集、第 2 集都要过“事实/营销边界”检查</td>
+              <td>单集整篇复查：检查 3 个开头接正文是否成立、有无虚构书中情节或未核实卖点</td>
+            </tr>
+            <tr>
+              <td><strong>如何采用成片</strong></td>
+              <td>选中「第 1 集」点采用并导出；再新建下集项目或返回切「第 2 集」采用</td>
+              <td>上集项目只做上集、下集项目只做下集，彼此完全隔离</td>
+            </tr>
+          </tbody>
+        </table>
+
+        <div class="callout callout-rose">
+          <strong>⚠️ 实战避坑提醒（来自本次《北大荒的燕子-下》真实排查）：</strong>
+          1. <b>为什么「上下集续写」有时会提示“待修改（被拦截）”？</b> 如果你还没在右侧二创资料栏填写「真实卖点」和「购买入口」，但 AI 在分集结尾写出了“点开左下角商品卡带回家”之类的引导话术，合规复查会自动拦截（<code>blocked: true</code>）。解决办法：要么把商品资料填完整，要么点“去编辑”删掉无依据的购买引导。<br />
+          2. <b>为什么《北大荒的燕子-下》之前工作稿内容不对？</b> 排查发现该项目此前把另一个故事（陈国平/刘秀琴）的文案库版本设为活跃稿，且项目「书名」留空。记住：处理原视频已分集的项目时，先确认「书名」已填（如《今夜有暴风雪》），再点「以原稿为底稿二创」。
+        </div>
+      </section>
+
+      <!-- 3. 8 Modes + Pro/Simple Switch -->
+      <section id="modes" class="card">
+        <div class="sec-head">
+          <h2><span class="sec-num">3</span>图书二创 8 大模式与「专业版」切换</h2>
+          <span class="badge badge-indigo">按需选模式</span>
+        </div>
+
+        <div class="grid-4">
+          <div class="subcard">
+            <h3>1. 单集深度二创</h3>
+            <p>最常用。原稿体检 → 爆款拆解 → 新提纲 → 3 开头+正文 → 复查，一键出可发成稿。</p>
+          </div>
+          <div class="subcard">
+            <h3>2. 原稿体检</h3>
+            <p>只挑错别字、事实矛盾和平台红线，不重写正文，适合你自己手写过稿子后把关。</p>
+          </div>
+          <div class="subcard">
+            <h3>3. A/B/C 三版赛马</h3>
+            <p>同一本书一次生成「身份共鸣 / 结果悬念 / 反常识冲突」3 个不同立意版本，方便测爆款。</p>
+          </div>
+          <div class="subcard">
+            <h3>4. 上下集续写</h3>
+            <p>把 1 篇长文案拆成 2～3 集独立成立的连载稿，每集都能自然带货。</p>
+          </div>
+          <div class="subcard">
+            <h3>5. 爆款自测复刻</h3>
+            <p>已有出单文案时，保留核心卖点但换新切口或新人群重拍一版。</p>
+          </div>
+          <div class="subcard">
+            <h3>6. 跨品迁移</h3>
+            <p>借用一条爆款文案的结构和情绪节奏，迁移套用到另一本新书上。</p>
+          </div>
+          <div class="subcard">
+            <h3>7. 发后数据诊断</h3>
+            <p>填入播放、3 秒停留、完播、点击、成交，AI 帮你定位漏斗卡在哪一环。</p>
+          </div>
+          <div class="subcard">
+            <h3>8. 单变量追改</h3>
+            <p>根据诊断结果，每次只改 1 个关键变量（如只换开头或只补强共鸣），做精准复测。</p>
+          </div>
+        </div>
+
+        <div class="callout callout-amber" style="margin-top: 16px;">
+          <strong>🔄 找不到「一步一步调」的专业版入口怎么切？</strong>
+          在项目工作台顶部操作栏或「图书二创」面板右上角，点击模式切换按钮：<b>「标准版 / 极简向导」 ↔ 「专业版（6 步精调）」</b>。切到专业版后，工作台会放宽双栏布局，并按「① 原稿核查 → ② 爆款拆解 → ③ 二创提纲 → ④ 生成候选 → ⑤ 成稿复查 → ⑥ 采用定稿」6 个独立步骤展开，每一步都能停下来人工修改再往下走。
+        </div>
+      </section>
+
+      <!-- 4. 8-Step Guide -->
+      <section id="steps" class="card">
+        <div class="sec-head">
+          <h2><span class="sec-num">4</span>全流程 8 步保姆级操作指南</h2>
+          <span class="badge badge-green">零基础照着点</span>
+        </div>
+
+        <div class="step-list">
+          <div class="step-item">
+            <div class="step-idx">1</div>
+            <div>
+              <h4>导入对标视频并核对书名</h4>
+              <p>新建项目后粘贴微信视频号分享链接，系统会自动抓取视频、提取本地 Whisper 逐字稿。拿到原稿后第一时间补填「书名」（例如《今夜有暴风雪》）。</p>
+              <div class="step-meta"><span>在哪里：项目顶部资料栏</span><span>注意：如果原稿本身是上下集，标题建议带 -上 / -下</span></div>
+            </div>
+          </div>
+
+          <div class="step-item">
+            <div class="step-idx">2</div>
+            <div>
+              <h4>运行图书二创并选择开头 / 封面字</h4>
+              <p>打开「图书二创」，选好模式（默认「单集深度二创」或「上下集续写」），一键生成。生成后会给你 3 个不同切口的开头、正文段落、以及配套的封面大字和小字。</p>
+              <div class="step-meta"><span>在哪里：文案工坊 → 图书二创</span><span>注意：带绿标「合规通过」的开头才能采用</span></div>
+            </div>
+          </div>
+
+          <div class="step-item">
+            <div class="step-idx">3</div>
+            <div>
+              <h4>采用到工作稿并锁定确认</h4>
+              <p>选好你最满意的开头与封面大字/小字，点击「采用到工作稿」，再点「确认文案」。只有确认后的文案，后续分镜和配音才会以此为准。</p>
+              <div class="step-meta"><span>在哪里：二创结果页底部按钮</span><span>注意：上下集续写记得分别切集数采用</span></div>
+            </div>
+          </div>
+
+          <div class="step-item">
+            <div class="step-idx">4</div>
+            <div>
+              <h4>AI 智能分镜拆段</h4>
+              <p>点「AI 智能分镜」，系统会按画面节奏把口播稿拆成 40～65 个短镜头，每镜对应 1 句顺滑口播，方便画面切换和保持完播率。</p>
+              <div class="step-meta"><span>在哪里：分镜与素材页</span><span>经验值：每千字约 18～22 镜</span></div>
+            </div>
+          </div>
+
+          <div class="step-item">
+            <div class="step-idx">5</div>
+            <div>
+              <h4>批量生成画面提示词 &amp; 批量生图</h4>
+              <p>先点「批量补齐提示词」，再点「批量生图」。生图支持常用云端接口，也支持在本机已登录的情况下选 <strong>Codex CLI 生图</strong>（已在后台完全隐性执行，不会弹出任何黑框 CMD 窗口）。</p>
+              <div class="step-meta"><span>在哪里：分镜列表上方工具条</span><span>提示：单镜不满意可点该镜重绘或本地上传替换</span></div>
+            </div>
+          </div>
+
+          <div class="step-item">
+            <div class="step-idx">6</div>
+            <div>
+              <h4>批量配音（TTS）与 Whisper 字幕对齐</h4>
+              <p>选好音色后点「批量配音」，等全部镜头配音完成后，点「字幕对齐」。系统会用本地 Whisper 精确识别每段配音的起止时间，按单行最多 9 字自动断句。</p>
+              <div class="step-meta"><span>在哪里：配音与字幕栏</span><span>注意：配音前先扫一眼“易读错多音字”提示</span></div>
+            </div>
+          </div>
+
+          <div class="step-item">
+            <div class="step-idx">7</div>
+            <div>
+              <h4>封面建议与生成（带上下集角标）</h4>
+              <p>点击「AI 推荐封面」，系统会从全文提炼爆款主标题、副标题和画面描述；如果是上下集连载，记得在「集数标签」填上 <code>(上集)</code> 或 <code>(下集)</code>，再点生成。</p>
+              <div class="step-meta"><span>在哪里：封面工坊</span><span>默认比例：9:16 竖屏高清</span></div>
+            </div>
+          </div>
+
+          <div class="step-item">
+            <div class="step-idx">8</div>
+            <div>
+              <h4>一键导出剪映草稿</h4>
+              <p>确认全部镜头都有图、有配音、有字幕后，点击「导出剪映草稿」。系统会自动做人声与 BGM 响度防爆音平衡、加上底部免责声明，直接写入你的剪映草稿目录，打开剪映即可预览导出。</p>
+              <div class="step-meta"><span>在哪里：右上角 / 底部「导出剪映草稿」</span><span>产物：含完整素材与时间轴的草稿文件夹</span></div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 5. Standalone Toolbox -->
+      <section id="toolbox" class="card">
+        <div class="sec-head">
+          <h2><span class="sec-num">5</span>独立工具箱：单图 / 配音 / 转字幕</h2>
+          <span class="badge badge-amber">复用同一套底层能力</span>
+        </div>
+        <div class="grid-3">
+          <div class="subcard">
+            <h3>🎨 独立生图工坊</h3>
+            <p>不用建完整视频项目，直接输入画面描述就能单张试图、对比不同画风或测试 Codex CLI 生图效果。</p>
+          </div>
+          <div class="subcard">
+            <h3>🎙️ 独立配音实验室</h3>
+            <p>输入任意口播文本，快速试听不同主播音色与语速，满意后直接下载音频文件。</p>
+          </div>
+          <div class="subcard">
+            <h3>💬 独立转字幕工具</h3>
+            <p>上传任意本地音频或视频，用同一套本地 Whisper 引擎一键切分精准时间轴字幕并导出。</p>
+          </div>
+        </div>
+      </section>
+
+      <!-- 6. Test Report -->
+      <section id="test-report" class="card">
+        <div class="sec-head">
+          <h2><span class="sec-num">6</span>实测报告：《北大荒的燕子-下》全流程跑通记录</h2>
+          <span class="badge badge-green">11 项全通 · 2026-12-09</span>
+        </div>
+        <p>本次使用真实项目 <strong>「北大荒的燕子-下」</strong>（项目 ID：<code>c6120e9026b24b53b568252685e2860e</code>）从头到尾完整跑了一遍全流程，并同步专项测试了「上下集续写」模式。实测结果如下：</p>
+
+        <table>
+          <thead>
+            <tr>
+              <th>测试阶段</th>
+              <th>执行结果</th>
+              <th>核心数据与产物</th>
+              <th>耗时</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>① 项目初始化与修正</td>
+              <td><span class="badge badge-green">通过</span></td>
+              <td>原始口播 1,948 字；补全书名《今夜有暴风雪》</td>
+              <td>0.03s</td>
+            </tr>
+            <tr>
+              <td>② 单集图书二创重构</td>
+              <td><span class="badge badge-green">通过</span></td>
+              <td>产出 3,358 字、62 段、3 个开头 + 3 组封面大字小字，合规审查通过（<code>blocked: false</code>）</td>
+              <td>272.1s</td>
+            </tr>
+            <tr>
+              <td>③ 采用并确认工作稿</td>
+              <td><span class="badge badge-green">通过</span></td>
+              <td>已替换为新版 3,358 字工作稿并锁定确认</td>
+              <td>0.06s</td>
+            </tr>
+            <tr>
+              <td>④ 上下集续写专项验证</td>
+              <td><span class="badge badge-amber">机制已验证</span></td>
+              <td>成功拆成 2 集独立连载（第 1 集 8 段 / 第 2 集 7 段），因测试资料未填商品购买入口，复查如实拦截（符合风控规则，未覆盖单集工作稿）</td>
+              <td>227.0s</td>
+            </tr>
+            <tr>
+              <td>⑤ AI 智能分镜拆段</td>
+              <td><span class="badge badge-green">通过</span></td>
+              <td>拆出 <strong>62 镜</strong>（均分节奏贴合口播）</td>
+              <td>57.9s</td>
+            </tr>
+            <tr>
+              <td>⑥ 批量画面提示词</td>
+              <td><span class="badge badge-green">通过</span></td>
+              <td><strong>62 / 62 镜</strong> 全部生成提示词</td>
+              <td>124.4s</td>
+            </tr>
+            <tr>
+              <td>⑦ 批量生图</td>
+              <td><span class="badge badge-green">通过</span></td>
+              <td><strong>62 / 62 镜</strong> 图片全部落盘</td>
+              <td>362.5s</td>
+            </tr>
+            <tr>
+              <td>⑧ 批量配音（TTS）</td>
+              <td><span class="badge badge-green">通过</span></td>
+              <td><strong>62 / 62 镜</strong> 音频全部合成完成</td>
+              <td>188.6s</td>
+            </tr>
+            <tr>
+              <td>⑨ Whisper 字幕对齐</td>
+              <td><span class="badge badge-green">通过</span></td>
+              <td><strong>62 / 62 镜</strong> 均有字幕轴</td>
+              <td>144.3s</td>
+            </tr>
+            <tr>
+              <td>⑩ 封面建议 + 生成封面</td>
+              <td><span class="badge badge-green">通过</span></td>
+              <td>主标题「北大荒的燕子」+ 角标 <code>(下集)</code>，已生成高清封面图</td>
+              <td>59.8s</td>
+            </tr>
+            <tr>
+              <td>⑪ 一键导出剪映草稿</td>
+              <td><span class="badge badge-green">通过</span></td>
+              <td>成功导出约 13 分 23 秒成片草稿（含 62 镜配音、BGM 自动降噪与免责声明），已落盘：<br /><code>D:\storage\剪映\JianyingPro Drafts\北大荒的燕子-下_20261209_122801_9de0e3</code></td>
+              <td>24.3s</td>
+            </tr>
+          </tbody>
+        </table>
+      </section>
+
+      <!-- 7. FAQ -->
+      <section id="faq" class="card">
+        <div class="sec-head">
+          <h2><span class="sec-num">7</span>高频避坑清单</h2>
+          <span class="badge badge-rose">省时必看</span>
+        </div>
+        <div class="grid-2">
+          <div class="subcard">
+            <h3>Q1：Codex 生图提示「usage limit」怎么办？</h3>
+            <p>这是你本机 ChatGPT / Codex 账号的临时额度冷却提示（非程序报错）。按提示时间稍等冷却结束即可恢复，或临时把生图引擎切换回云端图片模型继续批量出图。</p>
+          </div>
+          <div class="subcard">
+            <h3>Q2：批量生图镜数多时页面一直转圈？</h3>
+            <p>60 镜以上批量生图通常需要 6～12 分钟，系统已在后台稳定排队，不用反复点提交；进度条会自动刷新，也可随时去其他页面操作。</p>
+          </div>
+          <div class="subcard">
+            <h3>Q3：上下集改写后，怎么把第 2 集也做成视频？</h3>
+            <p>「上下集续写」一次会在同一次任务里生成第 1 集和第 2 集。先点「第 1 集」采用到当前项目并导出；随后新建一个项目，在二创历史或重新选择「第 2 集」采用，避免把第 1 集的分镜覆盖掉。</p>
+          </div>
+          <div class="subcard">
+            <h3>Q4：导出剪映草稿时提示图片尺寸被放大？</h3>
+            <p>属于正常提醒（例如 800×1408 的 9:16 图导入 1080×1920 画布会放大约 1.36 倍），不影响剪映正常打开与清晰成片导出。</p>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+</body>
+</html>

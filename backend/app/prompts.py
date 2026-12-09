@@ -38,9 +38,13 @@ class PromptLibrary:
         if role=="image":text += "\n\n"+UPSTREAM_NO_READABLE_TEXT_GUIDANCE
         return text
     def style(self,sid,custom=None):
-        for style in (custom or [])+self.styles:
+        sid=str(sid or "").strip()
+        if not sid or sid=="none":return {"id":"none","name":"不添加画风","prefix":"","suffix":"","negativePrompt":"","allowColor":True}
+        styles=(custom or [])+self.styles
+        for style in styles:
             if style["id"]==sid:return copy.deepcopy(style)
-        if sid=="none":return {"id":"none","name":"不添加画风","prefix":"","suffix":"","negativePrompt":"","allowColor":True}
+        for style in styles:
+            if style.get("name")==sid:return copy.deepcopy(style)
         raise ValueError("画风不存在")
     def compose(self,description,style):
         return "\n".join(v for v in [style.get("prefix",""),description,style.get("suffix","")] if v)

@@ -127,12 +127,12 @@ function ReviewDetails({ review }) {
   );
 }
 
-function ShotTextBox({ text, largeText, onToggleLarge, speaking, onToggleSpeak, extraRight }) {
+function ShotTextBox({ text, largeText, onToggleLarge, extraRight }) {
   const shots = useMemo(() => splitShots(text), [text]);
   return (
     <div className="rounded-xl border border-slate-200 bg-white">
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 bg-slate-50 px-3 py-2">
-        <span className="text-xs font-semibold text-slate-700">正文分镜预览（共 {shots.length} 镜）</span>
+        <span className="text-xs font-semibold text-slate-700">文案段落预览（共 {shots.length} 段）</span>
         <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
@@ -145,17 +145,6 @@ function ShotTextBox({ text, largeText, onToggleLarge, speaking, onToggleSpeak, 
             }`}
           >
             大字模式
-          </button>
-          <button
-            type="button"
-            onClick={onToggleSpeak}
-            className={`min-h-[36px] rounded-lg border px-2.5 py-1 text-xs font-medium transition ${
-              speaking
-                ? 'border-emerald-500 bg-emerald-50 text-emerald-800'
-                : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-50'
-            }`}
-          >
-            {speaking ? '停止试听' : '试听前 15 秒'}
           </button>
           {extraRight}
         </div>
@@ -170,7 +159,7 @@ function ShotTextBox({ text, largeText, onToggleLarge, speaking, onToggleSpeak, 
         {shots.length ? shots.map((line, index) => (
           <div key={index} className="rounded-lg bg-slate-50/80 p-3">
             <span className="mr-2 inline-block rounded bg-indigo-100 px-2 py-0.5 text-xs font-semibold text-indigo-800">
-              第 {index + 1} 镜
+              第 {index + 1} 段
             </span>
             <span className="whitespace-pre-wrap break-words text-slate-900">{line}</span>
           </div>
@@ -192,6 +181,7 @@ export default function BookRecreationPanel({
   disabled = false,
   onAdopted,
   onOpenVersions,
+  hasSavedVersions = false,
   onReturnDraft,
   displayedVersion,
   onShowCandidate,
@@ -698,9 +688,9 @@ export default function BookRecreationPanel({
           </div>
           <div className="flex flex-wrap gap-3 text-xs">
             <span>成稿 {metrics.chars} 字</span>
-            <span>约 {metrics.estSeconds} 秒口播</span>
+            <span>约 {metrics.estSeconds} 秒预估时长</span>
             <span>平均句长 {metrics.avgSentence} 字</span>
-            <span>{metrics.shotCount} 镜</span>
+            <span>{metrics.shotCount} 段</span>
             {metrics.longCount > 0 && <span className="font-semibold text-amber-800">{metrics.longCount} 段偏长(&gt;100字)</span>}
           </div>
         </div>
@@ -803,11 +793,26 @@ export default function BookRecreationPanel({
           </h3>
           {displayedVersion && (
             <p className="text-xs text-slate-500">
-              当前正在查看已保存版本；点击右侧「专业分步版」或「小白一键版」可返回二创工作区继续创作。
+              当前正在查看已保存版本；随时可点击右侧「小白一键版」或「专业分步版」进入二创创作，也可点「已存版本」切回。
             </p>
           )}
         </div>
         <div className="inline-flex rounded-xl border border-slate-300 bg-white p-1 shadow-xs" role="tablist" aria-label="工作模式切换">
+          {hasSavedVersions && onOpenVersions && (
+            <button
+              type="button"
+              role="tab"
+              aria-selected={Boolean(displayedVersion)}
+              onClick={() => onOpenVersions()}
+              className={`min-h-[38px] rounded-lg px-3.5 py-1.5 text-xs font-semibold transition ${
+                displayedVersion
+                  ? 'bg-slate-800 text-white shadow-xs'
+                  : 'text-slate-700 hover:bg-slate-100'
+              }`}
+            >
+              已存版本
+            </button>
+          )}
           <button
             type="button"
             role="tab"
@@ -1018,17 +1023,6 @@ export default function BookRecreationPanel({
                       text={displayedVersion.detail.working_text}
                       largeText={largeText}
                       onToggleLarge={() => setLargeText((v) => !v)}
-                      speaking={speaking}
-                      onToggleSpeak={() => toggleSpeak(displayedVersion.detail.working_text)}
-                      extraRight={onStartEditVersion && (
-                        <button
-                          type="button"
-                          onClick={onStartEditVersion}
-                          className="min-h-[36px] rounded-lg border border-indigo-300 bg-indigo-50 px-3 py-1 text-xs font-semibold text-indigo-800 hover:bg-indigo-100"
-                        >
-                          编辑正文
-                        </button>
-                      )}
                     />
                   </div>
                   <div className="xl:col-span-4 space-y-3">
@@ -1040,7 +1034,7 @@ export default function BookRecreationPanel({
                           <div className="mt-0.5 text-base font-bold text-slate-900">{metrics.chars} 字</div>
                         </div>
                         <div className="rounded-lg bg-white p-2.5 border border-slate-200">
-                          <div className="text-slate-500">预计配音</div>
+                          <div className="text-slate-500">预估时长</div>
                           <div className="mt-0.5 text-base font-bold text-slate-900">{metrics.estSeconds} 秒</div>
                         </div>
                         <div className="rounded-lg bg-white p-2.5 border border-slate-200">
@@ -1048,8 +1042,8 @@ export default function BookRecreationPanel({
                           <div className="mt-0.5 text-base font-bold text-slate-900">{metrics.avgSentence} 字</div>
                         </div>
                         <div className="rounded-lg bg-white p-2.5 border border-slate-200">
-                          <div className="text-slate-500">分镜数</div>
-                          <div className="mt-0.5 text-base font-bold text-slate-900">{metrics.shotCount} 镜</div>
+                          <div className="text-slate-500">自然段数</div>
+                          <div className="mt-0.5 text-base font-bold text-slate-900">{metrics.shotCount} 段</div>
                         </div>
                       </div>
                     </div>

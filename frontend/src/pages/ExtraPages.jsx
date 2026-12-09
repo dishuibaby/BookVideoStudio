@@ -26,12 +26,72 @@ import { isActiveTaskListStatus } from '../taskStatus';
 /* -------------------------------------------------------------------------- */
 /* 1. 独立生图实验室 (ImageLabPage)                                            */
 /* -------------------------------------------------------------------------- */
+const STYLE_DEMO_MOODS = {
+  'black-white': {
+    bg: 'from-slate-900 via-slate-700 to-zinc-800',
+    accent: 'text-slate-100',
+    sample: '纯灰阶高对比 · 复古胶片颗粒 · 适合历史人物/传记',
+  },
+  realistic: {
+    bg: 'from-amber-900/90 via-stone-700 to-sky-900',
+    accent: 'text-amber-50',
+    sample: '电影级写实摄影 · 自然光影层次 · 通用故事',
+  },
+  'oil-painting': {
+    bg: 'from-amber-800 via-orange-700/90 to-emerald-900',
+    accent: 'text-amber-50',
+    sample: '印象派厚涂笔触 · 柔和暖光 · 适合养生/田园/温情',
+  },
+  cinematic: {
+    bg: 'from-slate-900 via-cyan-900 to-amber-800',
+    accent: 'text-cyan-50',
+    sample: '宽银幕影院调色 · 景深虚化 · 适合现代故事/商战',
+  },
+  'ancient-cinematic': {
+    bg: 'from-stone-900 via-amber-900 to-red-950',
+    accent: 'text-amber-100',
+    sample: '东方史诗质感 · 历史厚重氛围 · 适合古代传记/文化',
+  },
+  'vintage-film': {
+    bg: 'from-amber-950 via-yellow-900/90 to-stone-700',
+    accent: 'text-amber-100',
+    sample: '80年代柯达胶片 · 怀旧暖色温 · 适合年代/知青题材',
+  },
+  watercolor: {
+    bg: 'from-sky-200 via-rose-100 to-amber-100',
+    accent: 'text-slate-800',
+    sample: '纸本水彩晕染 · 留白透气 · 适合童年回忆/治愈故事',
+  },
+  illustration: {
+    bg: 'from-indigo-600 via-teal-500 to-amber-400',
+    accent: 'text-white',
+    sample: '极简扁平色块 · 几何构图 · 适合科普/轻量资讯',
+  },
+  'pixar-3d': {
+    bg: 'from-sky-500 via-indigo-500 to-amber-400',
+    accent: 'text-white',
+    sample: '3D CG 立体光影 · 鲜亮精致 · 适合绘本/温馨故事',
+  },
+  'ink-wash': {
+    bg: 'from-zinc-800 via-stone-500 to-stone-200',
+    accent: 'text-zinc-900',
+    sample: '中国水墨留白 · 文人意境 · 适合国学/诗词/传统',
+  },
+  none: {
+    bg: 'from-slate-200 via-slate-100 to-white',
+    accent: 'text-slate-700',
+    sample: '不额外叠加画风词，完全按你的提示词自由发挥',
+  },
+};
+
 export function ImageLabPage({ imageModels = [], artStyles = [], notify }) {
   const [prompt, setPrompt] = useState('');
   const [ratio, setRatio] = useState('9:16');
   const [resolution, setResolution] = useState('2K');
   const [model, setModel] = useState(imageModels[0]?.value || '');
-  const [style, setStyle] = useState(artStyles[0]?.id || 'realistic');
+  const [style, setStyle] = useState(artStyles[0]?.id || 'cinematic');
+  const [viewMode, setViewMode] = useState('portrait');
+  const [previewItem, setPreviewItem] = useState(null);
   const [generating, setGenerating] = useState(false);
 
   useEffect(() => {
@@ -39,6 +99,12 @@ export function ImageLabPage({ imageModels = [], artStyles = [], notify }) {
       setModel(imageModels[0].value);
     }
   }, [model, imageModels]);
+
+  useEffect(() => {
+    if (artStyles.length > 0 && style !== 'none' && !artStyles.some((s) => s.id === style)) {
+      setStyle(artStyles[0].id);
+    }
+  }, [artStyles, style]);
   const [results, setResults] = useState([]);
   const [historyLoading, setHistoryLoading] = useState(false);
   const [historyError, setHistoryError] = useState('');
@@ -60,6 +126,7 @@ export function ImageLabPage({ imageModels = [], artStyles = [], notify }) {
             prompt: row.source?.prompt || '历史图片',
             ratio: row.source?.ratio,
             resolution: row.source?.resolution,
+            style: row.source?.style || '',
             ts: row.created ? String(row.created).replace('T', ' ').slice(0, 16) : '',
             origin: 'history',
           }));
@@ -107,6 +174,7 @@ export function ImageLabPage({ imageModels = [], artStyles = [], notify }) {
             prompt,
             ratio,
             resolution,
+            style,
             ts: new Date().toLocaleTimeString(),
             origin: 'session',
           },
@@ -121,9 +189,14 @@ export function ImageLabPage({ imageModels = [], artStyles = [], notify }) {
     }
   };
 
+  const activeStyle = artStyles.find((s) => s.id === style) || (style === 'none' ? { id: 'none', name: '不添加画风', tag: '原词直出', description: '不附加固定画风前后缀' } : null);
+  const styleMood = STYLE_DEMO_MOODS[style] || STYLE_DEMO_MOODS.cinematic;
+  const demoMatch = results.find((r) => r.available && r.url && r.style === style);
+  const styleLabelMap = Object.fromEntries(artStyles.map((s) => [s.id, s.name]));
+
   return (
-    <div className="mx-auto max-w-6xl grid grid-cols-1 gap-4 lg:grid-cols-12">
-      <div className="wb-card p-5 space-y-4 lg:col-span-5">
+    <div className="mx-auto w-full max-w-[1680px] grid grid-cols-1 gap-5 lg:grid-cols-12">
+      <div className="wb-card p-5 space-y-4 lg:col-span-4">
         <div>
           <h1 className="text-lg font-bold text-slate-800">独立生图</h1>
           <p className="text-xs text-slate-500">快速测试提示词、画风与单张配图素材</p>
@@ -157,15 +230,65 @@ export function ImageLabPage({ imageModels = [], artStyles = [], notify }) {
           <div>
             <label className="mb-1 block text-xs font-semibold text-slate-600">预设画风</label>
             <select value={style} onChange={(e) => setStyle(e.target.value)} className="wb-select w-full text-xs">
-              {(artStyles.length ? artStyles : [{ name: '国风厚涂' }, { name: '水墨丹青' }, { name: '电影纪实' }, { name: '复古绘本' }]).map(
-                (s) => (
-                  <option key={s.id || s.name} value={s.name}>
-                    {s.name}
-                  </option>
-                )
-              )}
+              <option value="none">不添加画风（纯提示词）</option>
+              {artStyles.map((s) => (
+                <option key={s.id} value={s.id}>
+                  {s.name}
+                </option>
+              ))}
             </select>
           </div>
+        </div>
+
+        {/* Visual Style Demo Preview */}
+        <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-3 space-y-2.5">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-xs font-bold text-slate-800">画风 Demo 效果预览</span>
+            {activeStyle?.tag && (
+              <span className="rounded-full bg-indigo-50 border border-indigo-200 px-2 py-0.5 text-[10px] font-semibold text-indigo-700">
+                {activeStyle.tag}
+              </span>
+            )}
+          </div>
+          <div className="overflow-hidden rounded-lg border border-slate-200 bg-white">
+            {demoMatch ? (
+              <div className="relative h-28 w-full bg-slate-900">
+                <img src={mediaUrl(demoMatch.url)} alt={activeStyle?.name || style} className="h-full w-full object-cover opacity-90" />
+                <div className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/75 to-transparent px-3 py-2 text-white">
+                  <div className="text-xs font-bold">{activeStyle?.name || style} · 实拍样例</div>
+                  <div className="text-[11px] opacity-90 line-clamp-1">{demoMatch.prompt}</div>
+                </div>
+              </div>
+            ) : (
+              <div className={`bg-gradient-to-r ${styleMood.bg} px-3.5 py-3 ${styleMood.accent}`}>
+                <div className="text-xs font-bold">{activeStyle?.name || '预设画风'}</div>
+                <div className="mt-1 text-[11px] opacity-90">{styleMood.sample}</div>
+              </div>
+            )}
+            {activeStyle?.description && (
+              <div className="px-3 py-2 text-[11px] text-slate-600 border-t border-slate-100">
+                {activeStyle.description}
+              </div>
+            )}
+          </div>
+          {artStyles.length > 0 && (
+            <div className="flex flex-wrap gap-1.5">
+              {artStyles.slice(0, 6).map((s) => (
+                <button
+                  key={s.id}
+                  type="button"
+                  onClick={() => setStyle(s.id)}
+                  className={`rounded-md px-2 py-1 text-[11px] font-medium transition ${
+                    style === s.id
+                      ? 'bg-indigo-600 text-white shadow-xs'
+                      : 'bg-white border border-slate-200 text-slate-600 hover:bg-slate-100'
+                  }`}
+                >
+                  {s.shortName || s.name}
+                </button>
+              ))}
+            </div>
+          )}
         </div>
 
         <div>
@@ -185,18 +308,40 @@ export function ImageLabPage({ imageModels = [], artStyles = [], notify }) {
         </button>
       </div>
 
-      <div className="wb-card p-5 lg:col-span-7 flex flex-col">
-        <div className="mb-3 flex items-center justify-between gap-2">
+      <div className="wb-card p-5 lg:col-span-8 flex flex-col">
+        <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
           <span className="text-sm font-bold text-slate-800">生成结果与历史 ({results.length})</span>
-          <button
-            type="button"
-            disabled={historyLoading}
-            onClick={loadHistory}
-            className="wb-btn-secondary py-1 px-2.5 text-xs"
-          >
-            <RefreshCw className={`h-3.5 w-3.5 ${historyLoading ? 'animate-spin' : ''}`} />
-            刷新历史
-          </button>
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="inline-flex rounded-lg border border-slate-200 bg-slate-50 p-0.5 text-[11px]">
+              {[
+                { id: 'portrait', label: '竖屏 9:16' },
+                { id: 'landscape', label: '横屏 16:9' },
+                { id: 'auto', label: '原图完整' },
+              ].map((opt) => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onClick={() => setViewMode(opt.id)}
+                  className={`rounded-md px-2.5 py-1 font-semibold transition ${
+                    viewMode === opt.id
+                      ? 'bg-white text-indigo-700 shadow-xs'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+            <button
+              type="button"
+              disabled={historyLoading}
+              onClick={loadHistory}
+              className="wb-btn-secondary py-1 px-2.5 text-xs"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${historyLoading ? 'animate-spin' : ''}`} />
+              刷新历史
+            </button>
+          </div>
         </div>
         {historyError ? (
           <div
@@ -220,59 +365,111 @@ export function ImageLabPage({ imageModels = [], artStyles = [], notify }) {
             </p>
           </div>
         ) : (
-          <div className="grid grid-cols-2 gap-3.5 overflow-y-auto max-h-[600px]">
-            {results.map((item, i) => (
-              <div key={item.id || i} className="overflow-hidden rounded-xl border border-[#E5E9F2] bg-[#F8FAFC] flex flex-col">
-                {item.available && item.url ? (
-                  <img src={mediaUrl(item.url)} alt={item.prompt || 'result'} className="w-full max-h-80 object-contain bg-slate-100" />
-                ) : (
-                  <div className="flex h-44 flex-col items-center justify-center bg-slate-100/80 px-3 text-center text-xs text-slate-400">
-                    <AlertTriangle className="mb-1.5 h-6 w-6 text-amber-500" />
-                    <span className="font-semibold text-slate-600">本地图片文件缺失</span>
-                    <span className="mt-0.5 text-[11px]">文件可能已被移动或删除</span>
-                  </div>
-                )}
-                <div className="p-2.5 space-y-1.5 text-xs">
-                  <div className="flex items-center justify-between gap-1.5">
-                    <span
-                      className={`rounded px-1.5 py-0.5 text-[10px] font-semibold ${
-                        item.origin === 'session'
-                          ? 'bg-teal-50 text-teal-700 border border-teal-200'
-                          : 'bg-[#EEF2FF] text-[#4338CA]'
-                      }`}
-                    >
-                      {item.origin === 'session' ? '本次生成' : '历史记录'}
-                    </span>
-                    {!item.available ? (
-                      <span className="rounded bg-amber-50 border border-amber-200 px-1.5 py-0.5 text-[10px] font-semibold text-amber-800">
-                        文件缺失
-                      </span>
-                    ) : null}
-                  </div>
-                  <p className="line-clamp-2 text-[11px] text-slate-600" title={item.prompt}>
-                    {item.prompt}
-                  </p>
-                  <div className="flex items-center justify-between pt-0.5 text-[11px] text-slate-500">
-                    <span className="truncate">
-                      {[item.ratio, item.resolution, item.ts].filter(Boolean).join(' · ') || '-'}
-                    </span>
+          <div className="overflow-y-auto max-h-[74vh] pr-1">
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-3">
+              {results.map((item, i) => {
+                const frameClass =
+                  viewMode === 'landscape'
+                    ? 'aspect-video bg-slate-900/5'
+                    : viewMode === 'auto'
+                      ? 'aspect-[3/4] bg-slate-100'
+                      : 'aspect-[9/16] bg-slate-900/5';
+                const imgClass =
+                  viewMode === 'auto'
+                    ? 'h-full w-full object-contain'
+                    : 'h-full w-full object-cover transition duration-200 hover:scale-[1.02]';
+                return (
+                  <div key={item.id || i} className="overflow-hidden rounded-xl border border-[#E5E9F2] bg-[#F8FAFC] flex flex-col">
                     {item.available && item.url ? (
-                      <a
-                        href={mediaUrl(item.url)}
-                        download={`image-${i + 1}.png`}
-                        className="inline-flex shrink-0 items-center gap-1 font-semibold text-[#0D9488] hover:underline"
+                      <button
+                        type="button"
+                        onClick={() => setPreviewItem(item)}
+                        className={`block w-full overflow-hidden ${frameClass} cursor-zoom-in`}
+                        title="点击查看大图"
                       >
-                        <Download className="h-3.5 w-3.5" />
-                        下载
-                      </a>
-                    ) : null}
+                        <img src={mediaUrl(item.url)} alt={item.prompt || 'result'} className={imgClass} />
+                      </button>
+                    ) : (
+                      <div className={`flex flex-col items-center justify-center bg-slate-100/80 px-3 text-center text-xs text-slate-400 ${frameClass}`}>
+                        <AlertTriangle className="mb-1.5 h-6 w-6 text-amber-500" />
+                        <span className="font-semibold text-slate-600">本地图片文件缺失</span>
+                        <span className="mt-0.5 text-[11px]">文件可能已被移动或删除</span>
+                      </div>
+                    )}
+                    <div className="p-2.5 space-y-1.5 text-xs">
+                      <div className="flex items-center justify-between gap-1.5">
+                        <div className="flex flex-wrap items-center gap-1">
+                          <span
+                            className={`rounded px-1.5 py-0.5 text-[10px] font-semibold ${
+                              item.origin === 'session'
+                                ? 'bg-teal-50 text-teal-700 border border-teal-200'
+                                : 'bg-[#EEF2FF] text-[#4338CA]'
+                            }`}
+                          >
+                            {item.origin === 'session' ? '本次生成' : '历史记录'}
+                          </span>
+                          {item.style && (
+                            <span className="rounded bg-slate-200/70 px-1.5 py-0.5 text-[10px] font-medium text-slate-700">
+                              {styleLabelMap[item.style] || item.style}
+                            </span>
+                          )}
+                        </div>
+                        {!item.available ? (
+                          <span className="rounded bg-amber-50 border border-amber-200 px-1.5 py-0.5 text-[10px] font-semibold text-amber-800">
+                            文件缺失
+                          </span>
+                        ) : null}
+                      </div>
+                      <p className="line-clamp-2 text-[11px] text-slate-600" title={item.prompt}>
+                        {item.prompt}
+                      </p>
+                      <div className="flex items-center justify-between pt-0.5 text-[11px] text-slate-500">
+                        <span className="truncate">
+                          {[item.ratio, item.resolution, item.ts].filter(Boolean).join(' · ') || '-'}
+                        </span>
+                        {item.available && item.url ? (
+                          <a
+                            href={mediaUrl(item.url)}
+                            download={`image-${i + 1}.png`}
+                            className="inline-flex shrink-0 items-center gap-1 font-semibold text-[#0D9488] hover:underline"
+                          >
+                            <Download className="h-3.5 w-3.5" />
+                            下载
+                          </a>
+                        ) : null}
+                      </div>
+                    </div>
                   </div>
-                </div>
-              </div>
-            ))}
+                );
+              })}
+            </div>
           </div>
         )}
       </div>
+
+      {previewItem && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          onClick={() => setPreviewItem(null)}
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/75 p-4"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="max-h-[90vh] max-w-3xl overflow-hidden rounded-2xl bg-white shadow-2xl flex flex-col"
+          >
+            <div className="flex items-center justify-between border-b border-slate-200 px-4 py-2.5 text-xs">
+              <span className="font-bold text-slate-800 truncate">{previewItem.prompt}</span>
+              <button type="button" onClick={() => setPreviewItem(null)} className="wb-btn-secondary py-1 px-2.5 text-xs">
+                关闭
+              </button>
+            </div>
+            <div className="bg-slate-900 flex items-center justify-center overflow-auto p-2">
+              <img src={mediaUrl(previewItem.url)} alt={previewItem.prompt} className="max-h-[78vh] w-auto object-contain" />
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

@@ -356,7 +356,7 @@ export default function CopyLibraryPage({
     ? (editingVersion ? versionDraft?.working_text : versionPreview?.working_text)
     : doc?.working_text;
 
-  const renderDocRow = (item) => {
+  const renderDocRow = (item, opts = {}) => {
     const badge = getStatusBadge(item.progress);
     const isSelected = selected === item.id;
     const isUsedInVideo = Boolean(
@@ -364,19 +364,27 @@ export default function CopyLibraryPage({
       || item.adopted
       || (current?.project.id === item.id && current.projects?.some((p) => p.active?.document_id === item.id)),
     );
+    const displayTitle = opts.titleOverride || item.title;
     return (
       <li key={item.id}>
         <button
           type="button"
           aria-pressed={isSelected}
           disabled={actionBusy}
-          className={`w-full px-3 py-2.5 text-left text-xs transition ${
+          className={`w-full px-3 py-2 text-left text-xs transition ${
             isSelected ? 'bg-indigo-50 text-indigo-900' : 'hover:bg-slate-50 text-slate-700'
           }`}
           onClick={() => { if (item.id !== selected && guardedCanLeave()) choose(item.id); }}
         >
-          <span className="block break-words font-semibold leading-snug">{item.title}</span>
-          <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+          <div className="flex items-center gap-1.5">
+            {opts.projectLabel && (
+              <span className="shrink-0 rounded bg-slate-200/80 px-1.5 py-0.5 text-[10px] font-semibold text-slate-600">
+                项目
+              </span>
+            )}
+            <span className="truncate font-semibold leading-snug">{displayTitle}</span>
+          </div>
+          <div className="mt-1 flex flex-wrap items-center gap-1.5">
             <span className={`rounded px-1.5 py-0.5 text-[11px] font-medium ${badge.cls}`}>{badge.label}</span>
             <span className="text-[11px] text-slate-500">{item.version_count} 版</span>
             {isUsedInVideo && (
@@ -463,23 +471,24 @@ export default function CopyLibraryPage({
                     const docs = group.documents || [];
                     const multi = docs.length > 1;
                     const collapsed = Boolean(collapsedGroups[group.project_id]);
+                    if (!multi && docs[0]) {
+                      return (
+                        <ul key={group.project_id} className="divide-y divide-slate-100">
+                          {renderDocRow(docs[0], { projectLabel: true, titleOverride: group.project_title || docs[0].title })}
+                        </ul>
+                      );
+                    }
                     return (
                       <div key={group.project_id}>
                         <button
                           type="button"
-                          onClick={() => {
-                            if (multi) {
-                              setCollapsedGroups((prev) => ({ ...prev, [group.project_id]: !prev[group.project_id] }));
-                            } else if (docs[0] && docs[0].id !== selected && guardedCanLeave()) {
-                              choose(docs[0].id);
-                            }
-                          }}
-                          className="flex w-full items-center justify-between gap-1 bg-slate-50/50 px-3 py-1.5 text-left text-[11px] font-semibold text-slate-600 hover:bg-slate-100"
+                          onClick={() => setCollapsedGroups((prev) => ({ ...prev, [group.project_id]: !prev[group.project_id] }))}
+                          className="flex w-full items-center justify-between gap-1 bg-slate-50/70 px-3 py-1.5 text-left text-[11px] font-semibold text-slate-600 hover:bg-slate-100"
                         >
-                          <span className="truncate">{group.project_title}</span>
-                          {multi && <span className="shrink-0 text-slate-400">{collapsed ? `+${docs.length}` : '▾'}</span>}
+                          <span className="truncate">{group.project_title}（{docs.length} 篇）</span>
+                          <span className="shrink-0 text-slate-400">{collapsed ? `+${docs.length}` : '▾'}</span>
                         </button>
-                        {!collapsed && <ul className="divide-y divide-slate-100">{docs.map(renderDocRow)}</ul>}
+                        {!collapsed && <ul className="ml-2.5 border-l-2 border-indigo-100 divide-y divide-slate-100">{docs.map((d) => renderDocRow(d))}</ul>}
                       </div>
                     );
                   })}
@@ -700,6 +709,7 @@ export default function CopyLibraryPage({
                   selectVersion(current.versions[0]?.id || '');
                   versionToolbar.current?.scrollIntoView({ block: 'nearest' });
                 }}
+                hasSavedVersions={Boolean(current.versions?.length)}
                 onReturnDraft={location.returnProjectId ? returnDraft : undefined}
                 displayedVersion={currentVersion ? { summary: currentVersion, detail: versionPreview, error: previewError } : null}
                 onShowCandidate={() => selectVersion('')}
