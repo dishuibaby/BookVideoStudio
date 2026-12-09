@@ -43,7 +43,9 @@ const EMPTY_PROVIDER = {
 };
 
 const LLM_ROWS = [
-  { kind: 'llm', title: '文案 LLM', desc: '改写、检查、分段和提取封面文案', pKey: 'copy_llm_provider_id', mKey: 'copy_llm_model' },
+  { kind: 'llm', title: '文案 LLM', desc: '改写、检查、分段和提取封面文案（未单配二创分步模型时兜底）', pKey: 'copy_llm_provider_id', mKey: 'copy_llm_model' },
+  { kind: 'llm', title: '二创·检查与复查 LLM（1/2/5步）', desc: '检查原稿、拆解原稿、复查成稿与发后诊断（推荐 DeepSeek 等高性价比模型）', pKey: 'recreation_review_llm_provider_id', mKey: 'recreation_review_llm_model' },
+  { kind: 'llm', title: '二创·提纲与成稿 LLM（3/4步）', desc: '设计提纲、生成候选正文/多版本/上下集（推荐 Claude / Gemini 高级模型）', pKey: 'recreation_write_llm_provider_id', mKey: 'recreation_write_llm_model' },
   { kind: 'llm', title: '分镜 LLM', desc: '拆分分镜和生成绘图提示词', pKey: 'storyboard_llm_provider_id', mKey: 'storyboard_llm_model' },
   { kind: 'llm', title: '校准 LLM', desc: '校准转写文案和字幕', pKey: 'calibration_llm_provider_id', mKey: 'calibration_llm_model' },
 ];

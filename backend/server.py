@@ -1808,7 +1808,7 @@ def _load_jianying_presets() -> list[dict[str, Any]]:
     return [_normalize_jianying_preset(item, legacy=True) for item in items if isinstance(item, dict)]
 
 
-LLM_ROLES = ("copy", "storyboard", "calibration")
+LLM_ROLES = ("copy", "recreation_review", "recreation_write", "storyboard", "calibration")
 COPY_REWRITE_ROUND_ROLES = ("copy_rewrite_r1", "copy_rewrite_r2", "copy_rewrite_r3", "copy_rewrite_r4")
 
 
@@ -1878,6 +1878,17 @@ def _get_project_llm_profile(
     model = store.setting(f"{role}_llm_model", "")
     configured = f"{provider}::{model}" if provider and model else ""
     return bridge.resolve_model("llm", str(override_spec or selected or configured or legacy or "").strip())
+
+
+def _recreation_stage_profile(proj: Project, role: str, copy_cfg: dict[str, Any]) -> dict[str, Any]:
+    """Use explicit per-doc copy override first, else role setting, else copy_cfg."""
+    if _project_llm_models(proj).get("copy"):
+        return copy_cfg
+    provider = str(store.setting(f"{role}_llm_provider_id", "") or "").strip()
+    model = str(store.setting(f"{role}_llm_model", "") or "").strip()
+    if provider and model:
+        return bridge.resolve_model("llm", f"{provider}::{model}")
+    return copy_cfg
 
 
 def _subtitle_llm_profile(profile_id="", model="", project=None):
@@ -3058,6 +3069,8 @@ async def api_project_book_recreation(pid: str, payload: dict[str, Any] = Body(d
         if mode == "transfer" and not brief.get("transfer_target"):
             raise ValueError("机制迁移请填写要换成的书名、人物或新案例")
         cfg = _get_project_llm_profile(project, role="copy")
+        review_cfg = _recreation_stage_profile(project, "recreation_review", cfg)
+        write_cfg = _recreation_stage_profile(project, "recreation_write", cfg)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     signature = book_recreation.input_signature(project, source_mode, brief, cfg)
@@ -3102,15 +3115,19 @@ async def api_project_book_recreation(pid: str, payload: dict[str, Any] = Body(d
             store.set_setting(f"{copy_library.PROGRESS}:{pid}", prog)
 
     async def work(token, update):
-        api = API(store, cfg, token, lambda msg: update(msg))
+        review_api = API(store, review_cfg, token, lambda msg: update(msg))
+        write_api = write_cfg is review_cfg and review_api or API(store, write_cfg, token, lambda msg: update(msg))
         context = {"book_name": project.book_name, "category": project.category, "brief": brief}
 
         async def step(step_name, progress, message, system, data, parse, *, reuse):
+            use_write = step_name in ("outline", "write_draft", "write_variants", "write_series")
+            step_cfg = write_cfg if use_write else review_cfg
+            step_api = write_api if use_write else review_api
             update(message, phase=step_name, percent=progress)
             user = json.dumps({**context, **data}, ensure_ascii=False)
             scope = f"{pid}/book-recreation/{step_name}"
             if reuse:
-                inputs = llm_input_variants(cfg, digest(system), user)[0]
+                inputs = llm_input_variants(step_cfg, digest(system), user)[0]
                 for row in store.matching_attempts("llm", scope, digest(inputs)):
                     if row["status"] == "succeeded":
                         saved = json.loads(row["data"])
@@ -3118,11 +3135,11 @@ async def api_project_book_recreation(pid: str, payload: dict[str, Any] = Body(d
                             res_obj = parse(book_recreation.parse_object(saved.get("raw_output"), saved.get("finish_reason")))
                         except ValueError:
                             continue
-                        bridge.record_cache_hit("book_recreation", cfg)
+                        bridge.record_cache_hit("book_recreation", step_cfg)
                         return res_obj
-            raw = await _limited("text", api.llm, system, user, scope)
+            raw = await _limited("text", step_api.llm, system, user, scope)
             token.check()
-            return parse(book_recreation.parse_object(raw, getattr(api, "llm_finish_reason", None)))
+            return parse(book_recreation.parse_object(raw, getattr(step_api, "llm_finish_reason", None)))
 
         result = {
             "mode": mode, "source_mode": source_mode, "version": book_recreation.VERSION,
