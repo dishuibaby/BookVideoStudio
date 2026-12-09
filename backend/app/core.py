@@ -88,6 +88,7 @@ class Project:
     intake_info: dict = field(default_factory=dict)
     original_text: str = ""
     working_text: str = ""
+    pronunciation_map: dict[str, str] = field(default_factory=dict)
     preflight_input_hash: str = ""
     preflight_output_hash: str = ""
     preflight_report: dict = field(default_factory=dict)

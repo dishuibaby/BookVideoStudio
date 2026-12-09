@@ -273,6 +273,9 @@ export default function StudioPage({
   const [wenppError, setWenppError] = useState(null);
   const [manualFlaggedText, setManualFlaggedText] = useState('');
   const [showFlaggedInput, setShowFlaggedInput] = useState(false);
+  const [showLegacyCopyTools, setShowLegacyCopyTools] = useState(false);
+  const [newPronSrc, setNewPronSrc] = useState('');
+  const [newPronDst, setNewPronDst] = useState('');
   const [showWenppEvidence, setShowWenppEvidence] = useState(false);
   const [longShotExpanded, setLongShotExpanded] = useState(false);
   const [showFinishedTasks, setShowFinishedTasks] = useState(false);
@@ -3050,9 +3053,121 @@ export default function StudioPage({
                 onChange={(v) => updateField({ category: v, track: v })}
                 size="xs"
               />
+              <span className="text-[11px] text-slate-400">（用于匹配分镜画面提示词与画风）</span>
             </div>
 
-            <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[#EEF1F7] pt-3">
+            {/* Pronunciation Map: TTS homophone vs Subtitle correct text */}
+            <div className="rounded-xl border border-indigo-200/80 bg-indigo-50/40 px-3.5 py-2.5 space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="text-xs font-bold text-indigo-950">配音易错字谐音表</span>
+                  <span className="text-[11px] text-slate-600">配音自动按谐音读，画面与字幕保留正确汉字</span>
+                </div>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    disabled={!(localProj.draft_text || localProj.source_text || '').trim()}
+                    onClick={async () => {
+                      const txt = localProj.draft_text || localProj.source_text || '';
+                      await navigator.clipboard?.writeText(txt);
+                      notify?.('已复制「字幕正文」（保留正确汉字）', 'success');
+                    }}
+                    className="wb-btn-secondary py-1 px-2.5 text-[11px]"
+                  >
+                    复制字幕正文（正确字）
+                  </button>
+                  <button
+                    type="button"
+                    disabled={!(localProj.draft_text || localProj.source_text || '').trim()}
+                    onClick={async () => {
+                      let txt = localProj.draft_text || localProj.source_text || '';
+                      const pmap = localProj.pronunciation_map || {};
+                      Object.keys(pmap)
+                        .sort((a, b) => b.length - a.length)
+                        .forEach((k) => {
+                          if (k && pmap[k]) txt = txt.split(k).join(pmap[k]);
+                        });
+                      await navigator.clipboard?.writeText(txt);
+                      notify?.('已复制「配音稿」（已替换谐音字）', 'success');
+                    }}
+                    className="wb-btn-primary py-1 px-2.5 text-[11px]"
+                  >
+                    复制配音稿（谐音代读）
+                  </button>
+                </div>
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5">
+                {Object.entries(localProj.pronunciation_map || {}).map(([src, dst]) => (
+                  <span
+                    key={src}
+                    className="inline-flex items-center gap-1 rounded-full border border-indigo-200 bg-white px-2.5 py-0.5 text-[11px] text-slate-800"
+                  >
+                    <span className="font-semibold">{src}</span>
+                    <span className="text-slate-400">→</span>
+                    <span className="font-semibold text-indigo-700">{dst}</span>
+                    <button
+                      type="button"
+                      aria-label={`移除 ${src}`}
+                      onClick={() => {
+                        const next = { ...(localProj.pronunciation_map || {}) };
+                        delete next[src];
+                        updateField({ pronunciation_map: next });
+                      }}
+                      className="ml-0.5 text-slate-400 hover:text-rose-600"
+                    >
+                      ×
+                    </button>
+                  </span>
+                ))}
+                <div className="inline-flex items-center gap-1">
+                  <input
+                    type="text"
+                    placeholder="原词（如 土坯）"
+                    value={newPronSrc}
+                    onChange={(e) => setNewPronSrc(e.target.value)}
+                    className="wb-input w-24 py-0.5 px-2 text-[11px]"
+                  />
+                  <span className="text-xs text-slate-400">→</span>
+                  <input
+                    type="text"
+                    placeholder="谐音（如 土披）"
+                    value={newPronDst}
+                    onChange={(e) => setNewPronDst(e.target.value)}
+                    className="wb-input w-24 py-0.5 px-2 text-[11px]"
+                  />
+                  <button
+                    type="button"
+                    disabled={!newPronSrc.trim() || !newPronDst.trim()}
+                    onClick={() => {
+                      const s = newPronSrc.trim();
+                      const d = newPronDst.trim();
+                      if (!s || !d) return;
+                      updateField({ pronunciation_map: { ...(localProj.pronunciation_map || {}), [s]: d } });
+                      setNewPronSrc('');
+                      setNewPronDst('');
+                    }}
+                    className="wb-btn-secondary py-0.5 px-2 text-[11px]"
+                  >
+                    添加
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            <div className="border-t border-[#EEF1F7] pt-2">
+              <button
+                type="button"
+                onClick={() => setShowLegacyCopyTools((v) => !v)}
+                className="text-xs font-medium text-slate-500 hover:text-slate-800"
+              >
+                {showLegacyCopyTools
+                  ? '▾ 收起旧版改写与文PP查重工具'
+                  : '▸ 展开旧版改写与文PP查重工具（与「图书二创」重合，按需使用）'}
+              </button>
+            </div>
+
+            {showLegacyCopyTools && (
+            <div className="space-y-3 border-t border-[#EEF1F7] pt-3">
               <div className="flex flex-wrap items-center gap-2">
                 <button
                   type="button"
@@ -3147,8 +3262,6 @@ export default function StudioPage({
                   审稿
                 </button>
               </div>
-
-            </div>
 
             {copyCheckReport && <p role="status" className="text-xs text-slate-600">{copyCheckReport}</p>}
             {copyCandidate ? (
@@ -3294,6 +3407,8 @@ export default function StudioPage({
                 </div>
               ) : null}
             </div>
+            </div>
+            )}
           </section>
             <div className="wb-card flex flex-wrap items-center gap-3 p-3 text-xs">
               <label className="flex items-center gap-1 text-slate-600">

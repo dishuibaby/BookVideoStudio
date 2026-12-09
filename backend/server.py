@@ -130,7 +130,12 @@ from app.providers import (
     profile_supports_kind,
     size_for,
 )
-from app.speech_safety import neutralize_for_tts_review
+from app.speech_safety import (
+    apply_pronunciation_map,
+    extract_pronunciation_map,
+    neutralize_for_tts_review,
+    normalize_pronunciation_map,
+)
 from app.stepfun_compat import (
     image_options,
     image_prompts_response_format,
@@ -1391,6 +1396,8 @@ def _apply_project_updates(p: Project, payload: dict[str, Any]) -> None:
     if "shots" in normalized and (not isinstance(normalized["shots"], list)
                                   or any(not isinstance(item, dict) for item in normalized["shots"])):
         raise HTTPException(status_code=400, detail="分镜必须为对象列表")
+    if "pronunciation_map" in normalized:
+        normalized["pronunciation_map"] = normalize_pronunciation_map(normalized["pronunciation_map"])
 
     # Handle orientation <-> width/height
     if "orientation" in payload and payload["orientation"] in ("landscape", "portrait"):
@@ -3393,6 +3400,9 @@ def api_apply_copy_candidate(pid: str, payload: dict[str, Any] = Body(...)):
             raise bridge.ProjectConflict()
         revised = "\n\n".join([draft["hooks"][hook_index], *draft["paragraphs"]])
         project.working_text = revised
+        project.pronunciation_map = extract_pronunciation_map(
+            draft.get("voice_notes"), revised, getattr(project, "pronunciation_map", None),
+        )
         project.rewrite_report = {"mode": "book_recreation", "task_id": record["id"], "hook_index": hook_index,
                                   "version": report["version"], "flags": _copy_review_flags(source, revised, project.book_name),
                                   "adopted_signature": book_recreation.input_signature(project, candidate["source_mode"], brief, model)}
@@ -4525,6 +4535,9 @@ def _project_protected_terms(proj: Project | None) -> tuple[str, ...]:
     for field in ("person_name", "book_name"):
         raw_val = str(getattr(proj, field, "") or "")
         terms.extend(part for part in re.split(r"[、，,和与及《》\s]+", raw_val) if len(part) > 1)
+    pmap = getattr(proj, "pronunciation_map", None) or {}
+    if isinstance(pmap, dict):
+        terms.extend(k for k in pmap if isinstance(k, str) and len(k) > 1)
     return tuple(dict.fromkeys(terms))
 
 
@@ -4682,10 +4695,11 @@ async def api_project_tts(pid: str, payload: dict[str, Any] = Body(default_facto
                     percent=round(95 * (completed + len(errors) + len(retained)) / max(1, total)),
                 )
                 try:
+                    spoken_text = apply_pronunciation_map(s.text, getattr(proj, "pronunciation_map", None))
                     try:
                         info = await _limited(
                             "tts", api.synthesize,
-                            s.text,
+                            spoken_text,
                             proj.voice_id,
                             proj.speed,
                             store.project_dir(proj) / "audio",

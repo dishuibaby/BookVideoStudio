@@ -102,6 +102,39 @@ function mapSimpleStepIndex(phase, percent) {
   return 0;
 }
 
+const BUILTIN_HOMOPHONES = {
+  土坯: '土披',
+  含辛茹苦: '含辛如苦',
+  揣着: '踹着',
+  踮着: '电着',
+  攥着: '钻着',
+  屏住: '丙住',
+  咽回: '燕回',
+  咽下: '燕下',
+  模样: '模养',
+  攒钱: '咱钱',
+  供养: '共养',
+  着落: '招落',
+  血泊: '血坡',
+  倔强: '绝将',
+  单薄: '单博',
+  勉强: '勉抢',
+  作坊: '左坊',
+  露脸: '路脸',
+  落枕: '烙枕',
+  折腾: '遮腾',
+};
+
+function toTtsHomophoneText(text) {
+  let out = String(text || '');
+  Object.keys(BUILTIN_HOMOPHONES)
+    .sort((a, b) => b.length - a.length)
+    .forEach((k) => {
+      out = out.split(k).join(BUILTIN_HOMOPHONES[k]);
+    });
+  return out;
+}
+
 function ReviewDetails({ review, onFixFinding, acked = {}, onToggleAck, disabled = false }) {
   if (!review) return null;
   return (
@@ -818,7 +851,17 @@ export default function BookRecreationPanel({
           修改候选
         </button>
         <button type="button" className="wb-btn-secondary min-h-[44px]" onClick={() => copyWorkbenchText(candidateText, notify)}>
-          复制正文
+          复制字幕正文
+        </button>
+        <button
+          type="button"
+          className="wb-btn-secondary min-h-[44px]"
+          onClick={async () => {
+            await navigator.clipboard?.writeText(toTtsHomophoneText(candidateText));
+            notify?.('已复制配音稿（多音字已转为无歧义谐音）', 'success');
+          }}
+        >
+          复制配音稿（谐音）
         </button>
         {adoptedSelection ? (
           <button type="button" className="wb-btn-secondary min-h-[44px]" disabled={off} onClick={onOpenVersions}>

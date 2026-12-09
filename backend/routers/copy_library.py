@@ -11,6 +11,7 @@ import core_bridge as bridge
 import recreation_metrics
 import studio_copy_library as copy_library
 from app.core import Project, digest, now, uid
+from app.speech_safety import extract_pronunciation_map
 
 
 def create_copy_library_router(d: SimpleNamespace) -> APIRouter:
@@ -262,6 +263,11 @@ def create_copy_library_router(d: SimpleNamespace) -> APIRouter:
         if changed:
             project.original_text = source
             project.working_text = working
+            merged_pmap = {
+                **(getattr(project, "pronunciation_map", None) or {}),
+                **(getattr(document, "pronunciation_map", None) or {}),
+            }
+            project.pronunciation_map = extract_pronunciation_map([], working, merged_pmap)
             project._pending_studio_settings["studio_copy_review"] = {}
             project.rewrite_report = {"mode": "book_recreation" if revision["natural"] else "copy_library",
                                       "document_id": document.id, "version_id": revision["id"]}
