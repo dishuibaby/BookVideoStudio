@@ -116,6 +116,8 @@ export default function App() {
   const [projectPage, setProjectPage] = useState({ projects: [], page: 1, total: 0, total_pages: 1 });
   const [projectRefresh, setProjectRefresh] = useState(0);
   const [projectsLoading, setProjectsLoading] = useState(true);
+  const [projectLoadError, setProjectLoadError] = useState('');
+  const [projectsChecking, setProjectsChecking] = useState(false);
   const [activeProject, setActiveProject] = useState(null);
   const projectNavigation = useRef(0);
   const [projectDirty, setProjectDirty] = useState(false);
@@ -163,23 +165,43 @@ export default function App() {
     if (nav !== 'home') return undefined;
     const controller = new AbortController();
     setProjectsLoading(true);
+    setProjectLoadError('');
+    setProjectsChecking(false);
     const { page, pageSize, keyword } = projectQuery;
     const params = new URLSearchParams({ page, page_size: pageSize, q: keyword.trim() });
-    const timer = setTimeout(async () => {
+    const getPage = (query, timeout) => api.get(`/api/projects/page?${query}`, {
+      signal: AbortSignal.any([controller.signal, AbortSignal.timeout(timeout)]),
+    });
+    const loadPage = async () => {
+      let summary;
       try {
-        const result = await api.get(`/api/projects/page?${params}`, { signal: controller.signal });
-        if (!controller.signal.aborted) setProjectPage(result);
+        summary = await getPage(`${params}&include_preflight=false`, 10_000);
+        if (!controller.signal.aborted) setProjectPage(summary);
       } catch (err) {
-        if (!controller.signal.aborted) notify(err.message || '加载项目列表失败', 'error');
+        if (!controller.signal.aborted) {
+          setProjectLoadError(err.name === 'TimeoutError' ? '项目列表加载超时，请刷新重试' : err.message || '加载项目列表失败');
+        }
       } finally {
         if (!controller.signal.aborted) setProjectsLoading(false);
       }
-    }, keyword.trim() ? 180 : 0);
+      if (controller.signal.aborted || !summary?.projects?.length) return;
+      setProjectsChecking(true);
+      try {
+        const detailed = await getPage(params, 20_000);
+        if (!controller.signal.aborted) setProjectPage(detailed);
+      } catch {
+        // The rows remain usable and the unfinished check can be retried with Refresh.
+      } finally {
+        if (!controller.signal.aborted) setProjectsChecking(false);
+      }
+    };
+    const timer = keyword.trim() ? setTimeout(loadPage, 180) : null;
+    if (timer === null) void loadPage();
     return () => {
       clearTimeout(timer);
       controller.abort();
     };
-  }, [nav, notify, projectQuery, projectRefresh]);
+  }, [nav, projectQuery, projectRefresh]);
 
   const loadConfig = useCallback(async () => {
     const [settingsResult, promptsResult] = await Promise.allSettled([api.get('/api/settings'), api.get('/api/prompts')]);
@@ -881,6 +903,8 @@ export default function App() {
             pageSize={projectQuery.pageSize}
             keyword={projectQuery.keyword}
             loading={projectsLoading}
+            loadError={projectLoadError}
+            checking={projectsChecking}
             onRefresh={refreshProjects}
             onSearch={(keyword) => setProjectQuery((current) => ({ ...current, keyword, page: 1 }))}
             onPageChange={(page) => setProjectQuery((current) => ({ ...current, page }))}

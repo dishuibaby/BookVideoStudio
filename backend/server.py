@@ -1064,10 +1064,11 @@ def api_page_projects(
     page: int = Query(1, ge=1, le=1_000_000),
     page_size: int = Query(25, ge=1, le=100),
     q: str = Query("", max_length=200),
+    include_preflight: bool = Query(True),
 ) -> dict[str, Any]:
     snapshots, current_page, total = store.page_project_snapshots(page, page_size, q.strip())
     return {
-        "projects": _project_list_rows(snapshots),
+        "projects": _project_list_rows(snapshots, include_preflight=include_preflight),
         "page": current_page,
         "page_size": page_size,
         "total": total,
@@ -1075,7 +1076,7 @@ def api_page_projects(
     }
 
 
-def _project_list_rows(snapshots):
+def _project_list_rows(snapshots, *, include_preflight=True):
     rows: list[dict[str, Any]] = []
     cached_file_exists = cache(_file_exists)
     model_input = cache(bridge.material_model_input)
@@ -1105,7 +1106,9 @@ def _project_list_rows(snapshots):
             data, project, issues = read_snapshot(r["id"], serialized)
             if project is not None:
                 shots = project.shots
-            blockers = list(issues) if issues else _draft_blockers(project, r, file_exists, material_inputs, validate_export)
+            blockers = list(issues) if issues else None
+            if blockers is None and include_preflight:
+                blockers = _draft_blockers(project, r, file_exists, material_inputs, validate_export)
         except ProjectDataError as exc:
             blockers = [str(exc)]
         except (TypeError, ValueError, AttributeError, KeyError):

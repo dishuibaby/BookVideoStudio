@@ -5,12 +5,15 @@ let sessionPromise;
 
 function ensureSession() {
   if (!sessionPromise) {
-    sessionPromise = fetch('/api/session', { method: 'POST', headers: { 'X-Studio-Client': 'workbench' } })
+    sessionPromise = fetch('/api/session', {
+      method: 'POST', headers: { 'X-Studio-Client': 'workbench' }, signal: AbortSignal.timeout(8_000),
+    })
       .then((res) => {
         if (!res.ok) throw new ApiError(`无法建立本机工作台会话 (${res.status})`, res.status);
       })
       .catch((error) => {
         sessionPromise = null;
+        if (error.name === 'TimeoutError') throw new ApiError('连接本机工作台超时，请刷新重试', 408);
         throw error;
       });
   }

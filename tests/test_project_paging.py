@@ -44,6 +44,10 @@ def run_tests():
         assert (first["page"], first["page_size"], first["total"], first["total_pages"]) == (1, 25, 51, 3)
         assert [project["id"] for project in first["projects"]] == [f"{i:032x}" for i in range(50, 25, -1)]
         assert checked == {f"{i}.png" for i in range(26, 51)}
+        with patch.object(server, "_draft_blockers", side_effect=AssertionError("summary ran export preflight")):
+            summary_page = client.get(path, params={"include_preflight": "false"}).raise_for_status().json()
+        assert summary_page["total"] == first["total"]
+        assert [dict(project, export_blockers=None) for project in first["projects"]] == summary_page["projects"]
         last = client.get(path, params={"page": 3}).raise_for_status().json()
         assert [project["id"] for project in last["projects"]] == [f"{0:032x}"]
         found = client.get(path, params={"page": 3, "q": "  ÉPOPÉE 100%  "}).raise_for_status().json()

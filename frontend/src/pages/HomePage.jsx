@@ -19,6 +19,8 @@ export default function HomePage({
   pageSize,
   keyword,
   loading = false,
+  loadError = '',
+  checking = false,
   onRefresh,
   onSearch,
   onPageChange,
@@ -76,7 +78,7 @@ export default function HomePage({
               className="wb-input w-56 pl-8 py-1.5 text-xs"
             />
           </div>
-          <button type="button" onClick={onRefresh} disabled={loading} className="wb-btn-secondary py-1.5 text-xs">
+          <button type="button" onClick={onRefresh} className="wb-btn-secondary py-1.5 text-xs">
             <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
             刷新
           </button>
@@ -87,6 +89,11 @@ export default function HomePage({
         </div>
       </div>
 
+      {loadError && (
+        <p role="alert" className="rounded-lg border border-amber-200 bg-amber-50 px-4 py-2 text-sm text-amber-900">
+          {loadError}
+        </p>
+      )}
       {/* Project Table */}
       <div className="wb-card overflow-hidden">
         <div className="overflow-x-auto" aria-busy={loading}>
@@ -107,7 +114,8 @@ export default function HomePage({
               {!projects.length ? (
                 <tr>
                   <td colSpan={8} className="py-16 text-center text-sm text-slate-400">
-                    {loading ? '正在加载项目列表...' : keyword.trim() ? '没有找到匹配的项目' : '暂无项目，点击右上角「新建项目」开始制作'}
+                    {loading ? '正在加载项目列表...' : loadError ? '点击「刷新」重新加载'
+                      : keyword.trim() ? '没有找到匹配的项目' : '暂无项目，点击右上角「新建项目」开始制作'}
                   </td>
                 </tr>
               ) : (
@@ -186,7 +194,7 @@ export default function HomePage({
                       </td>
                       <td className="px-4 py-3 text-xs" onClick={(event) => event.stopPropagation()}>
                         {blockers === null ? (
-                          <span className="text-slate-400">-</span>
+                          <span className="text-slate-500">{checking ? '预检中…' : '预检未完成'}</span>
                         ) : blockers.length ? (
                           <details className="group">
                             <summary className="inline-flex cursor-pointer list-none items-center gap-1 rounded-full border border-amber-200 bg-amber-50 px-2 py-0.5 text-[11px] font-semibold text-amber-800 hover:bg-amber-100">
