@@ -3042,7 +3042,8 @@ async def api_project_book_recreation(pid: str, payload: dict[str, Any] = Body(d
     ):
         raise HTTPException(status_code=400, detail="请选择有效的二创步骤")
     quick_tune = str(payload.get("quick_tune") or "").strip()
-    if len(quick_tune) > 200:
+    if len(quick_tune) > 1200:
+        raise HTTPException(status_code=400, detail="微调指令不能超过 1200 字")
         raise HTTPException(status_code=400, detail="追改指令最多 200 字")
     try:
         publish_data = book_recreation.normalize_publish_data(payload.get("publish_data"))

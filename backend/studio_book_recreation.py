@@ -158,14 +158,41 @@ def length_target(source, brief):
     target_text = (brief or {}).get("target", "").strip()
     if not target_text:
         return None
-    match = re.fullmatch(r"(?:约|大约)?\s*(\d{1,5}(?:\.\d{1,2})?)\s*(字|分钟|秒)", target_text)
-    if not match:
+    # Support "5分半", "5分钟 ±30秒", "10分钟 +2分钟", "1500字", etc.
+    char_match = re.fullmatch(r"(?:约|大约)?\s*(\d{1,5}(?:\.\d{1,2})?)\s*(字|秒)", target_text)
+    if char_match:
+        count = round(float(char_match[1]) * (1 if char_match[2] == "字" else 280 / 60))
+        if not 1 <= count <= MAX_SOURCE_CHARS:
+            return None
+        return {"target_chars": count, "min_chars": max(1, (count * 9 + 9) // 10),
+                "max_chars": min(MAX_SOURCE_CHARS, count * 11 // 10)}
+    min_match = re.match(r"^(?:约|大约)?\s*(\d+(?:\.\d+)?)\s*(分半|分钟|分)(?:\s*(.*))?$", target_text)
+    if not min_match:
         return None
-    count = round(float(match[1]) * {"字": 1, "分钟": 280, "秒": 280 / 60}[match[2]])
+    minutes = float(min_match[1]) + (0.5 if min_match[2] == "分半" else 0.0)
+    count = round(minutes * 280)
     if not 1 <= count <= MAX_SOURCE_CHARS:
         return None
-    return {"target_chars": count, "min_chars": max(1, (count * 9 + 9) // 10),
-            "max_chars": min(MAX_SOURCE_CHARS, count * 11 // 10)}
+    tail = (min_match[3] or "").strip()
+    min_chars = max(1, (count * 9 + 9) // 10)
+    max_chars = min(MAX_SOURCE_CHARS, count * 11 // 10)
+    if tail:
+        sec_tol = re.search(r"±\s*(\d+)\s*秒", tail)
+        min_tol = re.search(r"±\s*(\d+(?:\.\d+)?)\s*分", tail)
+        plus_min = re.search(r"\+\s*(\d+(?:\.\d+)?)\s*分", tail)
+        if sec_tol:
+            delta = round(int(sec_tol[1]) * 280 / 60)
+            min_chars = max(1, count - delta)
+            max_chars = min(MAX_SOURCE_CHARS, count + delta)
+        elif min_tol:
+            delta = round(float(min_tol[1]) * 280)
+            min_chars = max(1, count - delta)
+            max_chars = min(MAX_SOURCE_CHARS, count + delta)
+        elif plus_min:
+            delta = round(float(plus_min[1]) * 280)
+            min_chars = max(1, count - 140)
+            max_chars = min(MAX_SOURCE_CHARS, count + delta)
+    return {"target_chars": count, "min_chars": min_chars, "max_chars": max_chars}
 
 
 def draft_length(draft):
@@ -240,21 +267,27 @@ def _humanize_field_names(text: str) -> str:
     return _FIELD_NAME_RE.sub(lambda m: _HUMANIZE_FIELDS[m.group(1)], text or "")
 
 
+def _clamp_str(value, limit: int) -> str:
+    return str(value or "").strip()[:limit]
+
+
 def _findings(data, subject):
     values = data.get("findings")
-    if not isinstance(values, list) or len(values) > 12:
+    if not isinstance(values, list):
         raise ValueError("模型未完成风险检查，请重试")
     findings = []
-    for item in values:
+    for item in values[:12]:
         if not isinstance(item, dict):
-            raise ValueError("模型未完成风险检查，请重试")
-        quote = _text(item.get("quote"), 220)
-        risk = _humanize_field_names(_text(item.get("risk"), 320))
-        action = _humanize_field_names(_text(item.get("action"), 320))
+            continue
+        quote = _clamp_str(item.get("quote"), 220)
+        risk = _humanize_field_names(_clamp_str(item.get("risk"), 320))
+        action = _humanize_field_names(_clamp_str(item.get("action"), 320))
+        if not (risk or action):
+            continue
         raw_level = item.get("level")
         level = raw_level if isinstance(raw_level, str) and raw_level in VALID_FINDING_LEVELS else "rewrite"
         # Keep the finding but avoid presenting an approximate quote as the original.
-        findings.append({"quote": quote if quote in subject else "", "risk": risk, "action": action, "level": level})
+        findings.append({"quote": quote if quote and quote in subject else "", "risk": risk or action, "action": action, "level": level})
     return findings
 
 
@@ -365,8 +398,8 @@ def build_write_prompt(brief: dict, quick_tune: str = "", *, episode_position: s
         if tune in quick_tunes:
             parts.append(f"\n【微调指令】{quick_tunes[tune]}")
         else:
-            if len(tune) > 200:
-                raise ValueError("微调指令不能超过 200 字")
+            if len(tune) > 1200:
+                raise ValueError("微调指令不能超过 1200 字")
             parts.append(f"\n【微调指令】{tune}")
     return "".join(parts)
 

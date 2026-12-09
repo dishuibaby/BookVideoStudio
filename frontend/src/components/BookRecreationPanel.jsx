@@ -10,6 +10,41 @@ const BRIEF_EXTRA_FIELDS = [
 
 const PURCHASE_ENTRY_PRESETS = ['橱窗', '左下角购买链接'];
 
+const DURATION_OPTIONS = [
+  ['', '不限时长'],
+  ['2分钟', '2分钟'],
+  ['3分钟', '3分钟'],
+  ['4分钟', '4分钟'],
+  ['5分钟', '5分钟'],
+  ['5分半', '5分半'],
+  ['6分钟', '6分钟'],
+  ['7分钟', '7分钟'],
+  ['8分钟', '8分钟'],
+  ['9分钟', '9分钟'],
+  ['10分钟', '10分钟'],
+];
+
+const TOLERANCE_OPTIONS = [
+  ['±30秒', '浮动 ±30秒'],
+  ['±10秒', '浮动 ±10秒'],
+  ['±1分钟', '浮动 ±1分钟'],
+  ['+2分钟', '可略长 (+2分)'],
+];
+
+function parseTargetDuration(raw) {
+  const txt = String(raw || '').trim();
+  if (!txt) return { base: '', tol: '±30秒' };
+  const parts = txt.split(/\s+/);
+  const base = DURATION_OPTIONS.some(([v]) => v === parts[0]) ? parts[0] : (txt.includes('分') ? parts[0] : '');
+  const tol = TOLERANCE_OPTIONS.some(([v]) => v === parts[1]) ? parts[1] : '±30秒';
+  return { base, tol };
+}
+
+function formatTargetDuration(base, tol) {
+  if (!base) return '';
+  return tol ? `${base} ${tol}` : base;
+}
+
 const TRACK_OPTIONS = [
   { value: 'auto', label: '自动识别' },
   { value: 'biography_history', label: '人物传记·历史' },
@@ -136,36 +171,43 @@ function toTtsHomophoneText(text) {
   return out;
 }
 
-function ReviewDetails({ review, onFixFinding, acked = {}, onToggleAck, disabled = false }) {
+function ReviewDetails({ review, pendingFixes = [], onToggleQueueFix, acked = {}, onToggleAck }) {
   if (!review) return null;
+  const queuedIds = new Set(pendingFixes.map((item) => item.id));
   return (
     <div className="space-y-2 text-xs">
       {review.summary && <p className="text-slate-800 leading-relaxed">{review.summary}</p>}
       {Boolean(review.findings?.length) && (
         <ul className="divide-y divide-slate-200">
           {review.findings.map(({ quote, risk, action }, index) => {
-            const isAcked = Boolean(acked[`f-${index}`]);
+            const fid = `f-${index}`;
+            const isAcked = Boolean(acked[fid]);
+            const isQueued = queuedIds.has(fid);
+            const instruction = action || risk;
             return (
               <li key={index} className={`py-2.5 leading-relaxed space-y-1.5 ${isAcked ? 'opacity-55' : ''}`}>
                 {quote && <div className="font-semibold text-slate-900">「{quote}」</div>}
                 <div className={isAcked ? 'line-through text-slate-600' : 'text-slate-800'}>{risk}</div>
                 {action && <div className="text-slate-600">{action}</div>}
-                {(onFixFinding || onToggleAck) && (
+                {(onToggleQueueFix || onToggleAck) && (
                   <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
-                    {onFixFinding && !isAcked && (
+                    {onToggleQueueFix && !isAcked && (
                       <button
                         type="button"
-                        disabled={disabled}
-                        onClick={() => onFixFinding(action || risk)}
-                        className="rounded-md border border-indigo-300 bg-white px-2.5 py-1 text-[11px] font-semibold text-indigo-700 hover:bg-indigo-50 disabled:opacity-50"
+                        onClick={() => onToggleQueueFix({ id: fid, label: quote || risk.slice(0, 16), instruction })}
+                        className={`rounded-md border px-2.5 py-1 text-[11px] font-semibold transition ${
+                          isQueued
+                            ? 'border-indigo-500 bg-indigo-600 text-white'
+                            : 'border-indigo-300 bg-white text-indigo-700 hover:bg-indigo-50'
+                        }`}
                       >
-                        一键按此修改
+                        {isQueued ? '✓ 已加入待修改' : '+ 加入待修改'}
                       </button>
                     )}
                     {onToggleAck && (
                       <button
                         type="button"
-                        onClick={() => onToggleAck(`f-${index}`)}
+                        onClick={() => onToggleAck(fid)}
                         className={`rounded-md border px-2.5 py-1 text-[11px] font-medium transition ${
                           isAcked
                             ? 'border-emerald-300 bg-emerald-50 text-emerald-800'
@@ -185,23 +227,41 @@ function ReviewDetails({ review, onFixFinding, acked = {}, onToggleAck, disabled
       {Boolean(review.questions?.length) && (
         <ul className="space-y-1.5 pt-1 text-amber-950">
           {review.questions.map((question, index) => {
-            const qAcked = Boolean(acked[`q-${index}`]);
+            const qid = `q-${index}`;
+            const qAcked = Boolean(acked[qid]);
+            const qQueued = queuedIds.has(qid);
+            const conservativeInstruction = `对于无法核实的细节（${question.slice(0, 60)}），改为温和的“年代故事演绎/概括表达”，不做未核实的史实或官方背书`;
             return (
-              <li key={index} className={`flex flex-wrap items-start justify-between gap-2 rounded-lg bg-white/60 px-2.5 py-1.5 ${qAcked ? 'opacity-55' : ''}`}>
-                <span className={`flex-1 ${qAcked ? 'line-through' : ''}`}>• {question}</span>
-                {onToggleAck && (
-                  <button
-                    type="button"
-                    onClick={() => onToggleAck(`q-${index}`)}
-                    className={`shrink-0 rounded border px-2 py-0.5 text-[11px] font-medium ${
-                      qAcked
-                        ? 'border-emerald-300 bg-emerald-50 text-emerald-800'
-                        : 'border-amber-300 bg-white text-amber-900 hover:bg-amber-50'
-                    }`}
-                  >
-                    {qAcked ? '✓ 已核实' : '标为已核实'}
-                  </button>
-                )}
+              <li key={index} className={`flex flex-col gap-1.5 rounded-lg bg-white/70 px-2.5 py-2 ${qAcked ? 'opacity-55' : ''}`}>
+                <span className={qAcked ? 'line-through' : ''}>• {question}</span>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {onToggleQueueFix && !qAcked && (
+                    <button
+                      type="button"
+                      onClick={() => onToggleQueueFix({ id: qid, label: `待核实${index + 1}`, instruction: conservativeInstruction })}
+                      className={`rounded border px-2 py-0.5 text-[11px] font-semibold transition ${
+                        qQueued
+                          ? 'border-indigo-500 bg-indigo-600 text-white'
+                          : 'border-indigo-300 bg-white text-indigo-700 hover:bg-indigo-50'
+                      }`}
+                    >
+                      {qQueued ? '✓ 已加入待修改' : '按演绎保守改写'}
+                    </button>
+                  )}
+                  {onToggleAck && (
+                    <button
+                      type="button"
+                      onClick={() => onToggleAck(qid)}
+                      className={`rounded border px-2 py-0.5 text-[11px] font-medium ${
+                        qAcked
+                          ? 'border-emerald-300 bg-emerald-50 text-emerald-800'
+                          : 'border-amber-300 bg-white text-amber-900 hover:bg-amber-50'
+                      }`}
+                    >
+                      {qAcked ? '✓ 已核实' : '标为已核实'}
+                    </button>
+                  )}
+                </div>
               </li>
             );
           })}
@@ -303,12 +363,25 @@ export default function BookRecreationPanel({
   const [episodeIndex, setEpisodeIndex] = useState(0);
   const [showMoreModes, setShowMoreModes] = useState(false);
   const [ackedFindings, setAckedFindings] = useState({});
+  const [pendingFixes, setPendingFixes] = useState([]);
 
   useEffect(() => {
     setAckedFindings({});
+    setPendingFixes([]);
   }, [taskId]);
 
   const toggleFindingAck = (key) => setAckedFindings((prev) => ({ ...prev, [key]: !prev[key] }));
+  const toggleQueueFix = (item) => {
+    setPendingFixes((prev) => (
+      prev.some((x) => x.id === item.id) ? prev.filter((x) => x.id !== item.id) : [...prev, item]
+    ));
+  };
+  const applyPendingFixes = async () => {
+    if (!pendingFixes.length || off) return;
+    const combined = pendingFixes.map((x, idx) => `${idx + 1}. ${x.instruction}`).join('；');
+    setPendingFixes([]);
+    await run('auto', true, null, combined.slice(0, 1180));
+  };
   const [publishData, setPublishData] = useState({
     views: '', three_second_retention: '', completion_rate: '',
     product_clicks: '', orders: '', violation_feedback: '',
@@ -767,7 +840,7 @@ export default function BookRecreationPanel({
             </section>
           )}
 
-          <div className={`rounded-xl border p-3.5 space-y-2 ${trafficLight.tone}`}>
+          <div className={`rounded-xl border p-3.5 space-y-2.5 ${trafficLight.tone}`}>
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-2 text-xs font-semibold">
                 <span className={`inline-block h-2.5 w-2.5 rounded-full ${trafficLight.dot}`} />
@@ -781,86 +854,104 @@ export default function BookRecreationPanel({
                 {metrics.longCount > 0 && <span className="font-semibold text-amber-800">{metrics.longCount} 段偏长</span>}
               </div>
             </div>
-            {draftReview && (
-              <ReviewDetails
-                review={draftReview}
-                acked={ackedFindings}
-                onToggleAck={toggleFindingAck}
-                disabled={off}
-                onFixFinding={(instruction) => run('auto', true, null, String(instruction || '').slice(0, 180))}
-              />
+            {pendingFixes.length > 0 && (
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-indigo-300 bg-indigo-50 px-2.5 py-2 text-xs">
+                <span className="font-semibold text-indigo-900">
+                  待修改队列：已选 {pendingFixes.length} 项
+                </span>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setPendingFixes([])}
+                    className="rounded border border-slate-300 bg-white px-2 py-1 text-[11px] text-slate-600 hover:bg-slate-50"
+                  >
+                    清空
+                  </button>
+                  <button
+                    type="button"
+                    disabled={off}
+                    onClick={applyPendingFixes}
+                    className="wb-btn-primary py-1 px-2.5 text-[11px]"
+                  >
+                    一键批量修改这 {pendingFixes.length} 项
+                  </button>
+                </div>
+              </div>
             )}
+            <div className="max-h-[380px] overflow-y-auto pr-1">
+              {draftReview && (
+                <ReviewDetails
+                  review={draftReview}
+                  pendingFixes={pendingFixes}
+                  onToggleQueueFix={toggleQueueFix}
+                  acked={ackedFindings}
+                  onToggleAck={toggleFindingAck}
+                />
+              )}
+            </div>
             {Boolean(draft?.voice_notes?.length) && (
               <p className="text-[11px] text-slate-700 pt-1 border-t border-slate-200/70">
                 配音易错读：{draft.voice_notes.join('、')}
               </p>
             )}
           </div>
-
-          {outcome && !outcome.product_complete && (
-            <div className="rounded-xl border border-amber-200 bg-amber-50/70 p-3.5 space-y-2.5">
-              <div className="space-y-1">
-                <h4 className="text-xs font-semibold text-amber-950">当前已保留纯内容收尾（书名/卖点/购买入口未填全）</h4>
-                {outcome.product_placeholder && (
-                  <p className="rounded-lg bg-white/80 px-2.5 py-1.5 text-[11px] text-slate-700">
-                    建议承接模板：{outcome.product_placeholder}
-                  </p>
-                )}
-              </div>
-              <div className="grid gap-2">
-                <input
-                  className="wb-input min-h-[36px] text-xs"
-                  placeholder="书名"
-                  value={project.book_name || ''}
-                  onChange={(e) => editProject({ book_name: e.target.value })}
-                />
-                <input
-                  className="wb-input min-h-[36px] text-xs"
-                  placeholder="核心卖点"
-                  value={brief.selling_points || ''}
-                  onChange={(e) => updateBrief({ selling_points: e.target.value })}
-                />
-                <div className="space-y-1.5">
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <span className="text-[11px] font-semibold text-slate-700">购买入口：</span>
-                    {PURCHASE_ENTRY_PRESETS.map((preset) => (
-                      <button
-                        key={preset}
-                        type="button"
-                        disabled={off}
-                        onClick={() => updateBrief({ purchase_entry: preset })}
-                        className={`rounded-md border px-2 py-0.5 text-[11px] font-semibold transition ${
-                          brief.purchase_entry === preset
-                            ? 'border-indigo-500 bg-indigo-50 text-indigo-800'
-                            : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-50'
-                        }`}
-                      >
-                        {preset}
-                      </button>
-                    ))}
-                  </div>
-                  <input
-                    className="wb-input min-h-[34px] text-xs"
-                    placeholder="或自定义入口（如：橱窗 / 左下角购买链接）"
-                    value={brief.purchase_entry || ''}
-                    onChange={(e) => updateBrief({ purchase_entry: e.target.value })}
-                  />
-                </div>
-              </div>
-              <div className="flex justify-end">
-                <button
-                  type="button"
-                  disabled={off}
-                  onClick={() => run('auto', true)}
-                  className="wb-btn-secondary min-h-[36px] text-xs"
-                >
-                  保存资料并补齐带货收尾
-                </button>
-              </div>
-            </div>
-          )}
         </div>
       </div>
+
+      {/* Full-width compact Product Bridge Bar (moved out of narrow right col) */}
+      {outcome && !outcome.product_complete && (
+        <div className="rounded-xl border border-amber-200 bg-amber-50/70 px-3.5 py-2.5 space-y-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h4 className="text-xs font-semibold text-amber-950">当前已保留纯内容收尾（补充书名/卖点/购买入口可自动加上带货承接）</h4>
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="text-[11px] font-semibold text-slate-700">快捷入口：</span>
+              {PURCHASE_ENTRY_PRESETS.map((preset) => (
+                <button
+                  key={preset}
+                  type="button"
+                  disabled={off}
+                  onClick={() => updateBrief({ purchase_entry: preset })}
+                  className={`rounded-md border px-2 py-0.5 text-[11px] font-semibold transition ${
+                    brief.purchase_entry === preset
+                      ? 'border-indigo-500 bg-indigo-50 text-indigo-800'
+                      : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-50'
+                  }`}
+                >
+                  {preset}
+                </button>
+              ))}
+            </div>
+          </div>
+          <div className="grid gap-2 sm:grid-cols-4 items-center">
+            <input
+              className="wb-input min-h-[34px] text-xs"
+              placeholder="书名"
+              value={project.book_name || ''}
+              onChange={(e) => editProject({ book_name: e.target.value })}
+            />
+            <input
+              className="wb-input min-h-[34px] text-xs"
+              placeholder="核心卖点（留空自动从原文提炼）"
+              value={brief.selling_points || ''}
+              onChange={(e) => updateBrief({ selling_points: e.target.value })}
+            />
+            <input
+              className="wb-input min-h-[34px] text-xs"
+              placeholder="购买入口（如：橱窗 / 左下角购买链接）"
+              value={brief.purchase_entry || ''}
+              onChange={(e) => updateBrief({ purchase_entry: e.target.value })}
+            />
+            <button
+              type="button"
+              disabled={off}
+              onClick={() => run('auto', true)}
+              className="wb-btn-secondary min-h-[34px] text-xs"
+            >
+              保存资料并补齐带货收尾
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Action Footer */}
       <div className="flex flex-wrap items-center gap-2 pt-1">
@@ -944,16 +1035,37 @@ export default function BookRecreationPanel({
                 <option key={opt.value} value={opt.value}>{opt.label}</option>
               ))}
             </select>
-            <input
-              aria-label="目标篇幅"
-              className="wb-input h-[30px] w-20 sm:w-24 py-0.5 px-2 text-xs"
-              disabled={off}
-              maxLength={120}
-              placeholder="篇幅/时长"
-              title="目标篇幅或时长，例如：10分钟、1500字"
-              value={brief.target || ''}
-              onChange={(e) => updateBrief({ target: e.target.value })}
-            />
+            {(() => {
+              const { base, tol } = parseTargetDuration(brief.target);
+              return (
+                <>
+                  <select
+                    aria-label="目标时长"
+                    className="wb-select h-[30px] w-24 py-0.5 px-2 text-xs"
+                    disabled={off}
+                    value={base}
+                    onChange={(e) => updateBrief({ target: formatTargetDuration(e.target.value, tol) })}
+                  >
+                    {DURATION_OPTIONS.map(([val, label]) => (
+                      <option key={val || 'none'} value={val}>{label}</option>
+                    ))}
+                  </select>
+                  {base && (
+                    <select
+                      aria-label="时长浮动范围"
+                      className="wb-select h-[30px] w-24 py-0.5 px-1.5 text-xs"
+                      disabled={off}
+                      value={tol}
+                      onChange={(e) => updateBrief({ target: formatTargetDuration(base, e.target.value) })}
+                    >
+                      {TOLERANCE_OPTIONS.map(([val, label]) => (
+                        <option key={val} value={val}>{label}</option>
+                      ))}
+                    </select>
+                  )}
+                </>
+              );
+            })()}
             <select
               aria-label="文案模型"
               className="wb-select h-[30px] w-36 sm:w-44 py-0.5 px-2 text-xs"
