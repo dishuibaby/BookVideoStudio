@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api } from '../api';
+import { useAutoSavePreference } from '../autoSave';
 import BookRecreationPanel from '../components/BookRecreationPanel';
 import CopyVersionPicker, { versionLabel } from '../components/CopyVersionPicker';
 import { copyWorkbenchText } from '../components/UiKit';
@@ -125,6 +126,22 @@ export default function CopyLibraryPage({
     saveDocument,
     refreshDocument,
   } = useCopyDocument(current?.project || null, updatedProject, notify);
+
+  const [autoSave, setAutoSave] = useAutoSavePreference();
+  const [autoSaving, setAutoSaving] = useState(false);
+
+  useEffect(() => {
+    if (!autoSave || !docDirty || actionBusy || editingVersion || !doc?.id) return undefined;
+    const timer = window.setTimeout(async () => {
+      setAutoSaving(true);
+      try {
+        await saveDocument(null, true);
+      } finally {
+        setAutoSaving(false);
+      }
+    }, 1200);
+    return () => window.clearTimeout(timer);
+  }, [autoSave, docDirty, actionBusy, editingVersion, doc?.id, doc?.updated, saveDocument]);
 
   const versionEditingDirty = Boolean(
     editingVersion
@@ -414,7 +431,40 @@ export default function CopyLibraryPage({
             </span>
           )}
         </div>
-        <div className="flex flex-wrap gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <label className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-medium cursor-pointer transition ${
+            autoSave ? 'border-emerald-200 bg-emerald-50 text-emerald-800' : 'border-slate-200 bg-slate-50 text-slate-600'
+          }`}>
+            <input
+              type="checkbox"
+              checked={autoSave}
+              onChange={(e) => setAutoSave(e.target.checked)}
+              className="rounded border-slate-300 text-emerald-600"
+            />
+            <span>自动保存</span>
+          </label>
+          {doc && (
+            <span className="text-[11px] text-slate-500">
+              {autoSaving ? '保存中…' : docDirty ? '未保存' : '已保存'}
+            </span>
+          )}
+          {doc && (!autoSave || docDirty) && (
+            <button
+              type="button"
+              disabled={actionBusy || autoSaving}
+              className="wb-btn-secondary py-1 px-2.5 text-xs"
+              onClick={async () => {
+                setAutoSaving(true);
+                try {
+                  if (await saveDocument(null, true)) notify?.('文案已保存', 'success');
+                } finally {
+                  setAutoSaving(false);
+                }
+              }}
+            >
+              保存文案
+            </button>
+          )}
           {location.returnProjectId && (
             <button
               type="button"

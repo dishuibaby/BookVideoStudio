@@ -35,6 +35,7 @@ import {
   Download,
 } from 'lucide-react';
 import { api, pollTask, mediaUrl } from '../api';
+import { useAutoSavePreference } from '../autoSave';
 import { getProjectPathValue, rebaseProjectEdit, resolveProjectEdit, saveProjectOnce, updateProjectLocal } from '../projectMerge';
 import { jianyingOptions } from '../jianyingOptions';
 import {
@@ -369,10 +370,20 @@ export default function StudioPage({
     if (project) receiveProject(project);
   }, [project]);
 
+  const [autoSave, setAutoSave] = useAutoSavePreference();
+
   useEffect(() => {
     onDirtyChange?.(Boolean(localProj && localProj !== savedProject));
     return () => onDirtyChange?.(false);
   }, [localProj, savedProject, onDirtyChange]);
+
+  useEffect(() => {
+    if (!autoSave || !localProj || localProj === savedProject || saving) return undefined;
+    const timer = window.setTimeout(() => {
+      saveProject(null, true);
+    }, 1200);
+    return () => window.clearTimeout(timer);
+  }, [autoSave, localProj, savedProject, saving]);
 
   useEffect(() => {
     if (!selectedTplId && commentTemplates.length) {
@@ -2127,6 +2138,20 @@ export default function StudioPage({
           })}
         </div>
 
+        <label className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-medium cursor-pointer transition ${
+          autoSave ? 'border-emerald-200 bg-emerald-50 text-emerald-800' : 'border-slate-200 bg-slate-50 text-slate-600'
+        }`}>
+          <input
+            type="checkbox"
+            checked={autoSave}
+            onChange={(e) => setAutoSave(e.target.checked)}
+            className="rounded border-slate-300 text-emerald-600"
+          />
+          <span>自动保存</span>
+        </label>
+        <span className="text-[11px] text-slate-500">
+          {saving ? '保存中…' : localProj !== savedProject ? '未保存' : '已保存'}
+        </span>
         <button type="button" disabled={saving} onClick={() => saveProject()} className="wb-btn-secondary py-1.5 text-xs">
           {saving ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Save className="h-3.5 w-3.5" />}
           保存项目
