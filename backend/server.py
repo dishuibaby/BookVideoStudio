@@ -4598,6 +4598,12 @@ async def api_cover_extract(pid: str, payload: dict[str, Any] = Body(default_fac
         if style.key != "monochrome_gold":
             proj_style = project_style(proj, prompts, store)
             visual_style = f"{proj_style.get('name', '默认')}（{proj_style.get('positivePrompt', '')[:120]}）"
+        scene_rule = (
+            "画面描述用80～140字说明主体、场景、动作表情、道具、构图与光影，贴合正文和画风；"
+            "严禁出现任何具体人名/化名、精确年龄数字、具体省市/单位地名或书名（如禁止写“大勇”“陆玉珍”“57岁”“黑龙江农场”），"
+            "必须全部转化为生图模型可直接绘制的视觉特征（如“五十多岁、头发微霜、身穿深色旧棉袄的母亲”“皮肤黝黑、穿旧工装的中年男子”“北方老式农家土墙木桌屋内”）；"
+            "画面描述里不写标题、播放按钮、博主名或水印。\n"
+        )
         if visual_only:
             subtitle_hint = f"\n已有副标题（保持原样，不需重提）：{existing_subtitle}" if existing_subtitle else ""
             sys_prompt = (
@@ -4605,8 +4611,7 @@ async def api_cover_extract(pid: str, payload: dict[str, Any] = Body(default_fac
                 f"已有主标题（保持原样，仅供参考）：{fixed_title}{subtitle_hint}\n"
                 f"封面画风：{visual_style}\n"
                 f"参考排版风格：{style.name}（{style.description}）\n"
-                "画面描述用80～140字说明主体、场景、构图与光影，贴合正文和画风，"
-                "画面描述里不写标题、播放按钮、博主名或水印。\n"
+                f"{scene_rule}"
                 '只返回 JSON 对象 {"scene":"画面内容"}。'
             )
             update("正在根据全文文案提取封面画面内容…", stage=0, percent=30, phase="cover_extract")
@@ -4616,8 +4621,7 @@ async def api_cover_extract(pid: str, payload: dict[str, Any] = Body(default_fac
                 f"已有主标题（保持原样，仅供参考）：{fixed_title}\n"
                 f"封面画风：{visual_style}\n"
                 f"参考排版风格：{style.name}（{style.description}）\n"
-                "副标题用10～18字补充主标题，依据原文。画面描述用80～140字说明主体、场景、构图与光影，"
-                "贴合正文和画风，画面描述里不写标题、播放按钮、博主名或水印。\n"
+                f"副标题用10～18字补充主标题，依据原文。{scene_rule}"
                 '只返回 JSON 对象 {"subtitle":"副标题","scene":"画面内容"}。'
             )
             update("正在根据全文文案提取封面方案…", stage=0, percent=30, phase="cover_extract")
