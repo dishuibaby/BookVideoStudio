@@ -58,6 +58,7 @@ from app.providers import (  # noqa: E402
     retired_profile_reason,
 )
 from project_validation import decode_project_snapshot, parse_project_snapshot, require_valid_project
+from studio_copy_library import DOCUMENT_PREFIX, LINKS, is_copy_document
 
 logger = logging.getLogger(__name__)
 active_task = ContextVar("studio_task", default=None)
@@ -179,6 +180,8 @@ class StudioStore(Store):
         return data if isinstance(data, dict) else {}
 
     def read_settings(self, *keys: str, connection=None) -> dict[str, Any]:
+        if not keys:
+            return {}
         placeholders = ", ".join("?" for _ in keys)
         with (self.connect() if connection is None else nullcontext(connection)) as active:
             rows = active.execute(f"SELECT key,value FROM settings WHERE key IN ({placeholders})", keys)
@@ -256,13 +259,39 @@ class StudioStore(Store):
             return [dict(row) for row in rows if row["id"] is not None], page, total
 
     def project_titles(self, project_ids):
+        project_ids = tuple(project_ids)
         if not project_ids:
             return {}
         with closing(self.connect()) as connection:
             rows = connection.execute("""
                 SELECT id, title FROM projects WHERE id IN (SELECT value FROM json_each(?))
             """, (json.dumps(list(project_ids)),))
-            return {row["id"]: row["title"] or "未命名作品" for row in rows}
+            titles = {row["id"]: row["title"] or "未命名作品" for row in rows}
+            documents = self.read_settings(*(DOCUMENT_PREFIX + pid for pid in project_ids if is_copy_document(pid)),
+                                           connection=connection)
+            titles.update({key.removeprefix(DOCUMENT_PREFIX): value.get("title") or "未命名文案"
+                           for key, value in documents.items()})
+            return titles
+
+    def copy_documents(self):
+        with closing(self.connect()) as connection:
+            return [json.loads(row["value"]) for row in connection.execute(
+                "SELECT value FROM settings WHERE key GLOB ? ORDER BY json_extract(value, '$.updated') DESC",
+                (DOCUMENT_PREFIX + "copy-*",),
+            )]
+
+    def projects_linked_to_copy(self, document_id):
+        with closing(self.connect()) as connection:
+            rows = connection.execute("""
+                SELECT p.id, p.title, s.value AS relation
+                FROM settings AS s JOIN projects AS p ON s.key = ? || p.id
+                WHERE s.key GLOB ? AND EXISTS (
+                    SELECT 1 FROM json_each(s.value, '$.documents') WHERE value = ?
+                )
+                ORDER BY p.updated DESC
+            """, (LINKS + ":", LINKS + ":*", document_id)).fetchall()
+            return [{"id": row["id"], "title": row["title"], "active": json.loads(row["relation"]).get("active")}
+                    for row in rows]
 
     def recent_attempts(self, cutoff: str, *, limit: int) -> list[dict[str, Any]]:
         with self.connect() as connection:
@@ -434,7 +463,11 @@ class StudioStore(Store):
 
     def load(self, pid, *, track_changes=True):
         with self.connect() as connection:
-            row = connection.execute("SELECT updated,data FROM projects WHERE id=?", (pid,)).fetchone()
+            if is_copy_document(pid):
+                row = connection.execute("SELECT json_extract(value, '$.updated') AS updated, value AS data "
+                                         "FROM settings WHERE key=?", (DOCUMENT_PREFIX + pid,)).fetchone()
+            else:
+                row = connection.execute("SELECT updated,data FROM projects WHERE id=?", (pid,)).fetchone()
         if not row:
             raise ValueError("项目不存在")
         project = decode_project_snapshot(parse_project_snapshot(row["data"]), pid, copy_nested=track_changes)
@@ -469,13 +502,20 @@ class StudioStore(Store):
 
     def save(self, project, *, preserve_conflict=True, staged_copy: Path | None = None):
         require_valid_project(project)
+        document = is_copy_document(project.id)
+        if document and (project.shots or project.exports or staged_copy is not None):
+            raise ValueError("文案创作资料不能保存分镜或剪辑草稿")
         remember_material_inputs(project)
         prior = getattr(project, "_stored_update", None)
         previous = getattr(project, "_stored_snapshot", {})
         settings = getattr(project, "_pending_studio_settings", {})
         with self.connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
-            row = connection.execute("SELECT updated FROM projects WHERE id=?", (project.id,)).fetchone()
+            if document:
+                row = connection.execute("SELECT json_extract(value, '$.updated') AS updated FROM settings WHERE key=?",
+                                         (DOCUMENT_PREFIX + project.id,)).fetchone()
+            else:
+                row = connection.execute("SELECT updated FROM projects WHERE id=?", (project.id,)).fetchone()
             if (row["updated"] if row else None) != prior:
                 if preserve_conflict:
                     preserve_task_candidate(project)
@@ -483,10 +523,13 @@ class StudioStore(Store):
             stamp = now()
             project.updated = stamp
             data = project.snapshot()
-            connection.execute(
-                "INSERT OR REPLACE INTO projects(id,title,updated,data) VALUES(?,?,?,?)",
-                (project.id, project.title, stamp, json.dumps(data, ensure_ascii=False)),
-            )
+            if document:
+                self.write_settings({DOCUMENT_PREFIX + project.id: data}, connection=connection)
+            else:
+                connection.execute(
+                    "INSERT OR REPLACE INTO projects(id,title,updated,data) VALUES(?,?,?,?)",
+                    (project.id, project.title, stamp, json.dumps(data, ensure_ascii=False)),
+                )
             if hasattr(project, "_pending_llm_model"):
                 connection.execute(
                     "INSERT OR REPLACE INTO settings(key,value) VALUES(?,?)",
@@ -505,6 +548,8 @@ class StudioStore(Store):
         project._stored_update = stamp
         project._stored_snapshot = data
         project._pending_studio_settings = {}
+        if document:
+            return
         self._publish_project_mirror(project.id)
         archive_changed = "studio_archive_root" in settings
         if (self.on_materials_saved and project.shots and all(shot.image and shot.audio for shot in project.shots)

@@ -48,6 +48,8 @@ import {
   AlignConfirmModal,
 } from '../components/UiKit';
 import ShotSubtitlePanel from '../components/ShotSubtitlePanel';
+import BookRecreationPanel from '../components/BookRecreationPanel';
+import ProjectCopyPanel from '../components/ProjectCopyPanel';
 import DraftReviewModal from '../components/DraftReviewModal';
 
 import {
@@ -201,6 +203,16 @@ function formatConflictValue(value) {
 
 export default function StudioPage({
   project,
+  copyWorkspace = false,
+  onReturnDraft,
+  onOpenVersions,
+  displayedVersion,
+  onShowCandidate,
+  returnedCopy,
+  onDismissReturnedCopy,
+  initialStep = 1,
+  onSendCopy,
+  onOpenCopyLibrary,
   onProjectUpdated,
   onProjectQueued,
   onDirtyChange,
@@ -215,7 +227,7 @@ export default function StudioPage({
   onReloadConfig,
   notify,
 }) {
-  const [step, setStep] = useState(1);
+  const [step, setStep] = useState(copyWorkspace ? 2 : initialStep);
   const [sharedTracks, setSharedTracks] = useState([]);
   const [musicSearch, setMusicSearch] = useState('');
   useEffect(() => {
@@ -2072,10 +2084,17 @@ export default function StudioPage({
   const intake = localProj.intake || {};
   const latestExport = localProj.latest_export;
 
+  if (copyWorkspace) {
+    return <BookRecreationPanel project={localProj} updateProject={updateField} llmModels={llmModels}
+      saveProject={saveProject} refreshProject={refreshProject} notify={notify} disabled={copyLoading}
+      onAdopted={() => setCopyCandidate(null)} onReturnDraft={onReturnDraft} onOpenVersions={onOpenVersions}
+      displayedVersion={displayedVersion} onShowCandidate={onShowCandidate} />;
+  }
+
   return (
     <div className={`mx-auto space-y-4 ${step === 3 ? 'flex h-full flex-col [&>*]:shrink-0' : 'max-w-[1440px]'}`}>
       {/* Top Workflow Bar */}
-      <div className="wb-card sticky top-0 z-30 flex flex-wrap items-center justify-between gap-3 bg-white px-4 py-3">
+      {!copyWorkspace && <div className="wb-card sticky top-0 z-30 flex flex-wrap items-center justify-between gap-3 bg-white px-4 py-3">
         <div className="flex items-center gap-3 min-w-0">
           <span className="truncate text-sm font-bold text-slate-800 max-w-[220px]">
             {localProj.name || '未命名项目'}
@@ -2111,9 +2130,9 @@ export default function StudioPage({
         </button>
         <ProjectQueueEntry projectId={localProj.id} save={() => saveProject(null, true)}
           notify={notify} onQueued={onProjectQueued} />
-      </div>
+      </div>}
 
-      {step !== 3 ? (
+      {!copyWorkspace && step !== 3 ? (
         <section aria-label="项目进度概览" className="grid grid-cols-2 gap-2 lg:grid-cols-4">
           {statusSlots.map((slot) => {
             const active = Boolean(slot.task);
@@ -2992,7 +3011,37 @@ export default function StudioPage({
       {/* ================================================================= */}
       {step === 2 ? (
         <div className="space-y-4">
-          <div className="wb-card p-4 space-y-3">
+          <ProjectCopyPanel project={localProj} savedProject={savedProject} saveProject={saveProject}
+            onSend={onSendCopy} onOpenLibrary={onOpenCopyLibrary} notify={notify}
+            returnedCopy={returnedCopy} onDismissReturnedCopy={onDismissReturnedCopy}
+            onAdopted={(fresh) => {
+              receiveProject(fresh);
+              onProjectUpdated?.(fresh);
+              if (fresh?.rewrite_report?.mode === 'book_recreation') setSplitMode('natural');
+            }} />
+          <section aria-label="工作稿与工具" className="wb-card p-4 space-y-3">
+            <h2 className="text-sm font-bold text-slate-800">工作稿与工具</h2>
+            <div className="flex flex-wrap items-end gap-2">
+              <label className="block flex-1 min-w-36 text-xs font-semibold text-slate-700">
+                文案名称
+                <input className="wb-input mt-1 w-full py-1.5 text-xs" maxLength={80}
+                  value={localProj.title || ''} onChange={(event) => updateField({ title: event.target.value })} />
+              </label>
+              <label className="block flex-1 min-w-28 text-xs font-semibold text-slate-700">
+                书名
+                <input className="wb-input mt-1 w-full py-1.5 text-xs" value={localProj.book_name || ''}
+                  onChange={(event) => updateField({ book_name: event.target.value })} />
+              </label>
+              <label className="block text-xs font-semibold text-slate-700">
+                文案模型
+                <select className="wb-select mt-1 block py-1.5 text-xs" value={localProj.llm_models?.copy || ''}
+                  onChange={(event) => updateField({ llm_models: { ...localProj.llm_models, copy: event.target.value } })}>
+                  <option value="">跟随工作台默认</option>
+                  {llmModels.map((model) => <option key={model.value} value={model.value}>{model.label}</option>)}
+                </select>
+              </label>
+              <button type="button" disabled={saving} onClick={() => saveProject()} className="wb-btn-secondary py-1.5 text-xs">保存工作稿</button>
+            </div>
             <div className="flex flex-wrap items-center gap-2">
               <span className="text-xs font-bold text-slate-600">内容赛道：</span>
               <SegGroup
@@ -3099,33 +3148,9 @@ export default function StudioPage({
                 </button>
               </div>
 
-              <div className="flex flex-wrap items-center gap-2">
-                <button
-                  type="button"
-                  onClick={async () => {
-                    await copyText(localProj.draft_text || localProj.source_text || '', '二创文案已复制');
-                    await saveProject(null, true);
-                    setStep(3);
-                  }}
-                  className="wb-btn-next py-1.5 text-xs"
-                >
-                  <Copy className="h-3.5 w-3.5" />
-                  复制二创文案并进入分镜 →
-                </button>
-                <button
-                  type="button"
-                  onClick={async () => {
-                    await saveProject(null, true);
-                    setStep(3);
-                  }}
-                  className="wb-btn-next py-1.5 text-xs"
-                >
-                  下一步：分镜 →
-                </button>
-              </div>
             </div>
 
-            {/* copyCheckReport is now surfaced inside the top copy status card */}
+            {copyCheckReport && <p role="status" className="text-xs text-slate-600">{copyCheckReport}</p>}
             {copyCandidate ? (
               <section
                 className="rounded-xl border border-indigo-200 bg-[#F8FAFF] p-3.5 space-y-3 text-xs"
@@ -3174,24 +3199,7 @@ export default function StudioPage({
             <div className="space-y-2 rounded-xl border border-[#E5E9F2] bg-[#F8FAFC] px-3 py-2.5 text-xs">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex flex-wrap items-center gap-2.5">
-                  <span className="font-semibold text-slate-700">人工稿件确认：</span>
-                  <label className="inline-flex items-center gap-1.5 text-slate-600">
-                    <span>查重相似度（%）</span>
-                    <input
-                      type="number"
-                      min="0"
-                      max="100"
-                      step="0.01"
-                      placeholder="手动填写"
-                      className="wb-input w-24 py-1 text-xs font-mono"
-                      value={similarity}
-                      onChange={(e) => setSimilarity(e.target.value)}
-                    />
-                  </label>
-                  <button type="button" className="wb-btn-secondary py-1 px-2.5 text-xs" onClick={confirmCopy}>
-                    <CheckCircle2 className="h-3.5 w-3.5 text-[#0D9488]" />
-                    确认当前口播稿
-                  </button>
+                  <span className="font-semibold text-slate-700">文PP查重</span>
                   <button
                     type="button"
                     onClick={() => setShowFlaggedInput((v) => !v)}
@@ -3208,7 +3216,7 @@ export default function StudioPage({
                     title="可选：通过 Ego Lite 自动打开文PP检测"
                   >
                     {wenppLoading ? <Loader2 className="h-3 w-3 animate-spin" /> : <RefreshCw className="h-3 w-3" />}
-                    Ego Lite 自动检测
+                    文PP自动检测
                   </button>
                 </div>
                 <div className="flex flex-wrap items-center gap-2">
@@ -3239,17 +3247,6 @@ export default function StudioPage({
                       </span>
                     );
                   })()}
-                  {localProj.copy_review?.confirmed && localProj.draft_text === savedProject?.draft_text ? (
-                    <span className="inline-flex items-center gap-1 rounded-full border border-emerald-200 bg-emerald-50 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-700">
-                      <Check className="h-3 w-3" />
-                      已确认可分镜
-                      {localProj.copy_review.similarity == null ? '' : ` · 相似度 ${localProj.copy_review.similarity}%`}
-                    </span>
-                  ) : (
-                    <span className="inline-flex items-center gap-1 rounded-full border border-amber-200 bg-amber-50 px-2.5 py-0.5 text-[11px] font-medium text-amber-800">
-                      {localProj.copy_review?.confirmed ? '工作稿已改动，重新拆镜前需再次确认' : '首次拆镜前请先确认口播稿'}
-                    </span>
-                  )}
                 </div>
               </div>
 
@@ -3297,7 +3294,24 @@ export default function StudioPage({
                 </div>
               ) : null}
             </div>
-          </div>
+          </section>
+            <div className="wb-card flex flex-wrap items-center gap-3 p-3 text-xs">
+              <label className="flex items-center gap-1 text-slate-600">
+                相似度（%）
+                <input type="number" min="0" max="100" step="0.01" className="wb-input w-20 py-1 text-xs"
+                  value={similarity} onChange={(e) => setSimilarity(e.target.value)} />
+              </label>
+              <button type="button" className="wb-btn-secondary py-1.5 text-xs" onClick={confirmCopy}>
+                <CheckCircle2 className="h-3.5 w-3.5 text-[#0D9488]" />确认当前口播稿
+              </button>
+              <span className="text-slate-600">{localProj.copy_review?.confirmed && localProj.draft_text === savedProject?.draft_text
+                ? '口播稿已确认' : '待确认口播稿'}</span>
+              {activeWenpp?.status === 'completed' && <span className="text-slate-600">{wenppStale
+                ? '文PP结果已过期' : '文PP相似度 ' + activeWenpp.similarity + '%'}</span>}
+              <button type="button" className="wb-btn-next ml-auto py-1.5 text-xs" onClick={async () => {
+                if (await saveProject(null, true)) setStep(3);
+              }}>下一步：分镜</button>
+            </div>
 
           {/* 1:1 Equal Width Dual Columns (Maximized viewport height) */}
           <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
@@ -3348,7 +3362,7 @@ export default function StudioPage({
               <textarea
                 value={localProj.draft_text || ''}
                 onChange={(e) => updateField({ draft_text: e.target.value })}
-                placeholder="点击上方「AI 改写」生成二创口播稿，或点击「沿用原文到右侧」直接精修..."
+                placeholder="从文案库选稿，或在这里精修项目稿…"
                 className="wb-input flex-1 h-full resize-none leading-relaxed"
               />
             </div>

@@ -67,6 +67,7 @@ from core_bridge import (
 import hashlib
 import studio_copy_pipeline as copy_pipeline
 import studio_book_recreation as book_recreation
+import studio_copy_library as copy_library
 import studio_wenpp
 
 from fastapi import Body, FastAPI, File, Form, HTTPException, Query, Request, UploadFile
@@ -293,7 +294,14 @@ async def protect_local_api(request: Request, call_next):
     path = request.url.path
     if path.startswith("/api/") and path not in {"/api/health", "/api/session"} and not _has_local_session(request):
         return JSONResponse({"detail": "请先建立本机工作台会话"}, status_code=401)
-    match = re.fullmatch(r"/api/projects/([a-f0-9]{32})(/.*)?", path)
+    match = re.fullmatch(r"/api/projects/((?:copy-)?[a-f0-9]{32})(/.*)?", path)
+    if match and copy_library.is_copy_document(match[1]):
+        suffix = match[2] or ""
+        allowed = (not suffix and request.method in {"GET", "PUT"}) or (
+            suffix.startswith("/copy/") and request.method in {"GET", "POST"}
+        )
+        if not allowed:
+            return JSONResponse({"detail": "这是文案创作资料，请从文案库打开"}, status_code=404)
     if not match or request.method not in {"POST", "PUT", "PATCH", "DELETE"}:
         return await call_next(request)
     pid, rest = match.groups()
@@ -1523,6 +1531,222 @@ def api_create_project(payload: dict[str, Any] = Body(default_factory=dict)) -> 
 def api_get_project(pid: str) -> dict[str, Any]:
     p = _load_project_or_404(pid, track_changes=False)
     return {"project": _project_payload(p)}
+
+
+def _copy_document_or_404(document_id):
+    if not copy_library.is_copy_document(document_id):
+        raise HTTPException(status_code=404, detail="文案不存在")
+    return _load_project_or_404(document_id)
+
+
+def _production_project_or_404(project_id):
+    if copy_library.is_copy_document(project_id):
+        raise HTTPException(status_code=404, detail="请选择制作项目")
+    return _load_project_or_404(project_id)
+
+
+def _copy_versions(document_id):
+    return store.setting(f"{copy_library.VERSIONS}:{document_id}", [])
+
+
+def _copy_relation(project_id):
+    return copy_library.linked_state(store.setting(f"{copy_library.LINKS}:{project_id}", {}))
+
+
+def _copy_version_or_404(document_id, version_id):
+    for entry in _copy_versions(document_id):
+        if entry["id"] == version_id:
+            return entry
+    raise HTTPException(status_code=404, detail="文案版本不存在")
+
+
+def _require_copy_update(project, payload):
+    if payload.get("updated") != project.updated:
+        raise bridge.ProjectConflict()
+
+
+def _copy_revision(document, versions, name, *, review_project=None):
+    working = document.working_text
+    if not working.strip():
+        raise HTTPException(status_code=400, detail="请先填写要保存的工作稿")
+    reference = review_project or document
+    checked = _wenpp_state_for_project(reference)
+    evidence = {key: value for key, value in checked.items() if key not in {"stale", "evidence_url"}} if (
+        checked.get("status") == "completed" and checked.get("stale") is False
+    ) else {}
+    return {
+        "id": uid(), "number": len(versions) + 1, "name": name, "created": now(),
+        "original_text": document.original_text, "working_text": working,
+        "wenpp": evidence, "has_wenpp": bool(evidence),
+        "natural": document.rewrite_report.get("mode") == "book_recreation"
+        or reference.storyboard_mode == NATURAL_PARAGRAPH_MODE,
+    }
+
+
+@app.get("/api/copy-library")
+def api_copy_library(project_id: str = ""):
+    relation = None
+    if project_id:
+        project = _production_project_or_404(project_id)
+        relation = _copy_relation(project.id)
+        if relation["active"]:
+            relation["modified"] = relation["active"].get("snapshot_hash") != digest(
+                [project.original_text, project.working_text],
+            )
+    documents = store.copy_documents()
+    versions = store.read_settings(*(f"{copy_library.VERSIONS}:{item['id']}" for item in documents))
+    result = []
+    for item in documents:
+        revisions = versions.get(f"{copy_library.VERSIONS}:{item['id']}", [])
+        result.append({"id": item["id"], "title": item["title"], "book_name": item["book_name"],
+                       "updated": item["updated"], "version_count": len(revisions),
+                       "latest": copy_library.revision_summary(revisions[-1]) if revisions else None})
+    return {"documents": result, "relation": relation}
+
+
+@app.get("/api/copy-library/targets")
+def api_copy_library_targets():
+    return {"projects": store.projects()}
+
+
+@app.post("/api/copy-library")
+def api_create_copy_document(payload: dict[str, Any] = Body(...)):
+    title = payload.get("title")
+    if not isinstance(title, str) or not 1 <= len(title.strip()) <= 80:
+        raise HTTPException(status_code=400, detail="请填写 1～80 字的文案名称")
+    project = Project(id="copy-" + uid(), title=title.strip())
+    _apply_project_updates(project, {key: payload[key] for key in ("book_name", "original_text") if key in payload})
+    store.save(project, preserve_conflict=False)
+    return {"document_id": project.id}
+
+
+@app.get("/api/copy-library/{document_id}")
+def api_copy_document(document_id: str):
+    document = _copy_document_or_404(document_id)
+    return {"project": _project_payload(document),
+            "versions": [copy_library.revision_summary(entry) for entry in reversed(_copy_versions(document_id))],
+            "projects": store.projects_linked_to_copy(document_id)}
+
+
+@app.get("/api/copy-library/{document_id}/versions/{version_id}")
+def api_copy_document_version(document_id: str, version_id: str):
+    document = _copy_document_or_404(document_id)
+    entry = _copy_version_or_404(document.id, version_id)
+    return {key: value for key, value in entry.items() if key != "wenpp"}
+
+
+@app.post("/api/copy-library/{document_id}/versions")
+def api_save_copy_version(document_id: str, payload: dict[str, Any] = Body(...)):
+    document = _copy_document_or_404(document_id)
+    _require_copy_update(document, payload)
+    name = payload.get("name")
+    if not isinstance(name, str) or not 1 <= len(name.strip()) <= 40:
+        raise HTTPException(status_code=400, detail="请填写 1～40 字的版本名称")
+    versions = _copy_versions(document_id)
+    entry = _copy_revision(document, versions, name.strip())
+    if payload.get("reuse_latest") is True and versions and all(
+        versions[-1].get(key) == entry[key] for key in ("original_text", "working_text", "wenpp", "natural")
+    ):
+        return {"version": copy_library.revision_summary(versions[-1]), "project": _project_payload(document)}
+    document._pending_studio_settings = {copy_library.VERSIONS: [*versions, entry]}
+    store.save(document, preserve_conflict=False)
+    return {"version": copy_library.revision_summary(entry), "project": _project_payload(document)}
+
+
+def _set_copy_relation(project, relation, document_id):
+    if document_id not in relation["documents"]:
+        relation["documents"].append(document_id)
+    project._pending_studio_settings = {copy_library.LINKS: relation}
+
+
+@app.post("/api/projects/{pid}/copy-library/send")
+def api_send_copy_to_library(pid: str, payload: dict[str, Any] = Body(...)):
+    project = _production_project_or_404(pid)
+    _require_copy_update(project, payload)
+    relation = _copy_relation(pid)
+    documents = relation["documents"]
+    new_document = payload.get("new_document") is True
+    carry_current = payload.get("carry_current") is True and not new_document
+    if documents and not new_document:
+        active = relation["active"] or {}
+        if not carry_current:
+            document_id = active.get("document_id") or documents[-1]
+            _copy_document_or_404(document_id)
+            return {"document_id": document_id}
+        for document_id in dict.fromkeys((documents[-1], active.get("document_id") or documents[-1])):
+            associated = _copy_document_or_404(document_id)
+            if (associated.original_text, associated.working_text) == (project.original_text, project.working_text):
+                return {"document_id": document_id}
+        new_document = True
+    snapshot = [pid, project.original_text, project.working_text]
+    if carry_current and documents:
+        snapshot.append(documents[-1])
+    suffix = digest(snapshot)[:32] if new_document else pid
+    document_id = "copy-" + suffix
+    try:
+        store.load(document_id)
+    except ValueError:
+        document = Project(
+            id=document_id, title=project.title, book_name=project.book_name, person_name=project.person_name,
+            category=project.category, original_text=project.original_text, working_text=project.working_text,
+            rewrite_report=copy.deepcopy(project.rewrite_report),
+        )
+        document._pending_llm_model = store.project_llm_spec(pid)
+        source_settings = store.read_settings(*(key + ":" + pid for key in ("studio_book_recreation", "studio_llm_models")))
+        document._pending_studio_settings = {key.split(":", 1)[0]: value for key, value in source_settings.items()}
+        if document.working_text.strip():
+            archived = _copy_revision(document, [], "项目送审稿", review_project=project)
+            document._pending_studio_settings[copy_library.VERSIONS] = [archived]
+            if archived["wenpp"]:
+                document._pending_studio_settings["studio_wenpp_check"] = archived["wenpp"]
+        store.save(document, preserve_conflict=False)
+    _set_copy_relation(project, relation, document_id)
+    store.save(project, preserve_conflict=False)
+    return {"document_id": document_id, "project": _project_payload(project)}
+
+
+@app.post("/api/projects/{pid}/copy-library/link")
+def api_link_copy_document(pid: str, payload: dict[str, Any] = Body(...)):
+    project = _production_project_or_404(pid)
+    _require_copy_update(project, payload)
+    document = _copy_document_or_404(payload.get("document_id"))
+    relation = _copy_relation(pid)
+    if document.id not in relation["documents"]:
+        _set_copy_relation(project, relation, document.id)
+        store.save(project, preserve_conflict=False)
+    return {"project": _project_payload(project), "relation": relation}
+
+
+@app.post("/api/projects/{pid}/copy-library/adopt")
+def api_adopt_copy_version(pid: str, payload: dict[str, Any] = Body(...)):
+    project = _production_project_or_404(pid)
+    _require_copy_update(project, payload)
+    document = _copy_document_or_404(payload.get("document_id"))
+    revision = _copy_version_or_404(document.id, payload.get("version_id"))
+    relation = _copy_relation(pid)
+    source = revision["original_text"] if payload.get("include_original") is True else project.original_text
+    if payload.get("include_original") is True and not source.strip():
+        raise HTTPException(status_code=400, detail="选中的版本没有原稿")
+    working = revision["working_text"]
+    changed = (source, working) != (project.original_text, project.working_text)
+    # The saved version is the only input to adoption; never use the live library working draft.
+    relation["active"] = {"document_id": document.id, "version_id": revision["id"],
+                          "snapshot_hash": digest([source, working]), **copy_library.revision_summary(revision)}
+    _set_copy_relation(project, relation, document.id)
+    if changed:
+        project.original_text = source
+        project.working_text = working
+        project._pending_studio_settings["studio_copy_review"] = {}
+        project.rewrite_report = {"mode": "book_recreation" if revision["natural"] else "copy_library",
+                                  "document_id": document.id, "version_id": revision["id"]}
+        project.rewrite_input_hash = digest(source)
+        project.rewrite_output_hash = digest(working)
+    evidence = revision["wenpp"]
+    matching = evidence and _wenpp_state_for_project(project, evidence).get("stale") is False
+    if matching or changed:
+        project._pending_studio_settings["studio_wenpp_check"] = evidence if matching else {}
+    store.save(project, preserve_conflict=False)
+    return {"project": _project_payload(project), "relation": relation}
 
 
 @app.post("/api/projects/import-copy")

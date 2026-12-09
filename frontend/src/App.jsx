@@ -32,6 +32,7 @@ import { getTaskOutcome, isActiveTaskListStatus } from './taskStatus';
 import HomePage from './pages/HomePage';
 
 const StudioPage = lazy(() => import('./pages/StudioPage'));
+const CopyLibraryPage = lazy(() => import('./pages/CopyLibraryPage'));
 const SubtitleToolPage = lazy(() => import('./pages/SubtitleToolPage'));
 const SettingsPage = lazy(() => import('./pages/SettingsPage'));
 const ImageLabPage = lazy(() => import('./pages/ExtraPages').then((pages) => ({ default: pages.ImageLabPage })));
@@ -41,7 +42,8 @@ const RecordsPage = lazy(() => import('./pages/ExtraPages').then((pages) => ({ d
 
 const NAV_ITEMS = [
   { id: 'home', label: '首页', icon: Home },
-  { id: 'studio', label: '工作台', icon: Clapperboard },
+  { id: 'studio', label: '视频制作', icon: Clapperboard },
+  { id: 'copy', label: '图书二创', icon: Sparkles },
   { id: 'image', label: '生图', icon: ImageIcon },
   { id: 'audio', label: '配音', icon: Mic },
   { id: 'subtitle', label: '转字幕', icon: Captions },
@@ -119,6 +121,9 @@ export default function App() {
   const [projectLoadError, setProjectLoadError] = useState('');
   const [projectsChecking, setProjectsChecking] = useState(false);
   const [activeProject, setActiveProject] = useState(null);
+  const [studioStartStep, setStudioStartStep] = useState(1);
+  const [copyLocation, setCopyLocation] = useState({ documentId: '', returnProjectId: '' });
+  const [returnedCopy, setReturnedCopy] = useState(null);
   const projectNavigation = useRef(0);
   const [projectDirty, setProjectDirty] = useState(false);
 
@@ -351,24 +356,52 @@ export default function App() {
   const artStyles = useMemo(() => stylesList, [stylesList]);
   const allPromptsAndStyles = useMemo(() => [...prompts, ...stylesList], [prompts, stylesList]);
 
-  const showProject = (project, request) => {
+  const showProject = (project, request, startStep = 1, returnedVersion = null) => {
     if (request !== projectNavigation.current || !project?.id) return;
     setActiveProject((current) => {
       if (current?.id !== project.id) return project;
       return isCurrentProjectSnapshot(project, current) ? project : current;
     });
+    setStudioStartStep(startStep);
+    setReturnedCopy(returnedVersion);
     setNav('studio');
   };
 
-  const handleOpenProject = async (projectId) => {
+  const openCopyLibrary = (documentId, returnProjectId = '') => {
+    projectNavigation.current += 1;
+    setCopyLocation({ documentId, returnProjectId,
+      returnProjectTitle: activeProject?.id === returnProjectId ? activeProject.title : '' });
+    setNav('copy');
+  };
+
+  const handleOpenProject = async (projectId, startStep = 1, returnedVersion = null) => {
+    if (projectId?.startsWith('copy-')) {
+      if (mayLeaveStudio()) openCopyLibrary(projectId);
+      return;
+    }
     const request = ++projectNavigation.current;
     try {
       const res = await api.get(`/api/projects/${projectId}`);
-      showProject(res?.project || res, request);
+      showProject(res?.project || res, request, startStep, returnedVersion);
     } catch (err) {
       if (request === projectNavigation.current) notify(err.message || '打开项目失败', 'error');
     }
   };
+
+  useEffect(() => {
+    const token = new URLSearchParams(window.location.search).get('compare');
+    const match = token?.match(/^([a-f0-9]{32})\.(copy-[a-f0-9]{32})\.([a-f0-9]{32})$/);
+    if (match) handleOpenProject(match[1], 2, { documentId: match[2], versionId: match[3], title: '二创回稿' });
+  }, []);
+
+  function dismissReturnedCopy() {
+    setReturnedCopy(null);
+    const url = new URL(window.location.href);
+    if (url.searchParams.has('compare')) {
+      url.searchParams.delete('compare');
+      window.history.replaceState(window.history.state, '', url);
+    }
+  }
 
   const handleCreateProject = async () => {
     if (!mayLeaveStudio()) return;
@@ -918,8 +951,18 @@ export default function App() {
 
         {nav === 'studio' ? (
           <StudioPage
-            key={activeProject?.id || 'empty'}
+            key={(activeProject?.id || 'empty') + ':' + studioStartStep}
             project={activeProject}
+            initialStep={studioStartStep}
+            returnedCopy={returnedCopy}
+            onDismissReturnedCopy={dismissReturnedCopy}
+            onSendCopy={(documentId, updated) => {
+              if (updated) setActiveProject(updated);
+              openCopyLibrary(documentId, activeProject?.id);
+            }}
+            onOpenCopyLibrary={(documentId) => {
+              if (mayLeaveStudio()) openCopyLibrary(documentId, activeProject?.id);
+            }}
             onProjectQueued={() => {
               setQueueView('projects');
               setQueueOpen(true);
@@ -940,6 +983,12 @@ export default function App() {
             onReloadConfig={loadConfig}
             notify={notify}
           />
+        ) : null}
+
+        {nav === 'copy' ? (
+          <CopyLibraryPage location={copyLocation} canLeave={mayLeaveStudio} onDirtyChange={setProjectDirty}
+            onOpenProject={(projectId, returnedVersion) => handleOpenProject(projectId, 2, returnedVersion)} notify={notify}
+            settings={settings} llmModels={llmModels} />
         ) : null}
 
         {nav === 'image' ? (

@@ -59,7 +59,7 @@ export default function HomePage({
         <div>
           <h1 className="text-lg font-bold text-slate-800">项目总览</h1>
           <p className="text-xs text-slate-500">
-            双击项目行或点击「打开」进入工作台继续制作 · {keyword.trim() ? '找到' : '共'} {total} 个项目
+            双击项目行或点击「打开」进入视频制作 · {keyword.trim() ? '找到' : '共'} {total} 个项目
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2.5">
