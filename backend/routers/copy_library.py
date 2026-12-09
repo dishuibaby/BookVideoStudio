@@ -92,10 +92,20 @@ def create_copy_library_router(d: SimpleNamespace) -> APIRouter:
         document = d.copy_document_or_404(document_id)
         progress = store.setting(f"{copy_library.PROGRESS}:{document_id}", None) or copy_library.default_progress()
         latest_report = None
-        if progress.get("task_id"):
-            rec = tasks.get(str(progress["task_id"]))
+        for tid_key in ("task_id", "last_succeeded_task_id"):
+            tid = str(progress.get(tid_key) or "")
+            if not tid:
+                continue
+            rec = tasks.get(tid)
             if rec and rec.get("project_id") == document_id and rec.get("status") == "succeeded":
-                latest_report = (rec.get("result") or {}).get("book_recreation")
+                raw = (rec.get("result") or {}).get("book_recreation")
+                if isinstance(raw, dict):
+                    latest_report = {**raw, "task_id": tid}
+                    break
+        if latest_report is None:
+            persisted = store.setting(f"{copy_library.LATEST_REPORT}:{document_id}", None)
+            if isinstance(persisted, dict):
+                latest_report = dict(persisted)
         return {
             "project": d.project_payload(document),
             "versions": [copy_library.revision_summary(entry) for entry in reversed(d.copy_versions(document_id))],

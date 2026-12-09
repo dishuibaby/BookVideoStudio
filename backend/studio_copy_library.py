@@ -10,6 +10,7 @@ DOCUMENT_PREFIX = "studio_copy_document:"
 VERSIONS = "studio_copy_versions"
 LINKS = "studio_copy_links"
 PROGRESS = "studio_copy_progress"
+LATEST_REPORT = "studio_copy_latest_report"
 META = "studio_copy_meta"
 
 PLAIN_STATUS_LABELS = {
@@ -73,6 +74,7 @@ def default_progress() -> dict[str, Any]:
         "overall_status": "idle",
         "overall_label": PLAIN_STATUS_LABELS["idle"],
         "task_id": "",
+        "last_succeeded_task_id": "",
         "updated": "",
         "steps": {
             "1": "pending",
@@ -93,6 +95,7 @@ def materialize_progress(
     adopted: bool = False,
     updated: str = "",
     stale_from_step: int | None = None,
+    last_succeeded_task_id: str = "",
 ) -> dict[str, Any]:
     """Compute compact 6-step progress summary from a recreation report."""
     steps = {str(i): "pending" for i in range(1, 7)}
@@ -140,10 +143,12 @@ def materialize_progress(
         if overall == "ready":
             overall = "idle"
 
+    resolved_last_succeeded = task_id if (status == "succeeded" and task_id) else str(last_succeeded_task_id or "")
     return {
         "overall_status": overall,
         "overall_label": PLAIN_STATUS_LABELS.get(overall, "待开始"),
         "task_id": task_id,
+        "last_succeeded_task_id": resolved_last_succeeded,
         "updated": updated,
         "steps": steps,
     }

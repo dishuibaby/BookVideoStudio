@@ -425,11 +425,6 @@ export default function CopyLibraryPage({
       <header className="wb-card flex flex-wrap items-center justify-between gap-2 px-4 py-2">
         <div className="flex flex-wrap items-center gap-2.5 min-w-0">
           <h1 className="text-base font-bold text-slate-800">图书二创</h1>
-          {location.returnProjectTitle && (
-            <span className="rounded-full bg-slate-100 px-2.5 py-0.5 text-xs text-slate-600 truncate">
-              来源项目：{location.returnProjectTitle}
-            </span>
-          )}
         </div>
         <div className="flex flex-wrap items-center gap-2">
           <label className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-medium cursor-pointer transition ${
@@ -595,16 +590,23 @@ export default function CopyLibraryPage({
                         ))}
                       </select>
                     )}
-                    {current.projects.map((item) => (
-                      <button
-                        key={item.id}
-                        type="button"
-                        className="rounded-md border border-slate-200 bg-slate-50 px-2 py-1 text-[11px] text-slate-600 hover:bg-slate-100"
-                        onClick={() => { if (guardedCanLeave()) onOpenProject(item.id); }}
-                      >
-                        关联：{item.title} · {item.active?.document_id === selected ? versionLabel(item.active) : '尚未采用'}
-                      </button>
-                    ))}
+                    {current.projects.map((item) => {
+                      const adoptedText = item.active?.document_id === selected ? versionLabel(item.active) : '尚未采用';
+                      const label = item.title === doc.title
+                        ? `关联项目：${adoptedText}`
+                        : `关联：${item.title} · ${adoptedText}`;
+                      return (
+                        <button
+                          key={item.id}
+                          type="button"
+                          title={`点击打开项目：${item.title}`}
+                          className="rounded-md border border-slate-200 bg-slate-50 px-2 py-1 text-[11px] text-slate-600 hover:bg-slate-100"
+                          onClick={() => { if (guardedCanLeave()) onOpenProject(item.id); }}
+                        >
+                          {label}
+                        </button>
+                      );
+                    })}
                   </div>
 
                   {/* Right: Primary actions + [ 更多 ▾ ] */}

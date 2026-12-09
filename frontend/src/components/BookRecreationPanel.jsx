@@ -157,8 +157,8 @@ function computeMechanicalMetrics(text, longParagraphs = []) {
 function mapSimpleStepIndex(phase, percent) {
   if (phase === 'source_review') return 0;
   if (phase === 'analyze' || phase === 'outline') return 1;
-  if (phase === 'write_draft') return 2;
-  if (phase === 'draft_review') return 3;
+  if (phase === 'write_draft' || phase === 'write_variants' || phase === 'write_series') return 2;
+  if (phase && (phase.startsWith('draft_review') || phase === 'iterate')) return 3;
   const p = Number(percent || 0);
   if (p >= 75) return 3;
   if (p >= 45) return 2;
@@ -465,6 +465,10 @@ export default function BookRecreationPanel({
     controller.current = abort;
     setTaskId(targetTask);
     setBusy(Boolean(activeTask));
+    if (activeTask) {
+      setStage('正在恢复进行中的改写任务…');
+      setTaskProgress((prev) => (prev.percent > 0 ? prev : { phase: 'write_draft', percent: 35 }));
+    }
     pollTask(
       targetTask,
       (record) => {
@@ -490,6 +494,18 @@ export default function BookRecreationPanel({
 
     return () => abort.abort();
   }, [project.id]);
+
+  useEffect(() => {
+    if (!latestReport || busy) return;
+    setOutcome((prev) => {
+      if (!prev) return latestReport;
+      if (latestReport.task_id && prev.task_id && latestReport.task_id !== prev.task_id) return latestReport;
+      return prev;
+    });
+    if (latestReport.task_id) {
+      setTaskId((prev) => prev || latestReport.task_id);
+    }
+  }, [latestReport, busy]);
 
   useEffect(() => () => {
     controller.current?.abort();
@@ -541,8 +557,15 @@ export default function BookRecreationPanel({
   async function run(step, regenerate = false, editedDraft = null, quickTune = '') {
     setBusy(true);
     setError('');
-    setStage('正在保存资料…');
-    setTaskProgress({ phase: 'source_review', percent: 8 });
+    const isQuickTuneWithDraft = Boolean(quickTune && outcome?.draft);
+    if (isQuickTuneWithDraft) {
+      const needOutline = configStale || /换切口|重写提纲|重构提纲|调整结构|换角度|补齐带货|上下集/.test(quickTune);
+      setStage(needOutline ? '已跳过原稿检查，正在从第 2 步重构提纲…' : '已跳过前两步，正在从第 3 步改写正文…');
+      setTaskProgress({ phase: needOutline ? 'outline' : 'write_draft', percent: needOutline ? 30 : 48 });
+    } else {
+      setStage('正在保存资料并启动第 1 步检查…');
+      setTaskProgress({ phase: 'source_review', percent: 8 });
+    }
     const abort = new AbortController();
     controller.current?.abort();
     controller.current = abort;
@@ -884,9 +907,16 @@ export default function BookRecreationPanel({
             </div>
             {pendingFixes.length > 0 && (
               <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-indigo-300 bg-indigo-50 px-2.5 py-2 text-xs">
-                <span className="font-semibold text-indigo-900">
-                  待修改队列：已选 {pendingFixes.length} 项
-                </span>
+                <div className="space-y-0.5">
+                  <div className="font-semibold text-indigo-900">
+                    待修改队列：已选 {pendingFixes.length} 项
+                  </div>
+                  <div className="text-[11px] text-indigo-700">
+                    {configStale
+                      ? '资料有变动：将从第 2 步重构提纲 → 第 3 步改写 → 第 4 步复查'
+                      : '局部修订：跳过原稿检查，直接从第 3 步改写正文 → 第 4 步复查'}
+                  </div>
+                </div>
                 <div className="flex items-center gap-1.5">
                   <button
                     type="button"
@@ -901,7 +931,7 @@ export default function BookRecreationPanel({
                     onClick={applyPendingFixes}
                     className="wb-btn-primary py-1 px-2.5 text-[11px]"
                   >
-                    一键批量修改这 {pendingFixes.length} 项
+                    {busy ? `正在修改… ${Math.round(taskProgress.percent || 0)}%` : `一键批量修改这 ${pendingFixes.length} 项`}
                   </button>
                 </div>
               </div>
@@ -1116,39 +1146,114 @@ export default function BookRecreationPanel({
         </div>
       </div>
 
-      {/* Expert 6-Step Nav */}
+      {/* Expert 6-Step Nav (compact single-row rail) */}
       {expertMode && (mode === 'recreate' || displayedVersion) && (
-        <nav className="border-b border-slate-200 bg-slate-50/60 p-3 sm:p-4" aria-label="图书二创步骤">
-          <ol className="flex flex-wrap gap-2 xl:grid xl:grid-cols-6">
+        <nav className="border-b border-slate-200 bg-slate-50/70 px-3.5 py-2" aria-label="图书二创步骤">
+          <ol className="grid grid-cols-3 gap-1.5 sm:grid-cols-6">
             {EXPERT_STEPS.map((step, index) => (
               <li key={step} className="min-w-0">
                 <button
                   type="button"
                   aria-current={index === view ? 'step' : undefined}
                   onClick={() => goTo(index)}
-                  className={`flex min-h-[44px] w-full items-center gap-2 rounded-lg border px-3 py-2 text-left font-semibold focus-visible:outline focus-visible:outline-2 focus-visible:outline-indigo-600 ${
+                  className={`flex min-h-[34px] w-full items-center justify-center gap-1.5 rounded-lg border px-2 py-1 text-xs font-semibold transition focus-visible:outline focus-visible:outline-2 focus-visible:outline-indigo-600 ${
                     index === view
-                      ? 'border-indigo-200 bg-indigo-50 text-indigo-900'
-                      : 'border-transparent text-slate-700 hover:border-slate-200 hover:bg-white'
+                      ? 'border-indigo-300 bg-indigo-600 text-white shadow-xs'
+                      : completed[index]
+                        ? 'border-emerald-200 bg-emerald-50/80 text-emerald-800 hover:bg-emerald-100/70'
+                        : 'border-slate-200 bg-white text-slate-700 hover:border-slate-300'
                   }`}
                 >
                   <span
-                    className={`flex h-6 w-6 shrink-0 items-center justify-center rounded-full text-xs ${
+                    className={`flex h-4 w-4 shrink-0 items-center justify-center rounded-full text-[10px] ${
                       index === view
-                        ? 'bg-indigo-700 text-white'
+                        ? 'bg-white/20 text-white'
                         : completed[index]
-                          ? 'bg-emerald-100 text-emerald-800'
+                          ? 'bg-emerald-600 text-white'
                           : 'bg-slate-200 text-slate-700'
                     }`}
                   >
                     {completed[index] ? '✓' : index + 1}
                   </span>
-                  <span>{step}{completed[index] && <span className="sr-only">，已完成</span>}</span>
+                  <span className="truncate">{step}{completed[index] && <span className="sr-only">，已完成</span>}</span>
                 </button>
               </li>
             ))}
           </ol>
         </nav>
+      )}
+
+      {/* Persistent 4-Step Progress Rail for Simple Mode */}
+      {!displayedVersion && !expertMode && (
+        <div
+          role={busy ? 'status' : undefined}
+          aria-label="二创执行进度"
+          className={`border-b px-3.5 py-2 space-y-1.5 ${
+            busy ? 'border-emerald-200 bg-emerald-50/80' : 'border-slate-200 bg-slate-50/60'
+          }`}
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="grid flex-1 min-w-[320px] grid-cols-4 gap-1.5">
+              {SIMPLE_PROGRESS_STEPS.map((label, idx) => {
+                const activeIdx = mapSimpleStepIndex(taskProgress.phase, taskProgress.percent);
+                const hasOutcomeDone = !busy && Boolean(
+                  (idx === 0 && sourceReview)
+                  || (idx === 1 && (outline || analysis || draft))
+                  || (idx === 2 && draft)
+                  || (idx === 3 && draftReview),
+                );
+                const isBlockedStep = !busy && idx === 3 && Boolean(draftReview?.blocked);
+                const isRunningCurrent = busy && idx === activeIdx;
+                const isRunningDone = busy && idx < activeIdx;
+                return (
+                  <div
+                    key={label}
+                    className={`flex items-center justify-center gap-1 rounded-md border px-2 py-1 text-[11px] font-semibold transition ${
+                      isRunningCurrent
+                        ? 'border-emerald-600 bg-emerald-600 text-white shadow-xs'
+                        : isRunningDone
+                          ? 'border-emerald-200 bg-emerald-100 text-emerald-800'
+                          : isBlockedStep
+                            ? 'border-amber-300 bg-amber-50 text-amber-900'
+                            : hasOutcomeDone
+                              ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
+                              : 'border-slate-200 bg-white text-slate-500'
+                    }`}
+                  >
+                    <span>
+                      {(isRunningDone || (hasOutcomeDone && !isBlockedStep)) ? '✓' : `${idx + 1}.`}
+                    </span>
+                    <span className="truncate">{label}</span>
+                  </div>
+                );
+              })}
+            </div>
+            <div className="flex items-center gap-2 text-xs font-semibold shrink-0">
+              {busy ? (
+                <>
+                  <span className="text-emerald-900">{stage || '正在改写爆款文案…'}</span>
+                  <span className="rounded bg-emerald-600 px-1.5 py-0.5 text-[11px] text-white">
+                    {Math.round(taskProgress.percent || 0)}%
+                  </span>
+                </>
+              ) : draftReview ? (
+                <span className={draftReview.blocked ? 'text-amber-800' : 'text-emerald-700'}>
+                  {draftReview.blocked ? '已生成 · 有待改提醒' : '已完成 · 可采用到工作稿'}
+                </span>
+              ) : (
+                <span className="text-slate-500">共 4 步 · 一键自动执行</span>
+              )}
+            </div>
+          </div>
+          {busy && (
+            <div className="h-1.5 w-full overflow-hidden rounded-full bg-emerald-200/70">
+              <div
+                className="h-full rounded-full bg-emerald-600 transition-all duration-300"
+                style={{ width: `${Math.max(5, Math.min(100, Math.round(taskProgress.percent || 0)))}%` }}
+              />
+            </div>
+          )}
+        </div>
       )}
 
       <div className="w-full space-y-5 p-4 sm:p-6">
@@ -1172,33 +1277,18 @@ export default function BookRecreationPanel({
           </div>
         )}
 
-        {/* 4-step plain-language progress during run */}
-        {!displayedVersion && busy && (
-          <div role="status" className="rounded-xl border border-emerald-200 bg-emerald-50/70 p-4 space-y-3">
-            <div className="flex items-center justify-between text-sm font-semibold text-emerald-950">
-              <span>{stage || '正在为你改写爆款文案…'}</span>
+        {/* Expert mode progress bar when running */}
+        {!displayedVersion && expertMode && busy && (
+          <div role="status" className="rounded-xl border border-indigo-200 bg-indigo-50/70 px-4 py-2.5 space-y-1.5">
+            <div className="flex items-center justify-between text-xs font-semibold text-indigo-950">
+              <span>{stage || '正在处理当前步骤…'}</span>
               <span>{Math.round(taskProgress.percent || 0)}%</span>
             </div>
-            <div className="grid grid-cols-4 gap-2">
-              {SIMPLE_PROGRESS_STEPS.map((label, idx) => {
-                const activeIdx = mapSimpleStepIndex(taskProgress.phase, taskProgress.percent);
-                const done = idx < activeIdx;
-                const current = idx === activeIdx;
-                return (
-                  <div
-                    key={label}
-                    className={`rounded-lg px-2 py-2 text-center text-xs font-semibold ${
-                      current
-                        ? 'bg-emerald-600 text-white'
-                        : done
-                          ? 'bg-emerald-100 text-emerald-800'
-                          : 'bg-white text-slate-500'
-                    }`}
-                  >
-                    {idx + 1}. {label}
-                  </div>
-                );
-              })}
+            <div className="h-1.5 w-full overflow-hidden rounded-full bg-indigo-200/70">
+              <div
+                className="h-full rounded-full bg-indigo-600 transition-all duration-300"
+                style={{ width: `${Math.max(5, Math.min(100, Math.round(taskProgress.percent || 0)))}%` }}
+              />
             </div>
           </div>
         )}
@@ -1509,41 +1599,43 @@ export default function BookRecreationPanel({
                   {showMoreModes ? '收起进阶玩法 ▴' : '更多爆款玩法（翻新 / 借壳 / 拆解 / 复盘）▾'}
                 </button>
               </div>
-              <div className="grid gap-3 sm:grid-cols-2">
+              <div className="grid grid-cols-2 gap-2 lg:grid-cols-4">
                 {PRIMARY_MODES.map((m) => (
                   <button
                     key={m.value}
                     type="button"
+                    title={m.desc}
                     disabled={off}
                     onClick={() => { setMode(m.value); markFieldChanged(); }}
-                    className={`min-h-[56px] rounded-xl border p-3.5 text-left transition ${
+                    className={`rounded-lg border px-2.5 py-2 text-left transition ${
                       mode === m.value
                         ? 'border-emerald-500 bg-emerald-50/70 ring-1 ring-emerald-500'
                         : 'border-slate-200 bg-white hover:border-slate-300'
                     }`}
                   >
-                    <div className="text-base font-bold text-slate-900">{m.title}</div>
-                    <div className="mt-0.5 text-xs text-slate-600">{m.desc}</div>
+                    <div className="text-xs font-bold text-slate-900 truncate">{m.title}</div>
+                    <div className="mt-0.5 text-[11px] text-slate-500 truncate">{m.desc}</div>
                   </button>
                 ))}
               </div>
 
               {(showMoreModes || MORE_MODES.some((m) => m.value === mode)) && (
-                <div className="grid gap-2.5 rounded-xl border border-slate-200 bg-slate-50/70 p-3 sm:grid-cols-2">
+                <div className="grid grid-cols-2 gap-2 rounded-lg border border-slate-200 bg-slate-50/70 p-2 lg:grid-cols-4">
                   {MORE_MODES.map((m) => (
                     <button
                       key={m.value}
                       type="button"
+                      title={m.desc}
                       disabled={off}
                       onClick={() => { setMode(m.value); markFieldChanged(); }}
-                      className={`min-h-[52px] rounded-xl border p-3 text-left transition ${
+                      className={`rounded-lg border px-2.5 py-1.5 text-left transition ${
                         mode === m.value
                           ? 'border-indigo-500 bg-indigo-50/80 ring-1 ring-indigo-500'
                           : 'border-slate-200 bg-white hover:border-slate-300'
                       }`}
                     >
-                      <div className="text-sm font-bold text-slate-900">{m.title}</div>
-                      <div className="mt-0.5 text-xs text-slate-600">{m.desc}</div>
+                      <div className="text-xs font-bold text-slate-900 truncate">{m.title}</div>
+                      <div className="mt-0.5 text-[11px] text-slate-500 truncate">{m.desc}</div>
                     </button>
                   ))}
                 </div>
@@ -1674,9 +1766,11 @@ export default function BookRecreationPanel({
                   || (mode === 'transfer' && !brief.transfer_target?.trim())
                 }
                 onClick={() => run('auto', Boolean(outcome))}
-                className="flex min-h-[52px] w-full items-center justify-center rounded-xl bg-emerald-600 px-6 py-3 text-base font-bold text-white shadow-sm transition hover:bg-emerald-700 disabled:cursor-not-allowed disabled:opacity-50"
+                className="flex min-h-[46px] w-full items-center justify-center rounded-xl bg-emerald-600 px-6 py-2.5 text-sm font-bold text-white shadow-sm transition hover:bg-emerald-700 disabled:cursor-not-allowed disabled:opacity-50"
               >
-                {busy ? '正在生成中…' : (MODE_CTA_LABEL[mode] || '一键帮我改写成爆款')}
+                {busy
+                  ? `${stage || '正在生成中…'} (${Math.round(taskProgress.percent || 0)}%)`
+                  : (MODE_CTA_LABEL[mode] || '一键帮我改写成爆款')}
               </button>
             </div>
 
@@ -1838,324 +1932,438 @@ export default function BookRecreationPanel({
           </div>
         )}
 
-        {/* EXPERT 6-STEP MODE */}
+        {/* EXPERT 6-STEP MODE (Widescreen Left-Right Split aligned with Simple Mode) */}
         {!displayedVersion && expertMode && (
-          <>
+          <div className="space-y-4">
             {view === 0 && (
-              <div className="grid gap-6 xl:grid-cols-12 items-start">
-                <div className="xl:col-span-7 space-y-4">
-                <fieldset disabled={off} className="space-y-4">
-                  <div className="grid gap-3 md:grid-cols-3">
-                    <label className="space-y-1">
-                      <span className="font-semibold">创作模式</span>
+              <div className="grid gap-5 xl:grid-cols-12 items-start">
+                <div className="xl:col-span-6 space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <span className="text-sm font-bold text-slate-900">参考原稿</span>
+                      <div className="inline-flex rounded-lg border border-slate-200 bg-slate-50 p-0.5 text-xs">
+                        {[
+                          ['recreate', '同素材二创'],
+                          ['check', '仅查合规'],
+                        ].map(([val, lbl]) => (
+                          <button
+                            key={val}
+                            type="button"
+                            disabled={off}
+                            onClick={() => { setMode(val); markFieldChanged(); }}
+                            className={`rounded-md px-2 py-0.5 font-medium transition ${
+                              mode === val ? 'bg-indigo-600 text-white' : 'text-slate-600 hover:bg-white'
+                            }`}
+                          >
+                            {lbl}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                    {project.draft_text?.trim() && (
                       <select
-                        className="wb-select min-h-[44px] w-full"
-                        value={mode}
-                        onChange={(e) => { setMode(e.target.value); markFieldChanged(); }}
-                      >
-                        <option value="recreate">同素材二创</option>
-                        <option value="check">合规检查</option>
-                      </select>
-                    </label>
-                    <label className="space-y-1">
-                      <span className="font-semibold">使用哪份稿件</span>
-                      <select
-                        className="wb-select min-h-[44px] w-full"
+                        aria-label="使用哪份稿件"
+                        className="wb-select min-h-[34px] text-xs"
+                        disabled={off}
                         value={sourceMode}
                         onChange={(e) => { setSourceMode(e.target.value); markFieldChanged(); }}
                       >
                         <option value="original">原始文案</option>
                         <option value="working">当前工作稿</option>
                       </select>
-                    </label>
-                    <label className="space-y-1">
-                      <span className="font-semibold">内容赛道</span>
-                      <select
-                        className="wb-select min-h-[44px] w-full"
-                        value={brief.track || 'auto'}
-                        onChange={(e) => updateBrief({ track: e.target.value })}
-                      >
-                        {TRACK_OPTIONS.map((opt) => (
-                          <option key={opt.value} value={opt.value}>{opt.label}</option>
-                        ))}
-                      </select>
-                    </label>
+                    )}
                   </div>
-                  <label className="block space-y-1">
-                    <span className="font-semibold">{sourceMode === 'original' ? '原始文案' : '当前工作稿'}</span>
-                    <textarea
-                      className="wb-input min-h-40 w-full text-base leading-relaxed"
-                      value={source || ''}
-                      placeholder="粘贴要检查的文案"
-                      onChange={(e) => editProject({ [sourceMode === 'original' ? 'source_text' : 'draft_text']: e.target.value })}
-                    />
-                  </label>
-                  <details className="rounded-lg border border-slate-200 p-3">
-                    <summary className="cursor-pointer font-semibold">书目资料、模型与篇幅</summary>
-                    <div className="mt-3 grid grid-cols-[repeat(auto-fit,minmax(min(100%,12rem),1fr))] gap-3">
-                      <label className="block space-y-1">
-                        <span>书名</span>
-                        <input
-                          className="wb-input min-h-[40px] w-full"
-                          value={project.book_name || ''}
-                          onChange={(e) => editProject({ book_name: e.target.value })}
-                        />
-                      </label>
-                      <label className="block space-y-1">
-                        <span>文案模型</span>
-                        <select
-                          className="wb-select min-h-[40px] w-full"
-                          value={project.llm_models?.copy || ''}
-                          onChange={(e) => editProject({ llm_models: { ...project.llm_models, copy: e.target.value } })}
+                  <textarea
+                    className="wb-input min-h-[360px] w-full text-[15px] leading-relaxed"
+                    disabled={off}
+                    value={source || ''}
+                    placeholder="粘贴要检查的文案…"
+                    onChange={(e) => editProject({ [sourceMode === 'original' ? 'source_text' : 'draft_text']: e.target.value })}
+                  />
+                  <div className="rounded-xl border border-slate-200 bg-slate-50/40 p-3 space-y-2.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-xs font-bold text-slate-800">补充卖点、购买入口与出处</span>
+                      {(() => {
+                        const detected = extractBookAndAuthor(source);
+                        const needBook = detected.book && !String(project.book_name || '').trim();
+                        const needAuthor = detected.author && !String(brief.author || '').trim();
+                        if (!needBook && !needAuthor) return null;
+                        return (
+                          <button
+                            type="button"
+                            disabled={off}
+                            onClick={() => {
+                              if (needBook) editProject({ book_name: detected.book });
+                              if (needAuthor) updateBrief({ author: detected.author });
+                            }}
+                            className="rounded-full border border-indigo-200 bg-indigo-50 px-2.5 py-0.5 text-[11px] font-semibold text-indigo-700 hover:bg-indigo-100"
+                          >
+                            识别填入：{needBook ? `《${detected.book}》` : ''}{needAuthor ? ` · ${detected.author}` : ''}
+                          </button>
+                        );
+                      })()}
+                    </div>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="text-xs text-slate-600">入口：</span>
+                      {PURCHASE_ENTRY_PRESETS.map((preset) => (
+                        <button
+                          key={preset}
+                          type="button"
+                          disabled={off}
+                          onClick={() => updateBrief({ purchase_entry: preset })}
+                          className={`rounded-md border px-2 py-0.5 text-xs font-medium ${
+                            brief.purchase_entry === preset
+                              ? 'border-indigo-500 bg-indigo-50 text-indigo-800'
+                              : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-50'
+                          }`}
                         >
-                          <option value="">跟随工作台默认</option>
-                          {llmModels.map((m) => <option key={m.value} value={m.value}>{m.label}</option>)}
-                        </select>
-                      </label>
+                          {preset}
+                        </button>
+                      ))}
+                      <input
+                        className="wb-input min-h-[30px] flex-1 min-w-[140px] py-0.5 text-xs"
+                        maxLength={500}
+                        disabled={off}
+                        placeholder="或输入购买入口"
+                        value={brief.purchase_entry || ''}
+                        onChange={(e) => updateBrief({ purchase_entry: e.target.value })}
+                      />
+                    </div>
+                    <div className="grid gap-2 sm:grid-cols-2">
                       {BRIEF_EXTRA_FIELDS.map(([key, label, limit]) => (
-                        <label key={key} className="block space-y-1">
-                          <span>{label}</span>
+                        <label key={key} className="block space-y-0.5 text-xs">
+                          <span className="text-slate-600">{label}</span>
                           <input
-                            className="wb-input min-h-[40px] w-full"
+                            className="wb-input min-h-[32px] w-full py-0.5 text-xs"
+                            disabled={off}
                             value={brief[key] || ''}
                             maxLength={limit}
                             onChange={(e) => updateBrief({ [key]: e.target.value })}
                           />
                         </label>
                       ))}
-                      <label className="block space-y-1">
-                        <span>实际购买入口</span>
-                        <input
-                          className="wb-input min-h-[40px] w-full"
-                          value={brief.purchase_entry || ''}
-                          maxLength={500}
-                          onChange={(e) => updateBrief({ purchase_entry: e.target.value })}
-                        />
-                      </label>
                     </div>
-                    <div className="mt-3 grid gap-3 sm:grid-cols-2">
-                      <label className="block space-y-1">
-                        <span>已核实的卖点</span>
+                    <div className="grid gap-2 sm:grid-cols-2">
+                      <label className="block space-y-0.5 text-xs">
+                        <span className="text-slate-600">已核实卖点（留空自动提炼）</span>
                         <textarea
-                          className="wb-input w-full"
+                          className="wb-input w-full text-xs"
                           rows={2}
                           maxLength={1200}
+                          disabled={off}
                           value={brief.selling_points || ''}
                           onChange={(e) => updateBrief({ selling_points: e.target.value })}
                         />
                       </label>
-                      <label className="block space-y-1">
-                        <span>出处或商品页依据</span>
+                      <label className="block space-y-0.5 text-xs">
+                        <span className="text-slate-600">出处或商品页依据（选填）</span>
                         <textarea
-                          className="wb-input w-full"
+                          className="wb-input w-full text-xs"
                           rows={2}
                           maxLength={1500}
+                          disabled={off}
                           value={brief.evidence || ''}
                           onChange={(e) => updateBrief({ evidence: e.target.value })}
                         />
                       </label>
                     </div>
-                  </details>
-                </fieldset>
-                <div className="flex flex-wrap justify-end gap-2">
-                  <button
-                    type="button"
-                    className={sourceReview && mode === 'recreate' ? 'wb-btn-secondary min-h-[44px]' : 'wb-btn-primary min-h-[44px]'}
-                    disabled={off || !source?.trim()}
-                    onClick={() => run('source_review', Boolean(sourceReview))}
-                  >
-                    {sourceReview ? '重新检查' : '开始检查'}
-                  </button>
-                  {sourceReview && mode === 'recreate' && (
-                    <button type="button" className="wb-btn-primary min-h-[44px]" onClick={() => goTo(1)}>
-                      下一步：拆解原稿
+                  </div>
+                  <div className="flex flex-wrap justify-end gap-2">
+                    <button
+                      type="button"
+                      className={sourceReview && mode === 'recreate' ? 'wb-btn-secondary min-h-[40px] text-xs' : 'wb-btn-primary min-h-[40px] text-xs'}
+                      disabled={off || !source?.trim()}
+                      onClick={() => run('source_review', Boolean(sourceReview))}
+                    >
+                      {sourceReview ? '重新检查原稿' : '第 1 步：开始检查原稿'}
                     </button>
-                  )}
-                </div>
-                </div>
-                <div className="xl:col-span-5">
-                {sourceReview ? (
-                  <div className="space-y-3 rounded-xl border border-slate-200 bg-slate-50 p-4">
-                    <h4 className="font-semibold text-slate-900">检查结果</h4>
-                    <ReviewDetails review={sourceReview} />
-                    {Boolean(sourceReview.facts?.length) && mode === 'recreate' && (
-                      <>
-                        <h4 className="font-semibold">可保留的内容</h4>
-                        <ul className="list-disc space-y-1 pl-5">
-                          {sourceReview.facts.map((item, idx) => <li key={idx}>{item}</li>)}
-                        </ul>
-                      </>
+                    {sourceReview && mode === 'recreate' && (
+                      <button type="button" className="wb-btn-primary min-h-[40px] text-xs" onClick={() => goTo(1)}>
+                        下一步：拆解原稿 →
+                      </button>
                     )}
                   </div>
-                ) : (
-                  <div className="rounded-xl border border-dashed border-slate-200 bg-slate-50/50 p-6 text-sm text-slate-500">
-                    点击左侧「开始检查」后，原稿风险、错别字纠错与可保留事实将显示在这里，方便左右对照。
-                  </div>
-                )}
+                </div>
+                <div className="xl:col-span-6 space-y-3">
+                  {sourceReview ? (
+                    <div className="space-y-3 rounded-xl border border-slate-200 bg-slate-50/70 p-4">
+                      <h4 className="text-sm font-bold text-slate-900">原稿检查结果</h4>
+                      <ReviewDetails review={sourceReview} />
+                      {Boolean(sourceReview.facts?.length) && mode === 'recreate' && (
+                        <div className="border-t border-slate-200 pt-2.5">
+                          <h5 className="text-xs font-bold text-slate-800">可保留的真实内容</h5>
+                          <ul className="mt-1 list-disc space-y-1 pl-5 text-xs text-slate-700">
+                            {sourceReview.facts.map((item, idx) => <li key={idx}>{item}</li>)}
+                          </ul>
+                        </div>
+                      )}
+                    </div>
+                  ) : (
+                    <div className="rounded-xl border border-dashed border-slate-200 bg-slate-50/50 p-6 text-xs text-slate-500">
+                      点击左侧「开始检查原稿」后，错别字纠错、风险提示与可保留事实将显示在这里，方便左右对照。
+                    </div>
+                  )}
                 </div>
               </div>
             )}
 
             {prerequisite !== null && (
-              <div className="space-y-3 rounded-lg bg-slate-50 p-4">
-                <p>
+              <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-200 bg-amber-50/60 p-4 text-xs">
+                <p className="font-medium text-amber-950">
                   {view === 5 && draftReview?.blocked
                     ? '复查发现待处理的问题，修订并复查后将在这里显示全文。'
-                    : `请先完成「${EXPERT_STEPS[prerequisite]}」。`}
+                    : `当前尚未完成前置步骤，请先完成「${EXPERT_STEPS[prerequisite]}」。`}
                 </p>
-                <button type="button" className="wb-btn-secondary min-h-[44px]" onClick={() => goTo(prerequisite)}>
-                  前往{EXPERT_STEPS[prerequisite]}
+                <button type="button" className="wb-btn-secondary min-h-[36px] text-xs" onClick={() => goTo(prerequisite)}>
+                  前往「{EXPERT_STEPS[prerequisite]}」
                 </button>
               </div>
             )}
 
             {view === 1 && (
-              <>
-                {analysis ? (
-                  <>
-                    <p>{analysis.summary}</p>
-                    <dl className="divide-y divide-slate-200 rounded-lg bg-slate-50 px-4">
-                      {ANALYSIS_FIELDS.map(([key, label]) => (
-                        <div key={key} className="grid gap-1 py-3 sm:grid-cols-[9rem_1fr]">
-                          <dt className="font-semibold">{label}</dt>
-                          <dd>
-                            {Array.isArray(analysis[key])
-                              ? analysis[key].join(key === 'beats' ? ' → ' : '；') || '无补充'
-                              : analysis[key]}
-                          </dd>
-                        </div>
-                      ))}
-                    </dl>
-                  </>
-                ) : (
-                  <p>分析选题、开头、段落推进和商品承接，生成一张可用于二创的交接卡。</p>
-                )}
-                {!source?.trim() && <p>先在「检查原稿」填入要拆解的文字。</p>}
-                <div className="flex flex-wrap justify-end gap-2">
-                  <button
-                    type="button"
-                    className={analysis ? 'wb-btn-secondary min-h-[44px]' : 'wb-btn-primary min-h-[44px]'}
-                    disabled={off || !source?.trim()}
-                    onClick={() => run('analyze', Boolean(analysis))}
-                  >
-                    {analysis ? '重新拆解' : '开始拆解'}
-                  </button>
-                  {sourceReview && (
-                    <button
-                      type="button"
-                      className={analysis ? 'wb-btn-primary min-h-[44px]' : 'wb-btn-secondary min-h-[44px]'}
-                      onClick={() => goTo(2)}
-                    >
-                      {analysis ? '确认拆解，设计提纲' : '跳过拆解，设计提纲'}
-                    </button>
-                  )}
-                  {!sourceReview && analysis && (
-                    <button type="button" className="wb-btn-primary min-h-[44px]" onClick={() => goTo(0)}>
-                      用于二创，先检查原稿
-                    </button>
+              <div className="grid gap-5 xl:grid-cols-12 items-start">
+                <div className="xl:col-span-5 rounded-xl border border-slate-200 bg-slate-50/60 p-4 space-y-2.5 text-xs">
+                  <h4 className="text-sm font-bold text-slate-900">原稿核查参考</h4>
+                  {sourceReview?.facts?.length ? (
+                    <ul className="list-disc space-y-1 pl-5 text-slate-700">
+                      {sourceReview.facts.map((item, idx) => <li key={idx}>{item}</li>)}
+                    </ul>
+                  ) : (
+                    <p className="text-slate-500">{source?.trim() ? `当前原稿共 ${sourceLength} 字，可直接点击右侧「开始拆解」。` : '请先在第 1 步填入原稿。'}</p>
                   )}
                 </div>
-              </>
+                <div className="xl:col-span-7 space-y-3">
+                  {analysis ? (
+                    <div className="rounded-xl border border-slate-200 bg-white p-4 space-y-2.5">
+                      <h4 className="text-sm font-bold text-slate-900">爆款结构拆解卡</h4>
+                      <p className="text-xs text-slate-700 leading-relaxed">{analysis.summary}</p>
+                      <dl className="divide-y divide-slate-200 rounded-lg bg-slate-50 px-3">
+                        {ANALYSIS_FIELDS.map(([key, label]) => (
+                          <div key={key} className="grid gap-1 py-2 sm:grid-cols-[8rem_1fr] text-xs">
+                            <dt className="font-semibold text-slate-800">{label}</dt>
+                            <dd className="text-slate-700">
+                              {Array.isArray(analysis[key])
+                                ? analysis[key].join(key === 'beats' ? ' → ' : '；') || '无补充'
+                                : analysis[key]}
+                            </dd>
+                          </div>
+                        ))}
+                      </dl>
+                    </div>
+                  ) : (
+                    <div className="rounded-xl border border-dashed border-slate-200 bg-slate-50/50 p-6 text-xs text-slate-500">
+                      分析选题、开头悬念、段落推进和商品承接，生成一张可用于二创的结构交接卡。
+                    </div>
+                  )}
+                  <div className="flex flex-wrap justify-between gap-2">
+                    <button type="button" className="wb-btn-secondary min-h-[38px] text-xs" onClick={() => goTo(0)}>
+                      ← 上一步
+                    </button>
+                    <div className="flex flex-wrap gap-2">
+                      <button
+                        type="button"
+                        className={analysis ? 'wb-btn-secondary min-h-[38px] text-xs' : 'wb-btn-primary min-h-[38px] text-xs'}
+                        disabled={off || !source?.trim()}
+                        onClick={() => run('analyze', Boolean(analysis))}
+                      >
+                        {analysis ? '重新拆解' : '开始拆解'}
+                      </button>
+                      {sourceReview && (
+                        <button
+                          type="button"
+                          className={analysis ? 'wb-btn-primary min-h-[38px] text-xs' : 'wb-btn-secondary min-h-[38px] text-xs'}
+                          onClick={() => goTo(2)}
+                        >
+                          {analysis ? '下一步：设计提纲 →' : '跳过拆解，设计提纲 →'}
+                        </button>
+                      )}
+                      {!sourceReview && analysis && (
+                        <button type="button" className="wb-btn-primary min-h-[38px] text-xs" onClick={() => goTo(0)}>
+                          先完成第 1 步原稿检查
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                </div>
+              </div>
             )}
 
             {view === 2 && prerequisite === null && (
-              <>
-                {outline ? (
-                  <div className="space-y-4 rounded-lg bg-slate-50 p-4">
-                    <div><h4 className="font-semibold">新切口</h4><p className="mt-1">{outline.angle}</p></div>
-                    <div>
-                      <h4 className="font-semibold">段落安排</h4>
-                      <ol className="mt-1 list-decimal space-y-1 pl-5">
-                        {outline.beats.map((beat, idx) => <li key={idx}>{beat}</li>)}
-                      </ol>
-                    </div>
-                    <div><h4 className="font-semibold">收尾</h4><p className="mt-1">{outline.closing}</p></div>
-                  </div>
-                ) : (
-                  <p>根据原稿检查结果，拟出新的切入点、段落安排和收尾。</p>
-                )}
-                <div className="flex flex-wrap justify-end gap-2">
-                  <button
-                    type="button"
-                    className={outline ? 'wb-btn-secondary min-h-[44px]' : 'wb-btn-primary min-h-[44px]'}
-                    disabled={off}
-                    onClick={() => run('outline', Boolean(outline))}
-                  >
-                    {outline ? '重新设计提纲' : '生成提纲'}
-                  </button>
-                  {outline && (
-                    <button type="button" className="wb-btn-primary min-h-[44px]" onClick={() => goTo(3)}>
-                      确认提纲，下一步
-                    </button>
+              <div className="grid gap-5 xl:grid-cols-12 items-start">
+                <div className="xl:col-span-5 rounded-xl border border-slate-200 bg-slate-50/60 p-4 space-y-2 text-xs">
+                  <h4 className="text-sm font-bold text-slate-900">参考结构与卖点</h4>
+                  {analysis ? (
+                    <>
+                      <p className="text-slate-700">{analysis.summary}</p>
+                      {analysis.beats?.length > 0 && (
+                        <p className="text-slate-600"><span className="font-semibold">原稿推进：</span>{analysis.beats.join(' → ')}</p>
+                      )}
+                    </>
+                  ) : (
+                    <p className="text-slate-500">已基于第 1 步原稿检查结果准备设计新切口与提纲。</p>
                   )}
                 </div>
-              </>
+                <div className="xl:col-span-7 space-y-3">
+                  {outline ? (
+                    <div className="space-y-3 rounded-xl border border-slate-200 bg-white p-4 text-xs">
+                      <div><h4 className="font-bold text-slate-900">新切口</h4><p className="mt-1 text-slate-700">{outline.angle}</p></div>
+                      <div>
+                        <h4 className="font-bold text-slate-900">段落安排</h4>
+                        <ol className="mt-1 list-decimal space-y-1 pl-5 text-slate-700">
+                          {outline.beats.map((beat, idx) => <li key={idx}>{beat}</li>)}
+                        </ol>
+                      </div>
+                      <div><h4 className="font-bold text-slate-900">收尾承接</h4><p className="mt-1 text-slate-700">{outline.closing}</p></div>
+                    </div>
+                  ) : (
+                    <div className="rounded-xl border border-dashed border-slate-200 bg-slate-50/50 p-6 text-xs text-slate-500">
+                      根据原稿检查结果，拟出新的切入点、段落安排和商品收尾。
+                    </div>
+                  )}
+                  <div className="flex flex-wrap justify-between gap-2">
+                    <button type="button" className="wb-btn-secondary min-h-[38px] text-xs" onClick={() => goTo(1)}>
+                      ← 上一步
+                    </button>
+                    <div className="flex flex-wrap gap-2">
+                      <button
+                        type="button"
+                        className={outline ? 'wb-btn-secondary min-h-[38px] text-xs' : 'wb-btn-primary min-h-[38px] text-xs'}
+                        disabled={off}
+                        onClick={() => run('outline', Boolean(outline))}
+                      >
+                        {outline ? '重新设计提纲' : '生成提纲'}
+                      </button>
+                      {outline && (
+                        <button type="button" className="wb-btn-primary min-h-[38px] text-xs" onClick={() => goTo(3)}>
+                          确认提纲，生成候选 →
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                </div>
+              </div>
             )}
 
             {view === 3 && prerequisite === null && (
-              <>
-                <p>{draft ? '候选已生成，可以进入复查。' : '按已确认的提纲生成正文、开头和封面标题。'}</p>
-                <p className="text-slate-600">
-                  对标原稿 {sourceLength} 字 · {brief.target
-                    ? `指定篇幅 ${brief.target}`
-                    : '按对标原稿字数生成，目标偏差在 10% 以内'}
-                </p>
-                <div className="flex flex-wrap justify-end gap-2">
+              <div className="grid gap-5 xl:grid-cols-12 items-start">
+                <div className="xl:col-span-5 rounded-xl border border-slate-200 bg-slate-50/60 p-4 space-y-3 text-xs">
+                  <h4 className="text-sm font-bold text-slate-900">已确认提纲与篇幅</h4>
+                  <p className="text-slate-600">
+                    对标原稿 {sourceLength} 字 · {brief.target ? `目标 ${brief.target}` : '按原稿篇幅（偏差 10% 内）'}
+                  </p>
                   {outline && (
-                    <button
-                      type="button"
-                      className={draft ? 'wb-btn-secondary min-h-[44px]' : 'wb-btn-primary min-h-[44px]'}
-                      disabled={off}
-                      onClick={() => run('write_draft', Boolean(draft || error))}
-                    >
-                      {draft ? '重新生成候选' : '生成候选稿'}
-                    </button>
+                    <div className="space-y-2 border-t border-slate-200 pt-2">
+                      <div className="font-semibold text-slate-800">{outline.angle}</div>
+                      <ol className="list-decimal space-y-1 pl-4 text-slate-600">
+                        {outline.beats.map((b, i) => <li key={i}>{b}</li>)}
+                      </ol>
+                    </div>
                   )}
-                  {draft && (
-                    <button type="button" className="wb-btn-primary min-h-[44px]" onClick={() => goTo(4)}>
-                      下一步：复查成稿
+                  <div className="flex flex-wrap justify-between gap-2 pt-2">
+                    <button type="button" className="wb-btn-secondary min-h-[38px] text-xs" onClick={() => goTo(2)}>
+                      ← 上一步
                     </button>
+                    <div className="flex flex-wrap gap-2">
+                      {outline && (
+                        <button
+                          type="button"
+                          className={draft ? 'wb-btn-secondary min-h-[38px] text-xs' : 'wb-btn-primary min-h-[38px] text-xs'}
+                          disabled={off}
+                          onClick={() => run('write_draft', Boolean(draft || error))}
+                        >
+                          {draft ? '重新生成候选' : '生成候选稿'}
+                        </button>
+                      )}
+                      {draft && (
+                        <button type="button" className="wb-btn-primary min-h-[38px] text-xs" onClick={() => goTo(4)}>
+                          下一步：复查成稿 →
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                </div>
+                <div className="xl:col-span-7">
+                  {draft ? (
+                    <ShotTextBox text={candidateText} largeText={largeText} onToggleLarge={() => setLargeText((v) => !v)} />
+                  ) : (
+                    <div className="rounded-xl border border-dashed border-slate-200 bg-slate-50/50 p-6 text-xs text-slate-500">
+                      点击左侧「生成候选稿」后，将按已确认的提纲生成正文、开头和封面标题，并在此直接预览。
+                    </div>
                   )}
                 </div>
-              </>
+              </div>
             )}
 
             {view === 4 && prerequisite === null && (
-              <>
-                {draftReview ? (
-                  <div className="space-y-3 rounded-lg bg-slate-50 p-4">
-                    <h4 className="font-semibold">{reviewed ? '复查已完成' : '待修订的问题'}</h4>
-                    <ReviewDetails review={draftReview} />
+              <div className="grid gap-5 xl:grid-cols-12 items-start">
+                <div className="xl:col-span-6 space-y-3">
+                  <ShotTextBox text={candidateText} largeText={largeText} onToggleLarge={() => setLargeText((v) => !v)} />
+                  <div className="flex flex-wrap justify-between gap-2">
+                    <button type="button" className="wb-btn-secondary min-h-[38px] text-xs" onClick={() => goTo(3)}>
+                      ← 上一步
+                    </button>
+                    <div className="flex flex-wrap gap-2">
+                      {draft && (
+                        <button type="button" className="wb-btn-secondary min-h-[38px] text-xs" disabled={off} onClick={editCandidate}>
+                          手动修改候选
+                        </button>
+                      )}
+                      {reviewed ? (
+                        <button type="button" className="wb-btn-primary min-h-[38px] text-xs" onClick={() => goTo(5)}>
+                          下一步：改编定稿与采用 →
+                        </button>
+                      ) : draftReview?.blocked && outline ? (
+                        <button type="button" className="wb-btn-primary min-h-[38px] text-xs" disabled={off} onClick={() => run('write_draft', true)}>
+                          按复查意见修订
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          className="wb-btn-primary min-h-[38px] text-xs"
+                          disabled={off}
+                          onClick={() => run('draft_review', Boolean(draftReview))}
+                        >
+                          {draftReview ? '重新复查' : '开始复查'}
+                        </button>
+                      )}
+                    </div>
                   </div>
-                ) : (
-                  <p>检查正文、备选开头和封面标题。</p>
-                )}
-                <div className="flex flex-wrap justify-end gap-2">
-                  {draftReview?.blocked && (
-                    <button type="button" className="wb-btn-secondary min-h-[44px]" disabled={off} onClick={editCandidate}>
-                      修改候选
-                    </button>
-                  )}
-                  {reviewed ? (
-                    <button type="button" className="wb-btn-primary min-h-[44px]" onClick={() => goTo(5)}>
-                      查看改编文案
-                    </button>
-                  ) : draftReview?.blocked && outline ? (
-                    <button type="button" className="wb-btn-primary min-h-[44px]" disabled={off} onClick={() => run('write_draft', true)}>
-                      按复查意见修订
-                    </button>
+                </div>
+                <div className="xl:col-span-6 space-y-3">
+                  {draftReview ? (
+                    <div className={`rounded-xl border p-4 space-y-2.5 ${trafficLight.tone}`}>
+                      <div className="flex items-center justify-between text-xs font-semibold">
+                        <span>{reviewed ? '复查已完成' : '待修订的问题'}</span>
+                        <span>{metrics.chars} 字 · 约 {metrics.estSeconds} 秒</span>
+                      </div>
+                      {pendingFixes.length > 0 && (
+                        <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-indigo-300 bg-indigo-50 px-2.5 py-2 text-xs">
+                          <span className="font-semibold text-indigo-900">待修改队列：{pendingFixes.length} 项</span>
+                          <div className="flex items-center gap-1.5">
+                            <button type="button" onClick={() => setPendingFixes([])} className="rounded border border-slate-300 bg-white px-2 py-0.5 text-[11px]">清空</button>
+                            <button type="button" disabled={off} onClick={applyPendingFixes} className="wb-btn-primary py-1 px-2.5 text-[11px]">
+                              {busy ? `修改中 ${Math.round(taskProgress.percent || 0)}%` : '一键批量修改'}
+                            </button>
+                          </div>
+                        </div>
+                      )}
+                      <div className="max-h-[460px] overflow-y-auto pr-1">
+                        <ReviewDetails
+                          review={draftReview}
+                          pendingFixes={pendingFixes}
+                          onToggleQueueFix={toggleQueueFix}
+                          acked={ackedFindings}
+                          onToggleAck={toggleFindingAck}
+                        />
+                      </div>
+                    </div>
                   ) : (
-                    <button
-                      type="button"
-                      className="wb-btn-primary min-h-[44px]"
-                      disabled={off}
-                      onClick={() => run('draft_review', Boolean(draftReview))}
-                    >
-                      {draftReview ? '重新复查' : '开始复查'}
-                    </button>
+                    <div className="rounded-xl border border-dashed border-slate-200 bg-slate-50/50 p-6 text-xs text-slate-500">
+                      点击左下角「开始复查」后，将在此逐条检查 AI 味、多音字读音与平台规范，支持加入待修改队列一键批量修订。
+                    </div>
                   )}
                 </div>
-              </>
+              </div>
             )}
 
             {view === 5 && editor && (
@@ -2221,14 +2429,17 @@ export default function BookRecreationPanel({
               </form>
             )}
 
-            {view === 5 && reviewed && !editor && renderResultWorkspace()}
-
-            {view > 0 && (
-              <button type="button" className="wb-btn-secondary min-h-[40px]" onClick={() => goTo(view - 1)}>
-                上一步
-              </button>
+            {view === 5 && reviewed && !editor && (
+              <div className="space-y-3">
+                {renderResultWorkspace()}
+                <div className="pt-1">
+                  <button type="button" className="wb-btn-secondary min-h-[38px] text-xs" onClick={() => goTo(4)}>
+                    ← 返回第 5 步复查成稿
+                  </button>
+                </div>
+              </div>
             )}
-          </>
+          </div>
         )}
       </div>
     </section>

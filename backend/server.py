@@ -3044,7 +3044,6 @@ async def api_project_book_recreation(pid: str, payload: dict[str, Any] = Body(d
     quick_tune = str(payload.get("quick_tune") or "").strip()
     if len(quick_tune) > 1200:
         raise HTTPException(status_code=400, detail="微调指令不能超过 1200 字")
-        raise HTTPException(status_code=400, detail="追改指令最多 200 字")
     try:
         publish_data = book_recreation.normalize_publish_data(payload.get("publish_data"))
     except ValueError as exc:
@@ -3079,10 +3078,16 @@ async def api_project_book_recreation(pid: str, payload: dict[str, Any] = Body(d
     previous = None
     required = None if quick_tune else {"outline": "source_review", "write_draft": "outline", "draft_review": "draft"}.get(stage)
     prev_tid = str(payload.get("previous_task_id") or "")
-    if required or (prev_tid and (stage in ("source_review", "analyze", "auto") or quick_tune)):
-        record = tasks.get(prev_tid)
+    if required or (prev_tid and (stage in ("source_review", "analyze", "auto") or quick_tune)) or (
+        copy_library.is_copy_document(pid) and (stage == "auto" or quick_tune)
+    ):
+        record = tasks.get(prev_tid) if prev_tid else None
         if record and record.get("project_id") == pid and record.get("status") == "succeeded":
             previous = (record.get("result") or {}).get("book_recreation")
+        elif copy_library.is_copy_document(pid):
+            persisted = store.setting(f"{copy_library.LATEST_REPORT}:{pid}", None)
+            if isinstance(persisted, dict):
+                previous = persisted
         reference = previous.get("reference_text", source) if previous else source
         adopted = stage in ("write_draft", "draft_review") and book_recreation.can_resume_adopted(
             project, record, previous, reference, signature, allow_legacy=True,
@@ -3110,12 +3115,49 @@ async def api_project_book_recreation(pid: str, payload: dict[str, Any] = Body(d
 
     def _save_progress(report_data, *, task_id="", task_status="succeeded"):
         if copy_library.is_copy_document(pid):
+            tid = task_id or task_ref[0]
+            prev_prog = store.setting(f"{copy_library.PROGRESS}:{pid}", None) or {}
+            prev_last = str(prev_prog.get("last_succeeded_task_id") or "")
             prog = copy_library.materialize_progress(
-                report_data, task_id=task_id or task_ref[0], status=task_status, updated=now(),
+                report_data, task_id=tid, status=task_status, updated=now(),
+                last_succeeded_task_id=prev_last,
             )
             store.set_setting(f"{copy_library.PROGRESS}:{pid}", prog)
+            if task_status == "succeeded" and isinstance(report_data, dict):
+                store.set_setting(f"{copy_library.LATEST_REPORT}:{pid}", {**report_data, "task_id": tid})
+
+    def _restore_progress_on_error():
+        if not copy_library.is_copy_document(pid):
+            return
+        prev_prog = store.setting(f"{copy_library.PROGRESS}:{pid}", None) or {}
+        last_tid = str(prev_prog.get("last_succeeded_task_id") or "")
+        saved_report = None
+        if last_tid:
+            rec = tasks.get(last_tid)
+            if rec and rec.get("project_id") == pid and rec.get("status") == "succeeded":
+                saved_report = (rec.get("result") or {}).get("book_recreation")
+        if saved_report is None:
+            persisted = store.setting(f"{copy_library.LATEST_REPORT}:{pid}", None)
+            if isinstance(persisted, dict):
+                saved_report = persisted
+        if saved_report:
+            restored = copy_library.materialize_progress(
+                saved_report, task_id=last_tid, status="succeeded", updated=now(),
+                last_succeeded_task_id=last_tid,
+            )
+        else:
+            restored = copy_library.default_progress()
+            restored["updated"] = now()
+        store.set_setting(f"{copy_library.PROGRESS}:{pid}", restored)
 
     async def work(token, update):
+        try:
+            return await _work_inner(token, update)
+        except Exception:
+            _restore_progress_on_error()
+            raise
+
+    async def _work_inner(token, update):
         review_api = API(store, review_cfg, token, lambda msg: update(msg))
         write_api = write_cfg is review_cfg and review_api or API(store, write_cfg, token, lambda msg: update(msg))
         context = {"book_name": project.book_name, "category": project.category, "brief": brief}
@@ -3290,7 +3332,14 @@ async def api_project_book_recreation(pid: str, payload: dict[str, Any] = Body(d
         ep_pos = book_recreation.detect_episode_position(project.title, source, brief)
         draft_input["episode_position"] = ep_pos
 
-        if previous and previous.get("outline") and (not quick_tune or previous.get("input_signature") == signature):
+        needs_outline_rebuild = bool(
+            quick_tune
+            and (
+                (previous and previous.get("input_signature") != signature)
+                or re.search(r"换切口|重写提纲|重构提纲|调整结构|换角度|补齐带货|上下集", quick_tune)
+            )
+        )
+        if previous and previous.get("outline") and not needs_outline_rebuild:
             result["outline"] = draft_input["outline"] = previous["outline"]
         elif stage == "auto":
             result["outline"] = draft_input["outline"] = await step(
@@ -3372,6 +3421,11 @@ async def api_project_book_recreation(pid: str, payload: dict[str, Any] = Body(d
     task_ref[0] = record["id"]
     if copy_library.is_copy_document(pid):
         prev_prog = store.setting(f"{copy_library.PROGRESS}:{pid}", None) or copy_library.default_progress()
+        old_tid = str(prev_prog.get("task_id") or "")
+        if not prev_prog.get("last_succeeded_task_id") and old_tid:
+            old_rec = tasks.get(old_tid)
+            if old_rec and old_rec.get("project_id") == pid and old_rec.get("status") == "succeeded":
+                prev_prog["last_succeeded_task_id"] = old_tid
         prev_prog["overall_status"] = "running"
         prev_prog["overall_label"] = copy_library.PLAIN_STATUS_LABELS["running"]
         prev_prog["task_id"] = record["id"]
