@@ -82,7 +82,30 @@ async def model(api, _system, user, scope):
         if scenario == "blocked":
             return json.dumps({**draft, "cover_subtitles": ["点亮一颗小红心，视频左下角就有链接。", draft["cover_subtitles"][1]]})
         return json.dumps(draft)
-    assert stage == "draft_review" and len(data["draft"]["hooks"]) == 3 and data["source"] == source
+    if stage == "write_variants":
+        return json.dumps({
+            "variants": [
+                {"id": "A", "label": "A版 · 身份共鸣", "variable": "身份共鸣切口", **draft},
+                {"id": "B", "label": "B版 · 结果悬念", "variable": "结果悬念切口", **draft, "paragraphs": ["B版正文第一段。", "B版正文第二段。"]},
+                {"id": "C", "label": "C版 · 反常识", "variable": "反常识冲突", **draft, "paragraphs": ["C版正文第一段。", "C版正文第二段。"]},
+            ]
+        })
+    if stage == "write_series":
+        return json.dumps({
+            "episodes": [
+                {"episode": 1, "title": "上集：老伙伴", **draft},
+                {"episode": 2, "title": "下集：重逢", **draft, "paragraphs": ["下集正文第一段。", "下集正文第二段。"]},
+            ]
+        })
+    if stage == "iterate":
+        return json.dumps({
+            "bottleneck": "点击转化低",
+            "funnel_summary": "完播率尚可，但商品点击率偏低，商品桥承接偏生硬。",
+            "single_variable_change": "把商品桥往后挪并补充生活痛点",
+            "next_actions": ["在结尾前增加具体场景共鸣", "保留当前钩子不变"],
+            "compliance_note": "暂无额外违规提示",
+        })
+    assert stage.startswith("draft_review") and len(data["draft"]["hooks"]) == 3 and data["source"] == source
     return json.dumps({"blocked": False, "summary": "已复查三个开头、正文和标题。", "findings": [], "questions": []})
 
 
@@ -114,7 +137,7 @@ with TestClient(server.app, base_url="http://127.0.0.1") as client, \
     recreate = route + "/copy/recreate"
     apply = route + "/copy/apply"
     assert project["book_recreation_brief"]["author"] == "梁晓声"
-    assert client.post(recreate, json={"mode": "variants"}).status_code == 400
+    assert client.post(recreate, json={"mode": "unknown_mode"}).status_code == 400
     assert client.post(recreate, json={"source_mode": "working"}).status_code == 400
     checked = result(client, client.post(recreate, json={"mode": "check"}))
     assert calls == ["source_review"] and "copy_candidate" not in checked["result"]
@@ -242,5 +265,44 @@ with TestClient(server.app, base_url="http://127.0.0.1") as client, \
     }))
     assert calls == ["write_draft", "draft_review"], f"Expected DAG reuse of source_review/analyze/outline, got {calls}"
     assert tuned["result"]["book_recreation"]["quick_tune"] == "more_spoken"
+
+    # Test remaining Skill v1.2.2 modes: variants, series, self_retest, transfer, diagnose, iterate
+    var_res = result(client, client.post(f"/api/projects/{auto_pid}/copy/recreate", json={"mode": "variants", "stage": "auto"}))
+    assert len(var_res["result"]["book_recreation"]["variants"]) == 3
+    doc_now = client.get(f"/api/projects/{auto_pid}").raise_for_status().json()["project"]
+    adopted_var = client.post(f"/api/projects/{auto_pid}/copy/apply", json={
+        "task_id": var_res["id"], "hook_index": 0, "variant_index": 1, "updated": doc_now["updated"],
+    }).raise_for_status().json()["project"]
+    assert "B版正文第一段。" in adopted_var["working_text"]
+
+    ser_res = result(client, client.post(f"/api/projects/{auto_pid}/copy/recreate", json={"mode": "series", "stage": "auto"}))
+    assert len(ser_res["result"]["book_recreation"]["episodes"]) == 2
+    adopted_ep = client.post(f"/api/projects/{auto_pid}/copy/apply", json={
+        "task_id": ser_res["id"], "hook_index": 0, "episode_index": 1, "updated": adopted_var["updated"],
+    }).raise_for_status().json()["project"]
+    assert "下集正文第一段。" in adopted_ep["working_text"]
+
+    diag_res = result(client, client.post(f"/api/projects/{auto_pid}/copy/recreate", json={"mode": "diagnose"}))
+    assert diag_res["result"]["book_recreation"]["analysis"]["hook"] == "孩子为何轮流借住"
+    assert "draft" not in diag_res["result"]["book_recreation"]
+
+    retest_res = result(client, client.post(f"/api/projects/{auto_pid}/copy/recreate", json={"mode": "self_retest", "stage": "auto"}))
+    assert retest_res["result"]["book_recreation"]["draft"]["hooks"] == draft["hooks"]
+
+    assert client.post(f"/api/projects/{auto_pid}/copy/recreate", json={"mode": "transfer", "stage": "auto"}).status_code == 400
+    client.put(f"/api/projects/{auto_pid}", json={
+        "book_recreation_brief": {"transfer_target": "换成《曾国藩家书》的案例"},
+    }).raise_for_status()
+    transfer_res = result(client, client.post(f"/api/projects/{auto_pid}/copy/recreate", json={"mode": "transfer", "stage": "auto"}))
+    assert transfer_res["result"]["book_recreation"]["draft"]["hooks"] == draft["hooks"]
+
+    empty_doc = client.post("/api/copy-library", json={"title": "纯数据复盘测试"}).raise_for_status().json()
+    empty_pid = empty_doc["document_id"]
+    client.put(f"/api/projects/{empty_pid}", json={"llm_model": f"{profile['id']}::book-fixture"}).raise_for_status()
+    iter_res = result(client, client.post(f"/api/projects/{empty_pid}/copy/recreate", json={
+        "mode": "iterate",
+        "publish_data": {"views": "1.5万", "product_clicks": "80", "orders": "1"},
+    }))
+    assert iter_res["result"]["book_recreation"]["iteration_diagnosis"]["bottleneck"] == "点击转化低"
 
 print(f"PASS: source of {len(source)} chars, staged recreation, reselecting and editing approved candidates, length checks, and natural paragraphs")
