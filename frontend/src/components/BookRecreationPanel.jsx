@@ -1306,6 +1306,40 @@ export default function BookRecreationPanel({
                 </label>
               )}
 
+              {mode === 'recreate' && (
+                <div className="flex flex-wrap items-center gap-3 rounded-xl border border-slate-200 bg-slate-50/80 px-3.5 py-2.5 text-xs">
+                  <span className="font-semibold text-slate-800">分集位置：</span>
+                  {[
+                    ['', '自动识别'],
+                    ['single', '单集完整'],
+                    ['part1', '上集（末尾留悬念）'],
+                    ['part2', '下集（钩子+前情桥）'],
+                  ].map(([val, label]) => (
+                    <label key={val || 'auto'} className="flex items-center gap-1.5 cursor-pointer text-slate-700">
+                      <input
+                        type="radio"
+                        name="episode-position"
+                        checked={(brief.episode_position || '') === val}
+                        onChange={() => updateBrief({ episode_position: val })}
+                        className="accent-indigo-600"
+                      />
+                      <span>{label}</span>
+                    </label>
+                  ))}
+                  {!(brief.episode_position || '') && (
+                    <span className="ml-auto rounded-full bg-indigo-50 border border-indigo-200 px-2.5 py-0.5 text-[11px] font-semibold text-indigo-700">
+                      当前自动识别：{(
+                        /上集(?:说到|讲到|提到)|接着上集|接上集|上一集(?:说到|讲到)/.test((source || '').trim().slice(0, 160))
+                        || /(?:[-—_·\s]下|[（(]下集?[）)]|下集)$/.test((project.title || '').trim())
+                      ) ? '下集（将保留前情桥）' : (
+                        /下集(?:再说|接着|继续|分解|咱们|见)|看下集|下回分解/.test((source || '').trim().slice(-180))
+                        || /(?:[-—_·\s]上|[（(]上集?[）)]|上集)$/.test((project.title || '').trim())
+                      ) ? '上集（末尾留悬念）' : '单集完整'}
+                    </span>
+                  )}
+                </div>
+              )}
+
               {mode === 'series' && (
                 <div className="flex flex-wrap items-center gap-4 rounded-xl border border-indigo-200 bg-indigo-50/50 p-3 text-sm">
                   <span className="font-semibold text-indigo-950">系列集数：</span>

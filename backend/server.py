@@ -3260,6 +3260,9 @@ async def api_project_book_recreation(pid: str, payload: dict[str, Any] = Body(d
         elif mode == "transfer":
             draft_input["transfer_target"] = brief.get("transfer_target") or ""
 
+        ep_pos = book_recreation.detect_episode_position(project.title, source, brief)
+        draft_input["episode_position"] = ep_pos
+
         if previous and previous.get("outline") and (not quick_tune or previous.get("input_signature") == signature):
             result["outline"] = draft_input["outline"] = previous["outline"]
         elif stage == "auto":
@@ -3268,7 +3271,7 @@ async def api_project_book_recreation(pid: str, payload: dict[str, Any] = Body(d
                 draft_input, book_recreation.parse_outline, reuse=not regenerate,
             )
 
-        write_system = book_recreation.build_write_prompt(brief, quick_tune=quick_tune)
+        write_system = book_recreation.build_write_prompt(brief, quick_tune=quick_tune, episode_position=ep_pos)
         if quick_tune:
             result["quick_tune"] = quick_tune
             if previous and previous.get("draft"):

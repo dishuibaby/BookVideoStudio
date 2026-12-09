@@ -23,7 +23,7 @@ VALID_MODES = frozenset({
 })
 BRIEF_LIMITS = {"author": 80, "edition": 120, "selling_points": 1200, "purchase_entry": 500,
                 "evidence": 1500, "audience": 120, "target": 120, "track": 40,
-                "retest_strategy": 40, "transfer_target": 300, "series_episodes": 10}
+                "retest_strategy": 40, "transfer_target": 300, "series_episodes": 10, "episode_position": 20}
 VALID_FINDING_LEVELS = frozenset({"keep", "rewrite", "verify", "block"})
 DEFAULT_HOOK_LABELS = ["切口一", "切口二", "切口三"]
 
@@ -281,7 +281,25 @@ def resolve_quick_tune(quick_tune: str) -> str:
     return (SKILL_RULES.get("quick_tunes") or {}).get(tune, tune)
 
 
-def build_write_prompt(brief: dict, quick_tune: str = "") -> str:
+def detect_episode_position(title: str, source: str, brief: dict | None = None) -> str:
+    explicit = str((brief or {}).get("episode_position") or "").strip()
+    if explicit in ("single", "part1", "part2"):
+        return explicit
+    head = (source or "").strip()[:160]
+    tail = (source or "").strip()[-180:]
+    clean_title = (title or "").strip()
+    if re.search(r"上集(?:说到|讲到|提到)|接着上集|接上集|上一集(?:说到|讲到)", head) or re.search(
+        r"(?:[-—_·\s]下|[（(]下集?[）)]|下集)$", clean_title
+    ):
+        return "part2"
+    if re.search(r"下集(?:再说|接着|继续|分解|咱们|见)|看下集|下回分解", tail) or re.search(
+        r"(?:[-—_·\s]上|[（(]上集?[）)]|上集)$", clean_title
+    ):
+        return "part1"
+    return "single"
+
+
+def build_write_prompt(brief: dict, quick_tune: str = "", *, episode_position: str = "") -> str:
     """Build WRITE_DRAFT prompt enriched with track guidance, voice rhythm, and quick_tune."""
     tracks = SKILL_RULES.get("tracks", {})
     raw_track = (brief or {}).get("track", "").strip()
@@ -301,6 +319,19 @@ def build_write_prompt(brief: dict, quick_tune: str = "") -> str:
     ]
     if raw_track and raw_track not in tracks:
         parts.append(f"\n- 自定义赛道补充要求：{raw_track}")
+
+    if episode_position == "part2":
+        parts.append(
+            "\n【下集前情承接规则】当前稿件属于连载「下集」："
+            "\n- 第1句仍必须用下集最强冲突或反差画面做黄金3秒钩子，严禁一上来空喊“上集说到”；"
+            "\n- 在第1句钩子之后紧跟1句不超过25字的极简前情桥（如“接着上集说，北京落不下户口，养母连夜把她接回了家——”），让老粉秒懂续集、新粉也能无缝看下去。"
+        )
+    elif episode_position == "part1":
+        parts.append(
+            "\n【上集收束留钩规则】当前稿件属于连载「上集」："
+            "\n- 保证本集故事与情绪独立成立，正常完成主题或商品承接；"
+            "\n- 结尾用1句具体的未解悬念或转折自然引出下集，不写空洞口号或强迫互动。"
+        )
 
     tune = quick_tune.strip()
     if tune:
