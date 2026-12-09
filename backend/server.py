@@ -3049,6 +3049,7 @@ async def api_project_book_recreation(pid: str, payload: dict[str, Any] = Body(d
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     regenerate = payload.get("regenerate") is True
+    reuse_outline = payload.get("reuse_outline") is True
     edited_draft = payload.get("edited_draft")
     if edited_draft is not None:
         if stage != "draft_review" or not isinstance(edited_draft, dict):
@@ -3359,11 +3360,15 @@ async def api_project_book_recreation(pid: str, payload: dict[str, Any] = Body(d
                 or re.search(r"换切口|重写提纲|重构提纲|调整结构|换角度|补齐带货|上下集", quick_tune)
             )
         )
-        if previous and previous.get("outline") and not needs_outline_rebuild and not (
-            regenerate and not quick_tune and previous.get("input_signature") != signature
+        if previous and previous.get("outline") and (
+            reuse_outline
+            or (
+                not needs_outline_rebuild
+                and not (regenerate and not quick_tune and previous.get("input_signature") != signature)
+                and (not regenerate or quick_tune or previous.get("input_signature") == signature)
+            )
         ):
-            if not regenerate or quick_tune or previous.get("input_signature") == signature:
-                result["outline"] = draft_input["outline"] = previous["outline"]
+            result["outline"] = draft_input["outline"] = previous["outline"]
         if "outline" not in result and stage == "auto":
             result["outline"] = draft_input["outline"] = await step(
                 "outline", 35, "正在换个新角度设计提纲…", book_recreation.DESIGN_OUTLINE + pure_content_notice,
@@ -3614,6 +3619,7 @@ async def api_project_split(pid: str, payload: dict[str, Any] = Body(default_fac
     if mode not in ("ai", "paragraph", "natural"):
         raise HTTPException(status_code=400, detail="请选择有效的拆镜方式")
     regenerate = payload.get("regenerate") is True
+    reuse_outline = payload.get("reuse_outline") is True
     raw_min = payload.get("min_shots")
     raw_max = payload.get("max_shots")
     min_shots = _integer_setting(raw_min, "最少镜数（min_shots）", 100) if raw_min not in (None, "") else 0

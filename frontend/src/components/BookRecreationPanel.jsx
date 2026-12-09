@@ -294,10 +294,34 @@ function AnalysisCardGrid({ analysis }) {
   );
 }
 
-function ReviewDetails({ review, pendingFixes = [], onToggleQueueFix, acked = {}, onToggleAck }) {
+function ReviewDetails({
+  review,
+  pendingFixes = [],
+  onToggleQueueFix,
+  acked = {},
+  onToggleAck,
+  onAckAll,
+  onQueueAll,
+}) {
   const [customReplies, setCustomReplies] = useState({});
+  const itemRefs = useRef({});
   if (!review) return null;
   const queuedIds = new Set(pendingFixes.map((item) => item.id));
+
+  const scrollToNextPending = (currentId) => {
+    const orderedIds = [
+      ...(review.findings || []).map((_, idx) => `f-${idx}`),
+      ...(review.questions || []).map((_, idx) => `q-${idx}`),
+    ];
+    const start = orderedIds.indexOf(currentId);
+    const nextId = orderedIds.slice(start + 1).find((id) => !acked[id] && !queuedIds.has(id));
+    if (nextId && itemRefs.current[nextId]) {
+      requestAnimationFrame(() => {
+        itemRefs.current[nextId]?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+      });
+    }
+  };
+
   const submitCustomFix = (id, label, contextText) => {
     const reply = String(customReplies[id] || '').trim();
     if (!reply || !onToggleQueueFix) return;
@@ -307,6 +331,7 @@ function ReviewDetails({ review, pendingFixes = [], onToggleQueueFix, acked = {}
       instruction: `针对「${contextText.slice(0, 60)}」，按用户确认结果处理：${reply}`,
       forceSet: true,
     });
+    scrollToNextPending(id);
   };
   return (
     <div className="space-y-3 text-xs">
@@ -328,6 +353,7 @@ function ReviewDetails({ review, pendingFixes = [], onToggleQueueFix, acked = {}
             return (
               <li
                 key={index}
+                ref={(el) => { itemRefs.current[fid] = el; }}
                 className={`rounded-xl border p-3 leading-relaxed space-y-2 transition ${
                   isAcked
                     ? 'border-slate-200 bg-slate-50/70 opacity-60'
@@ -365,7 +391,10 @@ function ReviewDetails({ review, pendingFixes = [], onToggleQueueFix, acked = {}
                     {onToggleQueueFix && !isAcked && (
                       <button
                         type="button"
-                        onClick={() => onToggleQueueFix({ id: fid, label: quote || risk.slice(0, 16), instruction })}
+                        onClick={() => {
+                          onToggleQueueFix({ id: fid, label: quote || risk.slice(0, 16), instruction });
+                          if (!isQueued) scrollToNextPending(fid);
+                        }}
                         className={`rounded-md border px-2.5 py-1 text-[11px] font-semibold transition ${
                           isQueued
                             ? 'border-indigo-500 bg-indigo-600 text-white'
@@ -378,7 +407,10 @@ function ReviewDetails({ review, pendingFixes = [], onToggleQueueFix, acked = {}
                     {onToggleAck && (
                       <button
                         type="button"
-                        onClick={() => onToggleAck(fid)}
+                        onClick={() => {
+                          onToggleAck(fid);
+                          if (!isAcked) scrollToNextPending(fid);
+                        }}
                         className={`rounded-md border px-2.5 py-1 text-[11px] font-medium transition ${
                           isAcked
                             ? 'border-emerald-300 bg-emerald-50 text-emerald-800'
@@ -415,7 +447,45 @@ function ReviewDetails({ review, pendingFixes = [], onToggleQueueFix, acked = {}
         </ul>
       )}
       {Boolean(review.questions?.length) && (
-        <ul className="space-y-2 pt-1">
+        <div className="space-y-2 pt-1">
+          {(onAckAll || onQueueAll) && (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-200 bg-amber-50/90 px-2.5 py-1.5">
+              <span className="text-[11px] font-bold text-amber-950">
+                待核实内容（共 {review.questions.length} 项）
+              </span>
+              <div className="flex items-center gap-1.5">
+                {onQueueAll && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const items = review.questions
+                        .map((q, idx) => ({
+                          id: `q-${idx}`,
+                          label: `待核实${idx + 1}`,
+                          instruction: `对于无法核实的细节（${q.slice(0, 60)}），改为温和的“年代故事演绎/概括表达”，不做未核实的史实或官方背书`,
+                          forceSet: true,
+                        }))
+                        .filter((item) => !acked[item.id]);
+                      onQueueAll(items);
+                    }}
+                    className="rounded border border-indigo-300 bg-white px-2 py-0.5 text-[11px] font-semibold text-indigo-800 hover:bg-indigo-50"
+                  >
+                    一键全部保守改写
+                  </button>
+                )}
+                {onAckAll && (
+                  <button
+                    type="button"
+                    onClick={() => onAckAll(review.questions.map((_, idx) => `q-${idx}`))}
+                    className="rounded border border-amber-300 bg-white px-2 py-0.5 text-[11px] font-semibold text-amber-900 hover:bg-amber-100/70"
+                  >
+                    一键全部已核实
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
+          <ul className="space-y-2">
           {review.questions.map((question, index) => {
             const qid = `q-${index}`;
             const qAcked = Boolean(acked[qid]);
@@ -424,6 +494,7 @@ function ReviewDetails({ review, pendingFixes = [], onToggleQueueFix, acked = {}
             return (
               <li
                 key={index}
+                ref={(el) => { itemRefs.current[qid] = el; }}
                 className={`flex flex-col gap-2 rounded-xl border border-amber-200/90 bg-amber-50/75 px-3 py-2.5 text-amber-950 ${
                   qAcked ? 'opacity-55' : ''
                 }`}
@@ -438,7 +509,10 @@ function ReviewDetails({ review, pendingFixes = [], onToggleQueueFix, acked = {}
                   {onToggleQueueFix && !qAcked && (
                     <button
                       type="button"
-                      onClick={() => onToggleQueueFix({ id: qid, label: `待核实${index + 1}`, instruction: conservativeInstruction })}
+                      onClick={() => {
+                        onToggleQueueFix({ id: qid, label: `待核实${index + 1}`, instruction: conservativeInstruction });
+                        if (!qQueued) scrollToNextPending(qid);
+                      }}
                       className={`rounded-md border px-2.5 py-1 text-[11px] font-semibold transition ${
                         qQueued
                           ? 'border-indigo-500 bg-indigo-600 text-white'
@@ -451,7 +525,10 @@ function ReviewDetails({ review, pendingFixes = [], onToggleQueueFix, acked = {}
                   {onToggleAck && (
                     <button
                       type="button"
-                      onClick={() => onToggleAck(qid)}
+                      onClick={() => {
+                        onToggleAck(qid);
+                        if (!qAcked) scrollToNextPending(qid);
+                      }}
                       className={`rounded-md border px-2.5 py-1 text-[11px] font-medium ${
                         qAcked
                           ? 'border-emerald-300 bg-emerald-50 text-emerald-800'
@@ -484,7 +561,8 @@ function ReviewDetails({ review, pendingFixes = [], onToggleQueueFix, acked = {}
               </li>
             );
           })}
-        </ul>
+          </ul>
+        </div>
       )}
     </div>
   );
@@ -597,6 +675,13 @@ export default function BookRecreationPanel({
   }, [taskId]);
 
   const toggleFindingAck = (key) => setAckedFindings((prev) => ({ ...prev, [key]: !prev[key] }));
+  const ackAllQuestions = (ids) => {
+    setAckedFindings((prev) => {
+      const next = { ...prev };
+      ids.forEach((id) => { next[id] = true; });
+      return next;
+    });
+  };
   const toggleQueueFix = (item) => {
     setPendingFixes((prev) => {
       const exists = prev.some((x) => x.id === item.id);
@@ -606,11 +691,18 @@ export default function BookRecreationPanel({
       return exists ? prev.filter((x) => x.id !== item.id) : [...prev, item];
     });
   };
+  const queueAllQuestions = (items) => {
+    setPendingFixes((prev) => {
+      const byId = new Map(prev.map((x) => [x.id, x]));
+      items.forEach((it) => byId.set(it.id, it));
+      return Array.from(byId.values());
+    });
+  };
   const applyPendingFixes = async () => {
     if (!pendingFixes.length || off) return;
     const combined = pendingFixes.map((x, idx) => `${idx + 1}. ${x.instruction}`).join('；');
-    setPendingFixes([]);
-    await run('auto', false, null, combined.slice(0, 1180));
+    const ok = await run('auto', false, null, combined.slice(0, 1180));
+    if (ok) setPendingFixes([]);
   };
   const [publishData, setPublishData] = useState({
     views: '', three_second_retention: '', completion_rate: '',
@@ -756,7 +848,7 @@ export default function BookRecreationPanel({
     if (index !== view) requestAnimationFrame(() => heading.current?.focus());
   }
 
-  async function run(step, regenerate = false, editedDraft = null, quickTune = '') {
+  async function run(step, regenerate = false, editedDraft = null, quickTune = '', extraPayload = {}) {
     setBusy(true);
     setError('');
     const isQuickTuneWithDraft = Boolean(quickTune && outcome?.draft);
@@ -765,9 +857,12 @@ export default function BookRecreationPanel({
       setStage(needOutline ? '已跳过原稿检查，正在从第 2 步重构提纲…' : '已跳过前两步，正在从第 3 步改写正文…');
       setTaskProgress({ phase: needOutline ? 'outline' : 'write_draft', percent: needOutline ? 30 : 48 });
     } else if (step === 'auto' && outcome?.source_review) {
-      const skipOutline = !configStale && Boolean(outcome?.outline);
+      const skipOutline = Boolean(extraPayload?.reuse_outline) || (!configStale && !regenerate && Boolean(outcome?.outline));
       setStage(skipOutline ? '已复用原稿检查与提纲，正在第 3 步改写正文…' : '已复用第 1 步原稿检查，正在第 2 步设计提纲…');
       setTaskProgress({ phase: skipOutline ? 'write_draft' : 'outline', percent: skipOutline ? 45 : 30 });
+    } else if (step === 'draft_review') {
+      setStage('正在直接复查当前成稿与合规风险…');
+      setTaskProgress({ phase: 'draft_review', percent: 75 });
     } else {
       setStage('正在保存资料并启动第 1 步检查…');
       setTaskProgress({ phase: 'source_review', percent: 8 });
@@ -778,7 +873,7 @@ export default function BookRecreationPanel({
     try {
       const saved = await saveProject({ book_recreation_brief: brief }, true);
       if (!saved) throw new Error('请先保存项目');
-      if (abort.signal.aborted) return;
+      if (abort.signal.aborted) return false;
       const submission = await api.post(`/api/projects/${saved.id}/copy/recreate`, {
         mode,
         source_mode: sourceMode,
@@ -789,6 +884,7 @@ export default function BookRecreationPanel({
         ...(mode === 'iterate' ? { publish_data: publishData } : {}),
         ...(quickTune ? { quick_tune: quickTune } : {}),
         ...(editedDraft && { edited_draft: editedDraft }),
+        ...extraPayload,
       });
       setTaskId(submission.task_id);
       const completed = await pollTask(
@@ -813,8 +909,10 @@ export default function BookRecreationPanel({
         }
       }
       if (quickTune) setCustomTune('');
+      return true;
     } catch (err) {
       if (!abort.signal.aborted) setError(err.message || '图书二创失败');
+      return false;
     } finally {
       if (!abort.signal.aborted) setBusy(false);
     }
@@ -1144,6 +1242,8 @@ export default function BookRecreationPanel({
                   onToggleQueueFix={toggleQueueFix}
                   acked={ackedFindings}
                   onToggleAck={toggleFindingAck}
+                  onAckAll={ackAllQuestions}
+                  onQueueAll={queueAllQuestions}
                 />
               )}
             </div>
@@ -1332,7 +1432,10 @@ export default function BookRecreationPanel({
               className="wb-select h-[30px] w-36 sm:w-44 py-0.5 px-2 text-xs"
               disabled={off}
               value={project.llm_models?.copy || ''}
-              onChange={(e) => editProject({ llm_models: { ...project.llm_models, copy: e.target.value } })}
+              onChange={(e) => {
+                setError('');
+                updateProject({ llm_models: { ...project.llm_models, copy: e.target.value } });
+              }}
             >
               <option value="">模型：跟随默认</option>
               {llmModels.map((m) => <option key={m.value} value={m.value}>{m.label}</option>)}
@@ -2125,8 +2228,8 @@ export default function BookRecreationPanel({
 
             </div>
 
-            {/* Step 3: Big emerald CTA */}
-            <div className="pt-1">
+            {/* Step 3: Big emerald CTA + focused action bar */}
+            <div className="pt-1 space-y-2">
               <button
                 type="button"
                 disabled={
@@ -2141,8 +2244,40 @@ export default function BookRecreationPanel({
               >
                 {busy
                   ? `${stage || '正在生成中…'} (${Math.round(taskProgress.percent || 0)}%)`
-                  : (MODE_CTA_LABEL[mode] || '一键帮我改写成爆款')}
+                  : (mode === 'recreate' && outcome?.draft ? '换新提纲重新改写' : (MODE_CTA_LABEL[mode] || '一键帮我改写成爆款'))}
               </button>
+              {mode === 'recreate' && outcome && (
+                <div className="flex flex-wrap items-center gap-2 text-xs">
+                  {outcome.outline && (
+                    <button
+                      type="button"
+                      disabled={off}
+                      onClick={() => run('auto', true, null, '', { reuse_outline: true })}
+                      className="wb-btn-secondary flex-1 min-w-[110px] py-1.5 text-xs"
+                    >
+                      仅重写正文
+                    </button>
+                  )}
+                  {outcome.draft && (
+                    <button
+                      type="button"
+                      disabled={off}
+                      onClick={() => run('draft_review', true)}
+                      className="wb-btn-secondary flex-1 min-w-[110px] py-1.5 text-xs"
+                    >
+                      仅复查体检
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    disabled={off || !source?.trim()}
+                    onClick={() => run('source_review', true)}
+                    className="wb-btn-secondary flex-1 min-w-[100px] py-1.5 text-xs"
+                  >
+                    重查原稿
+                  </button>
+                </div>
+              )}
             </div>
 
             {/* Check-only result */}
