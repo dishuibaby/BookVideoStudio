@@ -441,18 +441,18 @@ function ReviewDetails({ review, pendingFixes = [], onToggleQueueFix, acked = {}
   );
 }
 
-function ShotTextBox({ text, largeText, onToggleLarge, extraRight }) {
+function ShotTextBox({ text, largeText, onToggleLarge, extraRight, fillHeight = false }) {
   const shots = useMemo(() => splitShots(text), [text]);
   return (
-    <div className="rounded-xl border border-slate-200 bg-white">
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 bg-slate-50 px-3 py-2">
+    <div className={`rounded-xl border border-slate-200 bg-white ${fillHeight ? 'flex-1 min-h-0 flex flex-col' : ''}`}>
+      <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-slate-200 bg-slate-50 px-3 py-2">
         <span className="text-xs font-semibold text-slate-700">文案段落预览（共 {shots.length} 段）</span>
         <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
             onClick={onToggleLarge}
             aria-pressed={largeText}
-            className={`min-h-[36px] rounded-lg border px-2.5 py-1 text-xs font-medium transition ${
+            className={`min-h-[32px] rounded-lg border px-2.5 py-1 text-xs font-medium transition ${
               largeText
                 ? 'border-indigo-500 bg-indigo-50 text-indigo-800'
                 : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-50'
@@ -466,7 +466,7 @@ function ShotTextBox({ text, largeText, onToggleLarge, extraRight }) {
       <div
         tabIndex={0}
         aria-label="改编文案全文"
-        className={`h-[52vh] max-h-[540px] min-h-[280px] overflow-y-auto p-4 space-y-3 ${
+        className={`${fillHeight ? 'flex-1 min-h-0' : 'h-[52vh] max-h-[540px] min-h-[280px]'} overflow-y-auto p-4 space-y-3 ${
           largeText ? 'text-xl leading-loose' : 'text-base leading-relaxed'
         }`}
       >
@@ -538,6 +538,7 @@ export default function BookRecreationPanel({
   const [episodeIndex, setEpisodeIndex] = useState(0);
   const [showMoreModes, setShowMoreModes] = useState(false);
   const [inspectStep, setInspectStep] = useState(null);
+  const [copyMenuOpen, setCopyMenuOpen] = useState(false);
   const [ackedFindings, setAckedFindings] = useState({});
   const [pendingFixes, setPendingFixes] = useState([]);
 
@@ -1004,12 +1005,6 @@ export default function BookRecreationPanel({
                   复制选中标题
                 </button>
               </div>
-              <div className="flex flex-col items-center justify-center rounded-xl bg-gradient-to-br from-slate-800 via-slate-900 to-indigo-950 px-4 py-3 text-center text-white shadow-inner">
-                <p className="text-sm font-bold leading-snug">{draft.titles[coverIndex]}</p>
-                {draft.cover_subtitles?.[coverIndex] && (
-                  <p className="mt-1 text-xs text-amber-200">{draft.cover_subtitles[coverIndex]}</p>
-                )}
-              </div>
               <div className="space-y-1.5">
                 {draft.titles.map((title, index) => {
                   const subtitle = draft.cover_subtitles?.[index] || '';
@@ -1110,30 +1105,51 @@ export default function BookRecreationPanel({
           原稿 {sourceLength} 字 · 成稿 {length} 字
           {sourceLength > 0 && length !== sourceLength && `（${length > sourceLength ? '+' : '−'}${Math.round(Math.abs(length - sourceLength) * 100 / sourceLength)}%）`}
         </span>
-        <button type="button" className="wb-btn-secondary min-h-[44px]" disabled={off} onClick={editCandidate}>
+        <div className="relative">
+          <button
+            type="button"
+            className="wb-btn-secondary min-h-[40px] text-xs"
+            onClick={() => setCopyMenuOpen((v) => !v)}
+          >
+            外部复制 ▾
+          </button>
+          {copyMenuOpen && (
+            <div className="absolute right-0 bottom-full z-20 mb-1 w-44 rounded-xl border border-slate-200 bg-white py-1 shadow-lg">
+              <button
+                type="button"
+                className="block w-full px-3 py-2 text-left text-xs text-slate-700 hover:bg-slate-50"
+                onClick={() => {
+                  setCopyMenuOpen(false);
+                  copyWorkbenchText(candidateText, notify);
+                }}
+              >
+                复制字幕正文（正确汉字）
+              </button>
+              <button
+                type="button"
+                className="block w-full px-3 py-2 text-left text-xs text-slate-700 hover:bg-slate-50"
+                onClick={async () => {
+                  setCopyMenuOpen(false);
+                  await navigator.clipboard?.writeText(toTtsHomophoneText(candidateText));
+                  notify?.('已复制配音稿（多音字已转为无歧义谐音）', 'success');
+                }}
+              >
+                复制配音稿（谐音代读）
+              </button>
+            </div>
+          )}
+        </div>
+        <button type="button" className="wb-btn-secondary min-h-[40px] text-xs" disabled={off} onClick={editCandidate}>
           修改候选
         </button>
-        <button type="button" className="wb-btn-secondary min-h-[44px]" onClick={() => copyWorkbenchText(candidateText, notify)}>
-          复制字幕正文
-        </button>
-        <button
-          type="button"
-          className="wb-btn-secondary min-h-[44px]"
-          onClick={async () => {
-            await navigator.clipboard?.writeText(toTtsHomophoneText(candidateText));
-            notify?.('已复制配音稿（多音字已转为无歧义谐音）', 'success');
-          }}
-        >
-          复制配音稿（谐音）
-        </button>
         {adoptedSelection ? (
-          <button type="button" className="wb-btn-secondary min-h-[44px]" disabled={off} onClick={onOpenVersions}>
+          <button type="button" className="wb-btn-secondary min-h-[40px] text-xs" disabled={off} onClick={onOpenVersions}>
             查看稿件版本
           </button>
         ) : (
           <button
             type="button"
-            className={onReturnDraft ? 'wb-btn-secondary min-h-[44px]' : 'wb-btn-primary min-h-[44px]'}
+            className={onReturnDraft ? 'wb-btn-secondary min-h-[40px] text-xs' : 'wb-btn-primary min-h-[40px] text-xs'}
             disabled={off}
             onClick={() => adopt(false)}
           >
@@ -1141,8 +1157,8 @@ export default function BookRecreationPanel({
           </button>
         )}
         {onReturnDraft && (
-          <button type="button" className="wb-btn-primary min-h-[44px]" disabled={off} onClick={() => adopt(true)}>
-            带回项目
+          <button type="button" className="wb-btn-primary min-h-[40px] text-xs" disabled={off} onClick={() => adopt(true)}>
+            带回项目去分镜 →
           </button>
         )}
       </div>
@@ -2193,13 +2209,13 @@ export default function BookRecreationPanel({
           </div>
         )}
 
-        {/* EXPERT 6-STEP MODE (Widescreen Left-Right Split aligned with Simple Mode) */}
+        {/* EXPERT 6-STEP MODE (Fixed-Viewport Left-Right Split with Independent Scroll) */}
         {!displayedVersion && expertMode && (
           <div className="space-y-4">
             {view === 0 && (
-              <div className="grid gap-5 xl:grid-cols-12 items-start">
-                <div className="xl:col-span-6 space-y-3">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="grid gap-4 xl:grid-cols-12 items-stretch">
+                <div className="xl:col-span-6 flex flex-col gap-3 rounded-xl border border-slate-200/90 bg-white p-3.5 xl:h-[calc(100vh-245px)] xl:min-h-[480px] xl:max-h-[700px]">
+                  <div className="flex shrink-0 flex-wrap items-center justify-between gap-2">
                     <div className="flex items-center gap-2">
                       <span className="text-sm font-bold text-slate-900">参考原稿</span>
                       <div className="inline-flex rounded-lg border border-slate-200 bg-slate-50 p-0.5 text-xs">
@@ -2224,7 +2240,7 @@ export default function BookRecreationPanel({
                     {project.draft_text?.trim() && (
                       <select
                         aria-label="使用哪份稿件"
-                        className="wb-select min-h-[34px] text-xs"
+                        className="wb-select min-h-[32px] py-0.5 text-xs"
                         disabled={off}
                         value={sourceMode}
                         onChange={(e) => { setSourceMode(e.target.value); markFieldChanged(); }}
@@ -2234,138 +2250,140 @@ export default function BookRecreationPanel({
                       </select>
                     )}
                   </div>
-                  <textarea
-                    className="wb-input min-h-[360px] w-full text-[15px] leading-relaxed"
-                    disabled={off}
-                    value={source || ''}
-                    placeholder="粘贴要检查的文案…"
-                    onChange={(e) => editProject({ [sourceMode === 'original' ? 'source_text' : 'draft_text']: e.target.value })}
-                  />
-                  <div className="rounded-xl border border-slate-200 bg-slate-50/40 p-3 space-y-2.5">
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <span className="text-xs font-bold text-slate-800">补充卖点、购买入口与出处</span>
-                      {(() => {
-                        const detected = extractBookAndAuthor(source);
-                        const needBook = detected.book && !String(project.book_name || '').trim();
-                        const needAuthor = detected.author && !String(brief.author || '').trim();
-                        if (!needBook && !needAuthor) return null;
-                        return (
+                  <div className="flex-1 min-h-0 flex flex-col gap-2.5 overflow-y-auto pr-1">
+                    <textarea
+                      className="wb-input min-h-[220px] flex-1 w-full resize-none text-[15px] leading-relaxed"
+                      disabled={off}
+                      value={source || ''}
+                      placeholder="粘贴要检查的文案…"
+                      onChange={(e) => editProject({ [sourceMode === 'original' ? 'source_text' : 'draft_text']: e.target.value })}
+                    />
+                    <div className="shrink-0 rounded-xl border border-slate-200 bg-slate-50/50 p-3 space-y-2">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="text-xs font-bold text-slate-800">补充卖点、购买入口与出处</span>
+                        {(() => {
+                          const detected = extractBookAndAuthor(source);
+                          const needBook = detected.book && !String(project.book_name || '').trim();
+                          const needAuthor = detected.author && !String(brief.author || '').trim();
+                          if (!needBook && !needAuthor) return null;
+                          return (
+                            <button
+                              type="button"
+                              disabled={off}
+                              onClick={() => {
+                                if (needBook) editProject({ book_name: detected.book });
+                                if (needAuthor) updateBrief({ author: detected.author });
+                              }}
+                              className="rounded-full border border-indigo-200 bg-indigo-50 px-2.5 py-0.5 text-[11px] font-semibold text-indigo-700 hover:bg-indigo-100"
+                            >
+                              识别填入：{needBook ? `《${detected.book}》` : ''}{needAuthor ? ` · ${detected.author}` : ''}
+                            </button>
+                          );
+                        })()}
+                      </div>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="text-xs text-slate-600">入口：</span>
+                        {PURCHASE_ENTRY_PRESETS.map((preset) => (
                           <button
+                            key={preset}
                             type="button"
                             disabled={off}
-                            onClick={() => {
-                              if (needBook) editProject({ book_name: detected.book });
-                              if (needAuthor) updateBrief({ author: detected.author });
-                            }}
-                            className="rounded-full border border-indigo-200 bg-indigo-50 px-2.5 py-0.5 text-[11px] font-semibold text-indigo-700 hover:bg-indigo-100"
+                            onClick={() => updateBrief({ purchase_entry: preset })}
+                            className={`rounded-md border px-2 py-0.5 text-xs font-medium ${
+                              brief.purchase_entry === preset
+                                ? 'border-indigo-500 bg-indigo-50 text-indigo-800'
+                                : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-50'
+                            }`}
                           >
-                            识别填入：{needBook ? `《${detected.book}》` : ''}{needAuthor ? ` · ${detected.author}` : ''}
+                            {preset}
                           </button>
-                        );
-                      })()}
-                    </div>
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <span className="text-xs text-slate-600">入口：</span>
-                      {PURCHASE_ENTRY_PRESETS.map((preset) => (
-                        <button
-                          key={preset}
-                          type="button"
+                        ))}
+                        <input
+                          className="wb-input min-h-[30px] flex-1 min-w-[140px] py-0.5 text-xs"
+                          maxLength={500}
                           disabled={off}
-                          onClick={() => updateBrief({ purchase_entry: preset })}
-                          className={`rounded-md border px-2 py-0.5 text-xs font-medium ${
-                            brief.purchase_entry === preset
-                              ? 'border-indigo-500 bg-indigo-50 text-indigo-800'
-                              : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-50'
-                          }`}
-                        >
-                          {preset}
-                        </button>
-                      ))}
-                      <input
-                        className="wb-input min-h-[30px] flex-1 min-w-[140px] py-0.5 text-xs"
-                        maxLength={500}
-                        disabled={off}
-                        placeholder="或输入购买入口"
-                        value={brief.purchase_entry || ''}
-                        onChange={(e) => updateBrief({ purchase_entry: e.target.value })}
-                      />
-                    </div>
-                    <div className="grid gap-2 sm:grid-cols-2">
-                      {BRIEF_EXTRA_FIELDS.map(([key, label, limit]) => (
-                        <label key={key} className="block space-y-0.5 text-xs">
-                          <span className="text-slate-600">{label}</span>
-                          <input
-                            className="wb-input min-h-[32px] w-full py-0.5 text-xs"
+                          placeholder="或输入购买入口"
+                          value={brief.purchase_entry || ''}
+                          onChange={(e) => updateBrief({ purchase_entry: e.target.value })}
+                        />
+                      </div>
+                      <div className="grid gap-2 sm:grid-cols-2">
+                        {BRIEF_EXTRA_FIELDS.map(([key, label, limit]) => (
+                          <label key={key} className="block space-y-0.5 text-xs">
+                            <span className="text-slate-600">{label}</span>
+                            <input
+                              className="wb-input min-h-[30px] w-full py-0.5 text-xs"
+                              disabled={off}
+                              value={brief[key] || ''}
+                              maxLength={limit}
+                              onChange={(e) => updateBrief({ [key]: e.target.value })}
+                            />
+                          </label>
+                        ))}
+                      </div>
+                      <div className="grid gap-2 sm:grid-cols-2">
+                        <label className="block space-y-0.5 text-xs">
+                          <span className="text-slate-600">已核实卖点（留空自动提炼）</span>
+                          <textarea
+                            className="wb-input w-full text-xs"
+                            rows={2}
+                            maxLength={1200}
                             disabled={off}
-                            value={brief[key] || ''}
-                            maxLength={limit}
-                            onChange={(e) => updateBrief({ [key]: e.target.value })}
+                            value={brief.selling_points || ''}
+                            onChange={(e) => updateBrief({ selling_points: e.target.value })}
                           />
                         </label>
-                      ))}
-                    </div>
-                    <div className="grid gap-2 sm:grid-cols-2">
-                      <label className="block space-y-0.5 text-xs">
-                        <span className="text-slate-600">已核实卖点（留空自动提炼）</span>
-                        <textarea
-                          className="wb-input w-full text-xs"
-                          rows={2}
-                          maxLength={1200}
-                          disabled={off}
-                          value={brief.selling_points || ''}
-                          onChange={(e) => updateBrief({ selling_points: e.target.value })}
-                        />
-                      </label>
-                      <label className="block space-y-0.5 text-xs">
-                        <span className="text-slate-600">出处或商品页依据（选填）</span>
-                        <textarea
-                          className="wb-input w-full text-xs"
-                          rows={2}
-                          maxLength={1500}
-                          disabled={off}
-                          value={brief.evidence || ''}
-                          onChange={(e) => updateBrief({ evidence: e.target.value })}
-                        />
-                      </label>
+                        <label className="block space-y-0.5 text-xs">
+                          <span className="text-slate-600">出处或商品页依据（选填）</span>
+                          <textarea
+                            className="wb-input w-full text-xs"
+                            rows={2}
+                            maxLength={1500}
+                            disabled={off}
+                            value={brief.evidence || ''}
+                            onChange={(e) => updateBrief({ evidence: e.target.value })}
+                          />
+                        </label>
+                      </div>
                     </div>
                   </div>
-                  <div className="flex flex-wrap justify-end gap-2">
+                  <div className="flex shrink-0 flex-wrap justify-end gap-2 border-t border-slate-100 pt-2.5">
                     <button
                       type="button"
-                      className={sourceReview && mode === 'recreate' ? 'wb-btn-secondary min-h-[40px] text-xs' : 'wb-btn-primary min-h-[40px] text-xs'}
+                      className={sourceReview && mode === 'recreate' ? 'wb-btn-secondary min-h-[38px] text-xs' : 'wb-btn-primary min-h-[38px] text-xs'}
                       disabled={off || !source?.trim()}
                       onClick={() => run('source_review', Boolean(sourceReview))}
                     >
                       {sourceReview ? '重新检查原稿' : '第 1 步：开始检查原稿'}
                     </button>
                     {sourceReview && mode === 'recreate' && (
-                      <button type="button" className="wb-btn-primary min-h-[40px] text-xs" onClick={() => goTo(1)}>
+                      <button type="button" className="wb-btn-primary min-h-[38px] text-xs" onClick={() => goTo(1)}>
                         下一步：拆解原稿 →
                       </button>
                     )}
                   </div>
                 </div>
-                <div className="xl:col-span-6 space-y-3">
+                <div className="xl:col-span-6 flex flex-col rounded-xl border border-slate-200/90 bg-slate-50/70 p-3.5 xl:h-[calc(100vh-245px)] xl:min-h-[480px] xl:max-h-[700px]">
                   {sourceReview ? (
-                    <div className="space-y-3 rounded-xl border border-slate-200 bg-slate-50/70 p-4">
-                      <div className="flex items-center justify-between gap-2">
+                    <>
+                      <div className="flex shrink-0 items-center justify-between gap-2 pb-2.5 border-b border-slate-200/80">
                         <h4 className="text-sm font-bold text-slate-900">原稿检查结果</h4>
                         <span className="rounded-full bg-slate-200/80 px-2.5 py-0.5 text-[11px] font-semibold text-slate-700">
                           {sourceReview.findings?.length || 0} 项提醒 · {sourceReview.facts?.length || 0} 条可用事实
                         </span>
                       </div>
-                      <ReviewDetails review={sourceReview} />
-                      {Boolean(sourceReview.facts?.length) && mode === 'recreate' && (
-                        <div className="border-t border-slate-200 pt-3 space-y-2">
-                          <h5 className="text-xs font-bold text-slate-900">可保留的真实内容</h5>
-                          <div className="max-h-[340px] overflow-y-auto pr-1">
+                      <div className="flex-1 min-h-0 overflow-y-auto pt-3 pr-1 space-y-3">
+                        <ReviewDetails review={sourceReview} />
+                        {Boolean(sourceReview.facts?.length) && mode === 'recreate' && (
+                          <div className="border-t border-slate-200 pt-3 space-y-2">
+                            <h5 className="text-xs font-bold text-slate-900">可保留的真实内容</h5>
                             <FactList items={sourceReview.facts} />
                           </div>
-                        </div>
-                      )}
-                    </div>
+                        )}
+                      </div>
+                    </>
                   ) : (
-                    <div className="rounded-xl border border-dashed border-slate-200 bg-slate-50/50 p-6 text-xs text-slate-500">
+                    <div className="flex flex-1 items-center justify-center rounded-xl border border-dashed border-slate-200 bg-white/60 p-6 text-xs text-slate-500">
                       点击左侧「开始检查原稿」后，错别字纠错、风险提示与可保留事实将显示在这里，方便左右对照。
                     </div>
                   )}
@@ -2387,9 +2405,9 @@ export default function BookRecreationPanel({
             )}
 
             {view === 1 && (
-              <div className="grid gap-5 xl:grid-cols-12 items-start">
-                <div className="xl:col-span-5 rounded-xl border border-slate-200 bg-slate-50/70 p-4 space-y-2.5 text-xs">
-                  <div className="flex items-center justify-between gap-2">
+              <div className="grid gap-4 xl:grid-cols-12 items-stretch">
+                <div className="xl:col-span-5 flex flex-col rounded-xl border border-slate-200 bg-slate-50/70 p-3.5 text-xs xl:h-[calc(100vh-245px)] xl:min-h-[480px] xl:max-h-[700px]">
+                  <div className="flex shrink-0 items-center justify-between gap-2 pb-2.5 border-b border-slate-200/80">
                     <h4 className="text-sm font-bold text-slate-900">原稿核查参考</h4>
                     {sourceReview?.facts?.length > 0 && (
                       <span className="rounded-full bg-teal-600/12 px-2 py-0.5 text-[11px] font-semibold text-teal-800">
@@ -2397,26 +2415,28 @@ export default function BookRecreationPanel({
                       </span>
                     )}
                   </div>
-                  {sourceReview?.facts?.length ? (
-                    <div className="max-h-[560px] overflow-y-auto pr-1">
+                  <div className="flex-1 min-h-0 overflow-y-auto pt-3 pr-1">
+                    {sourceReview?.facts?.length ? (
                       <FactList items={sourceReview.facts} />
-                    </div>
-                  ) : (
-                    <p className="text-slate-500">{source?.trim() ? `当前原稿共 ${sourceLength} 字，可直接点击右侧「开始拆解」。` : '请先在第 1 步填入原稿。'}</p>
-                  )}
+                    ) : (
+                      <p className="text-slate-500">{source?.trim() ? `当前原稿共 ${sourceLength} 字，可直接点击右侧「开始拆解」。` : '请先在第 1 步填入原稿。'}</p>
+                    )}
+                  </div>
                 </div>
-                <div className="xl:col-span-7 space-y-3">
-                  {analysis ? (
-                    <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-4 space-y-2.5">
-                      <h4 className="text-sm font-bold text-slate-900">爆款结构拆解卡</h4>
+                <div className="xl:col-span-7 flex flex-col rounded-xl border border-slate-200 bg-slate-50/70 p-3.5 xl:h-[calc(100vh-245px)] xl:min-h-[480px] xl:max-h-[700px]">
+                  <div className="flex shrink-0 items-center justify-between gap-2 pb-2.5 border-b border-slate-200/80">
+                    <h4 className="text-sm font-bold text-slate-900">爆款结构拆解卡</h4>
+                  </div>
+                  <div className="flex-1 min-h-0 overflow-y-auto pt-3 pr-1">
+                    {analysis ? (
                       <AnalysisCardGrid analysis={analysis} />
-                    </div>
-                  ) : (
-                    <div className="rounded-xl border border-dashed border-slate-200 bg-slate-50/50 p-6 text-xs text-slate-500">
-                      分析选题、开头悬念、段落推进和商品承接，生成一张可用于二创的结构交接卡。
-                    </div>
-                  )}
-                  <div className="flex flex-wrap justify-between gap-2">
+                    ) : (
+                      <div className="flex h-full min-h-[220px] items-center justify-center rounded-xl border border-dashed border-slate-200 bg-white/60 p-6 text-xs text-slate-500">
+                        分析选题、开头悬念、段落推进和商品承接，生成一张可用于二创的结构交接卡。
+                      </div>
+                    )}
+                  </div>
+                  <div className="flex shrink-0 flex-wrap justify-between gap-2 border-t border-slate-200/80 pt-2.5 mt-2.5">
                     <button type="button" className="wb-btn-secondary min-h-[38px] text-xs" onClick={() => goTo(0)}>
                       ← 上一步
                     </button>
@@ -2450,57 +2470,77 @@ export default function BookRecreationPanel({
             )}
 
             {view === 2 && prerequisite === null && (
-              <div className="grid gap-5 xl:grid-cols-12 items-start">
-                <div className="xl:col-span-5 rounded-xl border border-slate-200 bg-slate-50/60 p-4 space-y-2 text-xs">
-                  <h4 className="text-sm font-bold text-slate-900">参考结构与卖点</h4>
-                  {analysis ? (
-                    <>
-                      <p className="text-slate-700">{analysis.summary}</p>
-                      {analysis.beats?.length > 0 && (
-                        <p className="text-slate-600"><span className="font-semibold">原稿推进：</span>{analysis.beats.join(' → ')}</p>
-                      )}
-                    </>
-                  ) : (
-                    <p className="text-slate-500">已基于第 1 步原稿检查结果准备设计新切口与提纲。</p>
-                  )}
+              <div className="grid gap-4 xl:grid-cols-12 items-stretch">
+                <div className="xl:col-span-5 flex flex-col rounded-xl border border-slate-200 bg-slate-50/70 p-3.5 text-xs xl:h-[calc(100vh-245px)] xl:min-h-[480px] xl:max-h-[700px]">
+                  <div className="flex shrink-0 items-center justify-between gap-2 pb-2.5 border-b border-slate-200/80">
+                    <h4 className="text-sm font-bold text-slate-900">参考结构与卖点</h4>
+                  </div>
+                  <div className="flex-1 min-h-0 overflow-y-auto pt-3 pr-1 space-y-2.5">
+                    {analysis ? (
+                      <>
+                        <div className="rounded-xl border border-slate-200 bg-white p-2.5 text-slate-700 leading-relaxed">
+                          {analysis.summary}
+                        </div>
+                        {analysis.beats?.length > 0 && (
+                          <ol className="space-y-1.5">
+                            {analysis.beats.map((b, i) => (
+                              <li key={i} className="flex items-start gap-2 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-slate-700 leading-relaxed">
+                                <span className="mt-0.5 inline-flex h-4 min-w-[18px] shrink-0 items-center justify-center rounded bg-indigo-100 px-1 text-[10px] font-bold text-indigo-800">
+                                  {i + 1}
+                                </span>
+                                <span>{b}</span>
+                              </li>
+                            ))}
+                          </ol>
+                        )}
+                      </>
+                    ) : (
+                      <p className="text-slate-500">已基于第 1 步原稿检查结果准备设计新切口与提纲。</p>
+                    )}
+                  </div>
                 </div>
-                <div className="xl:col-span-7 space-y-3">
-                  {outline ? (
-                    <div className="space-y-3 rounded-xl border border-slate-200 bg-slate-50/70 p-4 text-xs">
-                      <div className="rounded-xl border border-indigo-200/80 bg-indigo-50/70 p-3 space-y-1">
-                        <span className="inline-block rounded bg-indigo-600 px-1.5 py-0.5 text-[10px] font-bold text-white">
-                          新切口
-                        </span>
-                        <p className="text-indigo-950 font-medium leading-relaxed">{outline.angle}</p>
+                <div className="xl:col-span-7 flex flex-col rounded-xl border border-slate-200 bg-slate-50/70 p-3.5 text-xs xl:h-[calc(100vh-245px)] xl:min-h-[480px] xl:max-h-[700px]">
+                  <div className="flex shrink-0 items-center justify-between gap-2 pb-2.5 border-b border-slate-200/80">
+                    <h4 className="text-sm font-bold text-slate-900">重构提纲</h4>
+                  </div>
+                  <div className="flex-1 min-h-0 overflow-y-auto pt-3 pr-1">
+                    {outline ? (
+                      <div className="space-y-3">
+                        <div className="rounded-xl border border-indigo-200/80 bg-indigo-50/70 p-3 space-y-1">
+                          <span className="inline-block rounded bg-indigo-600 px-1.5 py-0.5 text-[10px] font-bold text-white">
+                            新切口
+                          </span>
+                          <p className="text-indigo-950 font-medium leading-relaxed">{outline.angle}</p>
+                        </div>
+                        <div className="space-y-1.5">
+                          <span className="inline-block rounded bg-slate-700 px-1.5 py-0.5 text-[10px] font-bold text-white">
+                            段落安排（共 {outline.beats.length} 段）
+                          </span>
+                          <ol className="space-y-1.5">
+                            {outline.beats.map((beat, idx) => (
+                              <li key={idx} className="flex items-start gap-2.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-slate-800 leading-relaxed">
+                                <span className="mt-0.5 inline-flex h-5 min-w-[22px] shrink-0 items-center justify-center rounded bg-slate-100 px-1 text-[11px] font-bold text-slate-700">
+                                  {idx + 1}
+                                </span>
+                                <span>{beat}</span>
+                              </li>
+                            ))}
+                          </ol>
+                        </div>
+                        <div className="rounded-xl border border-emerald-200/80 bg-emerald-50/70 p-3 space-y-1">
+                          <span className="inline-block rounded bg-emerald-600 px-1.5 py-0.5 text-[10px] font-bold text-white">
+                            收尾承接
+                          </span>
+                          <p className="text-emerald-950 leading-relaxed">{outline.closing}</p>
+                        </div>
                       </div>
-                      <div className="space-y-1.5">
-                        <span className="inline-block rounded bg-slate-700 px-1.5 py-0.5 text-[10px] font-bold text-white">
-                          段落安排（共 {outline.beats.length} 段）
-                        </span>
-                        <ol className="space-y-1.5">
-                          {outline.beats.map((beat, idx) => (
-                            <li key={idx} className="flex items-start gap-2.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-slate-800 leading-relaxed">
-                              <span className="mt-0.5 inline-flex h-5 min-w-[22px] shrink-0 items-center justify-center rounded bg-slate-100 px-1 text-[11px] font-bold text-slate-700">
-                                {idx + 1}
-                              </span>
-                              <span>{beat}</span>
-                            </li>
-                          ))}
-                        </ol>
+                    ) : (
+                      <div className="flex h-full min-h-[220px] items-center justify-center rounded-xl border border-dashed border-slate-200 bg-white/60 p-6 text-xs text-slate-500">
+                        根据原稿检查结果，拟出新的切入点、段落安排和商品收尾。
                       </div>
-                      <div className="rounded-xl border border-emerald-200/80 bg-emerald-50/70 p-3 space-y-1">
-                        <span className="inline-block rounded bg-emerald-600 px-1.5 py-0.5 text-[10px] font-bold text-white">
-                          收尾承接
-                        </span>
-                        <p className="text-emerald-950 leading-relaxed">{outline.closing}</p>
-                      </div>
-                    </div>
-                  ) : (
-                    <div className="rounded-xl border border-dashed border-slate-200 bg-slate-50/50 p-6 text-xs text-slate-500">
-                      根据原稿检查结果，拟出新的切入点、段落安排和商品收尾。
-                    </div>
-                  )}
-                  <div className="flex flex-wrap justify-between gap-2">
+                    )}
+                  </div>
+                  <div className="flex shrink-0 flex-wrap justify-between gap-2 border-t border-slate-200/80 pt-2.5 mt-2.5">
                     <button type="button" className="wb-btn-secondary min-h-[38px] text-xs" onClick={() => goTo(1)}>
                       ← 上一步
                     </button>
@@ -2525,21 +2565,34 @@ export default function BookRecreationPanel({
             )}
 
             {view === 3 && prerequisite === null && (
-              <div className="grid gap-5 xl:grid-cols-12 items-start">
-                <div className="xl:col-span-5 rounded-xl border border-slate-200 bg-slate-50/60 p-4 space-y-3 text-xs">
-                  <h4 className="text-sm font-bold text-slate-900">已确认提纲与篇幅</h4>
-                  <p className="text-slate-600">
-                    对标原稿 {sourceLength} 字 · {brief.target ? `目标 ${brief.target}` : '按原稿篇幅（偏差 10% 内）'}
-                  </p>
-                  {outline && (
-                    <div className="space-y-2 border-t border-slate-200 pt-2">
-                      <div className="font-semibold text-slate-800">{outline.angle}</div>
-                      <ol className="list-decimal space-y-1 pl-4 text-slate-600">
-                        {outline.beats.map((b, i) => <li key={i}>{b}</li>)}
-                      </ol>
-                    </div>
-                  )}
-                  <div className="flex flex-wrap justify-between gap-2 pt-2">
+              <div className="grid gap-4 xl:grid-cols-12 items-stretch">
+                <div className="xl:col-span-5 flex flex-col rounded-xl border border-slate-200 bg-slate-50/70 p-3.5 text-xs xl:h-[calc(100vh-245px)] xl:min-h-[480px] xl:max-h-[700px]">
+                  <div className="flex shrink-0 items-center justify-between gap-2 pb-2.5 border-b border-slate-200/80">
+                    <h4 className="text-sm font-bold text-slate-900">已确认提纲与篇幅</h4>
+                    <span className="text-[11px] text-slate-500">
+                      对标 {sourceLength} 字 · {brief.target ? brief.target : '按原稿篇幅'}
+                    </span>
+                  </div>
+                  <div className="flex-1 min-h-0 overflow-y-auto pt-3 pr-1 space-y-2.5">
+                    {outline && (
+                      <>
+                        <div className="rounded-lg border border-indigo-200/80 bg-indigo-50/70 p-2.5 font-semibold text-indigo-950 leading-relaxed">
+                          {outline.angle}
+                        </div>
+                        <ol className="space-y-1.5">
+                          {outline.beats.map((b, i) => (
+                            <li key={i} className="flex items-start gap-2 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-slate-700 leading-relaxed">
+                              <span className="mt-0.5 inline-flex h-4 min-w-[18px] shrink-0 items-center justify-center rounded bg-slate-100 px-1 text-[10px] font-bold text-slate-700">
+                                {i + 1}
+                              </span>
+                              <span>{b}</span>
+                            </li>
+                          ))}
+                        </ol>
+                      </>
+                    )}
+                  </div>
+                  <div className="flex shrink-0 flex-wrap justify-between gap-2 border-t border-slate-200/80 pt-2.5 mt-2.5">
                     <button type="button" className="wb-btn-secondary min-h-[38px] text-xs" onClick={() => goTo(2)}>
                       ← 上一步
                     </button>
@@ -2562,11 +2615,11 @@ export default function BookRecreationPanel({
                     </div>
                   </div>
                 </div>
-                <div className="xl:col-span-7">
+                <div className="xl:col-span-7 flex flex-col xl:h-[calc(100vh-245px)] xl:min-h-[480px] xl:max-h-[700px]">
                   {draft ? (
-                    <ShotTextBox text={candidateText} largeText={largeText} onToggleLarge={() => setLargeText((v) => !v)} />
+                    <ShotTextBox fillHeight text={candidateText} largeText={largeText} onToggleLarge={() => setLargeText((v) => !v)} />
                   ) : (
-                    <div className="rounded-xl border border-dashed border-slate-200 bg-slate-50/50 p-6 text-xs text-slate-500">
+                    <div className="flex flex-1 items-center justify-center rounded-xl border border-dashed border-slate-200 bg-slate-50/50 p-6 text-xs text-slate-500">
                       点击左侧「生成候选稿」后，将按已确认的提纲生成正文、开头和封面标题，并在此直接预览。
                     </div>
                   )}
@@ -2575,10 +2628,10 @@ export default function BookRecreationPanel({
             )}
 
             {view === 4 && prerequisite === null && (
-              <div className="grid gap-5 xl:grid-cols-12 items-start">
-                <div className="xl:col-span-6 space-y-3">
-                  <ShotTextBox text={candidateText} largeText={largeText} onToggleLarge={() => setLargeText((v) => !v)} />
-                  <div className="flex flex-wrap justify-between gap-2">
+              <div className="grid gap-4 xl:grid-cols-12 items-stretch">
+                <div className="xl:col-span-6 flex flex-col gap-2.5 xl:h-[calc(100vh-245px)] xl:min-h-[480px] xl:max-h-[700px]">
+                  <ShotTextBox fillHeight text={candidateText} largeText={largeText} onToggleLarge={() => setLargeText((v) => !v)} />
+                  <div className="flex shrink-0 flex-wrap justify-between gap-2">
                     <button type="button" className="wb-btn-secondary min-h-[38px] text-xs" onClick={() => goTo(3)}>
                       ← 上一步
                     </button>
@@ -2609,15 +2662,15 @@ export default function BookRecreationPanel({
                     </div>
                   </div>
                 </div>
-                <div className="xl:col-span-6 space-y-3">
+                <div className="xl:col-span-6 flex flex-col xl:h-[calc(100vh-245px)] xl:min-h-[480px] xl:max-h-[700px]">
                   {draftReview ? (
-                    <div className={`rounded-xl border p-4 space-y-2.5 ${trafficLight.tone}`}>
-                      <div className="flex items-center justify-between text-xs font-semibold">
+                    <div className={`flex-1 min-h-0 flex flex-col rounded-xl border p-3.5 gap-2.5 ${trafficLight.tone}`}>
+                      <div className="flex shrink-0 items-center justify-between text-xs font-semibold">
                         <span>{reviewed ? '复查已完成' : '待修订的问题'}</span>
                         <span>{metrics.chars} 字 · 约 {metrics.estSeconds} 秒</span>
                       </div>
                       {pendingFixes.length > 0 && (
-                        <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-indigo-300 bg-indigo-50 px-2.5 py-2 text-xs">
+                        <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 rounded-lg border border-indigo-300 bg-indigo-50 px-2.5 py-2 text-xs">
                           <span className="font-semibold text-indigo-900">待修改队列：{pendingFixes.length} 项</span>
                           <div className="flex items-center gap-1.5">
                             <button type="button" onClick={() => setPendingFixes([])} className="rounded border border-slate-300 bg-white px-2 py-0.5 text-[11px]">清空</button>
@@ -2627,7 +2680,7 @@ export default function BookRecreationPanel({
                           </div>
                         </div>
                       )}
-                      <div className="max-h-[460px] overflow-y-auto pr-1">
+                      <div className="flex-1 min-h-0 overflow-y-auto pr-1">
                         <ReviewDetails
                           review={draftReview}
                           pendingFixes={pendingFixes}
@@ -2638,7 +2691,7 @@ export default function BookRecreationPanel({
                       </div>
                     </div>
                   ) : (
-                    <div className="rounded-xl border border-dashed border-slate-200 bg-slate-50/50 p-6 text-xs text-slate-500">
+                    <div className="flex flex-1 items-center justify-center rounded-xl border border-dashed border-slate-200 bg-slate-50/50 p-6 text-xs text-slate-500">
                       点击左下角「开始复查」后，将在此逐条检查 AI 味、多音字读音与平台规范，支持加入待修改队列一键批量修订。
                     </div>
                   )}

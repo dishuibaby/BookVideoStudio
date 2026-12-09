@@ -3047,8 +3047,8 @@ export default function StudioPage({
               onProjectUpdated?.(fresh);
               if (fresh?.rewrite_report?.mode === 'book_recreation') setSplitMode('natural');
             }} />
-          <section aria-label="工作稿与工具" className="wb-card p-4 space-y-3">
-            <h2 className="text-sm font-bold text-slate-800">工作稿与工具</h2>
+          <section aria-label="项目制作参数与配音词典" className="wb-card p-4 space-y-3">
+            <h2 className="text-sm font-bold text-slate-800">项目制作参数与配音词典</h2>
             <div className="flex flex-wrap items-end gap-2">
               <label className="block flex-1 min-w-36 text-xs font-semibold text-slate-700">
                 文案名称
@@ -3060,15 +3060,6 @@ export default function StudioPage({
                 <input className="wb-input mt-1 w-full py-1.5 text-xs" value={localProj.book_name || ''}
                   onChange={(event) => updateField({ book_name: event.target.value })} />
               </label>
-              <label className="block text-xs font-semibold text-slate-700">
-                文案模型
-                <select className="wb-select mt-1 block py-1.5 text-xs" value={localProj.llm_models?.copy || ''}
-                  onChange={(event) => updateField({ llm_models: { ...localProj.llm_models, copy: event.target.value } })}>
-                  <option value="">跟随工作台默认</option>
-                  {llmModels.map((model) => <option key={model.value} value={model.value}>{model.label}</option>)}
-                </select>
-              </label>
-              <button type="button" disabled={saving} onClick={() => saveProject()} className="wb-btn-secondary py-1.5 text-xs">保存工作稿</button>
             </div>
             <div className="flex flex-wrap items-center gap-2">
               <span className="text-xs font-bold text-slate-600">内容赛道：</span>
@@ -3115,7 +3106,7 @@ export default function StudioPage({
                       await navigator.clipboard?.writeText(txt);
                       notify?.('已复制「配音稿」（已替换谐音字）', 'success');
                     }}
-                    className="wb-btn-primary py-1 px-2.5 text-[11px]"
+                    className="wb-btn-secondary py-1 px-2.5 text-[11px]"
                   >
                     复制配音稿（谐音代读）
                   </button>
@@ -3194,6 +3185,12 @@ export default function StudioPage({
             {showLegacyCopyTools && (
             <div className="space-y-3 border-t border-[#EEF1F7] pt-3">
               <div className="flex flex-wrap items-center gap-2">
+                <select aria-label="旧版改写文案模型" value={localProj.llm_models?.copy || ''}
+                  onChange={(event) => updateField({ llm_models: { ...localProj.llm_models, copy: event.target.value } })}
+                  className="wb-select w-auto py-1 text-xs">
+                  <option value="">文案模型：跟随工作台默认</option>
+                  {llmModels.map((model) => <option key={model.value} value={model.value}>{model.label}</option>)}
+                </select>
                 <button
                   type="button"
                   onClick={() => updateField({ draft_text: localProj.source_text || '' })}
