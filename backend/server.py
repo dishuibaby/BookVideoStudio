@@ -4579,11 +4579,13 @@ def api_accept_material(pid: str, shot_ref: str, payload: dict[str, Any] = Body(
 
 @app.post("/api/projects/{pid}/cover/extract")
 @app.post("/api/projects/{pid}/cover/suggest", name="api_project_cover_suggest")
-@queue_dispatch.operation("cover_extract", "layout_style main_title style_key")
+@queue_dispatch.operation("cover_extract", "layout_style main_title style_key subtitle visual_only")
 async def api_cover_extract(pid: str, payload: dict[str, Any] = Body(default_factory=dict)) -> dict[str, Any]:
     _load_project_or_404(pid)
     style = resolve_cover_style(payload.get("style_key") or payload.get("layout_style"))
     main_title = str(payload.get("main_title") or "").strip()
+    existing_subtitle = str(payload.get("subtitle") or "").strip()
+    visual_only = bool(payload.get("visual_only")) or bool(existing_subtitle)
 
     async def work(token, update):
         proj = store.load(pid)
@@ -4596,31 +4598,57 @@ async def api_cover_extract(pid: str, payload: dict[str, Any] = Body(default_fac
         if style.key != "monochrome_gold":
             proj_style = project_style(proj, prompts, store)
             visual_style = f"{proj_style.get('name', '默认')}（{proj_style.get('positivePrompt', '')[:120]}）"
-        sys_prompt = (
-            "你是短视频封面策划师。请根据用户提供的完整视频文案写一句副标题，并提炼封面画面内容。\n"
-            f"已有主标题（保持原样，仅供参考）：{fixed_title}\n"
-            f"封面画风：{visual_style}\n"
-            f"参考排版风格：{style.name}（{style.description}）\n"
-            "副标题用10～18字补充主标题，依据原文。画面描述用80～140字说明主体、场景、构图与光影，"
-            "贴合正文和画风，画面描述里不写标题、播放按钮、博主名或水印。\n"
-            '只返回 JSON 对象 {"subtitle":"副标题","scene":"画面内容"}。'
-        )
-        update("正在根据全文文案提取封面方案…", stage=0, percent=30, phase="cover_extract")
+        if visual_only:
+            subtitle_hint = f"\n已有副标题（保持原样，不需重提）：{existing_subtitle}" if existing_subtitle else ""
+            sys_prompt = (
+                "你是短视频封面策划师。请根据用户提供的完整视频文案，仅提炼封面画面内容描述。\n"
+                f"已有主标题（保持原样，仅供参考）：{fixed_title}{subtitle_hint}\n"
+                f"封面画风：{visual_style}\n"
+                f"参考排版风格：{style.name}（{style.description}）\n"
+                "画面描述用80～140字说明主体、场景、构图与光影，贴合正文和画风，"
+                "画面描述里不写标题、播放按钮、博主名或水印。\n"
+                '只返回 JSON 对象 {"scene":"画面内容"}。'
+            )
+            update("正在根据全文文案提取封面画面内容…", stage=0, percent=30, phase="cover_extract")
+        else:
+            sys_prompt = (
+                "你是短视频封面策划师。请根据用户提供的完整视频文案写一句副标题，并提炼封面画面内容。\n"
+                f"已有主标题（保持原样，仅供参考）：{fixed_title}\n"
+                f"封面画风：{visual_style}\n"
+                f"参考排版风格：{style.name}（{style.description}）\n"
+                "副标题用10～18字补充主标题，依据原文。画面描述用80～140字说明主体、场景、构图与光影，"
+                "贴合正文和画风，画面描述里不写标题、播放按钮、博主名或水印。\n"
+                '只返回 JSON 对象 {"subtitle":"副标题","scene":"画面内容"}。'
+            )
+            update("正在根据全文文案提取封面方案…", stage=0, percent=30, phase="cover_extract")
         api = API(store, cfg, token, lambda msg: update(msg, stage=0, percent=60))
         raw = await _limited("text", api.llm, sys_prompt, full_copy, proj.id + "/cover_prompt")
         text = str(raw or "").strip()
         try:
             parsed = json.loads(text[text.index("{"):text.rindex("}") + 1])
-            subtitle, scene = parsed.get("subtitle"), parsed.get("scene")
-            if not all(isinstance(value, str) and value.strip() for value in (subtitle, scene)):
+            scene = parsed.get("scene")
+            if not isinstance(scene, str) or not scene.strip():
                 raise ValueError()
+            if visual_only:
+                subtitle = existing_subtitle
+            else:
+                subtitle = parsed.get("subtitle")
+                if not isinstance(subtitle, str) or not subtitle.strip():
+                    raise ValueError()
         except (ValueError, AttributeError) as exc:
-            raise ValueError("AI 返回的副标题或画面内容不完整，请重新提取") from exc
-        update("已提取副标题和画面内容", stage=1, percent=100)
-        return {"subtitle": subtitle.strip(), "scene": scene.strip(), "visual_prompt": scene.strip()}
+            raise ValueError(
+                "AI 返回的画面内容不完整，请重新提取" if visual_only else "AI 返回的副标题或画面内容不完整，请重新提取"
+            ) from exc
+        update("已提取封面画面内容" if visual_only else "已提取副标题和画面内容", stage=1, percent=100)
+        return {
+            "subtitle": subtitle.strip(),
+            "scene": scene.strip(),
+            "visual_prompt": scene.strip(),
+            "visual_only": visual_only,
+        }
 
     rec = tasks.submit("cover_extract", work, project_id=pid, lane="cover-extract",
-                       initial_message="正在提取副标题和画面内容…")
+                       initial_message="正在提取封面画面内容…" if visual_only else "正在提取副标题和画面内容…")
     return _task_submission(rec)
 
 

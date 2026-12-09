@@ -4930,7 +4930,8 @@ export default function StudioPage({
           }
         }}
         onSuggest={async (payload) => {
-          beginTask('cover-suggest', '提取副标题和画面内容');
+          const isVisualOnly = Boolean(payload?.visual_only);
+          beginTask('cover-suggest', isVisualOnly ? '提取封面画面内容' : '提取副标题和画面内容');
           setCoverSuggesting(true);
           try {
             if (!(await saveProject(null, true))) throw new Error('请先保存项目');
@@ -4940,7 +4941,7 @@ export default function StudioPage({
               const done = await followTask('cover-suggest', res);
               plan = done?.result || done;
             }
-            notify?.('已提取副标题和画面内容', 'success');
+            notify?.(isVisualOnly ? '已提取封面画面内容' : '已提取副标题和画面内容', 'success');
             return plan;
           } catch (err) {
             failTask('cover-suggest', err);

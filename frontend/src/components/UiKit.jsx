@@ -416,12 +416,18 @@ export function CoverModal({
   const suggestTask = taskProgress.find((task) => task.type === 'cover_extract' || task.title === '提取副标题和画面内容');
   const generateTask = taskProgress.find((task) => task.type === 'cover_generate' || task.title === '封面生成');
 
-  const handleSuggest = async () => {
+  const handleSuggest = async (visualOnly = false) => {
     if (!onSuggest) return;
-    const plan = await onSuggest({ layout_style: layoutStyle, main_title: mainTitle });
+    const keepSubtitle = Boolean(visualOnly || subtitle.trim());
+    const plan = await onSuggest({
+      layout_style: layoutStyle,
+      main_title: mainTitle,
+      ...(keepSubtitle ? { subtitle: subtitle.trim(), visual_only: true } : {}),
+    });
     if (plan) {
-      const draft = { ...latestInputs.current, subtitle: plan.subtitle || '', visual_prompt: plan.visual_prompt || '' };
-      setSubtitle(draft.subtitle);
+      const nextSubtitle = keepSubtitle ? subtitle : (plan.subtitle || '');
+      const draft = { ...latestInputs.current, subtitle: nextSubtitle, visual_prompt: plan.visual_prompt || '' };
+      if (!keepSubtitle) setSubtitle(draft.subtitle);
       setVisualPrompt(draft.visual_prompt);
       await onSaveDraft(draft);
     }
@@ -615,7 +621,16 @@ export function CoverModal({
             <div className="flex flex-wrap items-center gap-2.5 pt-1">
               <button
                 type="button"
-                onClick={handleSuggest}
+                onClick={() => handleSuggest(true)}
+                disabled={suggesting || generating || previewing}
+                className="wb-btn-secondary"
+              >
+                {suggesting ? <Loader2 className="h-4 w-4 animate-spin" /> : <Sparkles className="h-4 w-4 text-[#6366F1]" />}
+                {taskButtonText(suggestTask?.status, 'AI 提取画面内容', '正在提取')}
+              </button>
+              <button
+                type="button"
+                onClick={() => handleSuggest(false)}
                 disabled={suggesting || generating || previewing}
                 className="wb-btn-secondary"
               >
