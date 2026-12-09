@@ -87,7 +87,16 @@ def _default_window_geometry() -> tuple[int, int, int, int, bool]:
     return pos_x, pos_y, win_w, win_h, work_w <= 1800
 
 
+def desktop_app_url():
+    try:
+        modified = (WORK_DIR / "frontend" / "dist" / "index.html").stat().st_mtime_ns
+    except OSError:
+        return APP_URL
+    return f"{APP_URL}?build={modified}"
+
+
 def open_desktop_window():
+    url = desktop_app_url()
     edge_candidates = [
         shutil.which("msedge.exe"),
         r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
@@ -96,12 +105,12 @@ def open_desktop_window():
     edge = next((p for p in edge_candidates if p and Path(p).is_file()), None)
     if edge:
         pos_x, pos_y, win_w, win_h, maximize = _default_window_geometry()
-        args = [edge, f"--app={APP_URL}", f"--window-position={pos_x},{pos_y}", f"--window-size={win_w},{win_h}"]
+        args = [edge, f"--app={url}", f"--window-position={pos_x},{pos_y}", f"--window-size={win_w},{win_h}"]
         if maximize:
             args.append("--start-maximized")
         subprocess.Popen(args, close_fds=True)
     else:
-        webbrowser.open(APP_URL)
+        webbrowser.open(url)
 
 
 def main():

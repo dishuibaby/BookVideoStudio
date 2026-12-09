@@ -7162,10 +7162,10 @@ if _FRONTEND_DIST.is_dir():
     def serve_spa(full_path: str) -> FileResponse:
         if full_path == "api" or full_path.startswith("api/"):
             raise HTTPException(status_code=404, detail=f"API endpoint not found: /{full_path}")
-        candidate = (_FRONTEND_DIST / full_path).resolve()
-        if full_path and candidate.is_file() and _FRONTEND_DIST in candidate.parents:
-            return FileResponse(path=str(candidate))
         index_html = _FRONTEND_DIST / "index.html"
+        candidate = (_FRONTEND_DIST / full_path).resolve()
+        if full_path and candidate != index_html and candidate.is_file() and _FRONTEND_DIST in candidate.parents:
+            return FileResponse(path=str(candidate))
         if index_html.is_file():
-            return FileResponse(path=str(index_html))
+            return FileResponse(path=str(index_html), headers={"Cache-Control": "no-store"})
         raise HTTPException(status_code=404, detail="Frontend index.html not found")
