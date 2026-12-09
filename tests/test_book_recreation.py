@@ -202,8 +202,9 @@ with TestClient(server.app, base_url="http://127.0.0.1") as client, \
 
     scenario = "length"
     longer = client.post("/api/projects", json={
-        "title": "按对标原稿长度", "original_text": source, "book_name": "年轮",
+        "title": "按指定目标长度", "original_text": source, "book_name": "年轮",
         "llm_model": f"{profile['id']}::book-fixture",
+        "book_recreation_brief": {"target": f"{server.book_recreation.effective_char_count(source)}字"},
     }).raise_for_status().json()["project"]
     length_route = f"/api/projects/{longer['id']}/copy/recreate"
     source_result = result(client, client.post(length_route, json={"stage": "source_review"}))
@@ -218,5 +219,28 @@ with TestClient(server.app, base_url="http://127.0.0.1") as client, \
         "stage": "write_draft", "previous_task_id": outline_result["id"], "regenerate": True,
     }), "failed")
     assert "未达到目标范围" in length_failure["error"]
+
+    # Test stage="auto" + metrics + quick_tune DAG reuse
+    scenario = "success"
+    auto_doc = client.post("/api/copy-library", json={"title": "一键二创测试", "original_text": source, "book_name": "年轮"}).raise_for_status().json()
+    auto_pid = auto_doc["document_id"]
+    client.put(f"/api/projects/{auto_pid}", json={
+        "llm_model": f"{profile['id']}::book-fixture",
+        "book_recreation_brief": {"track": "biography_history"},
+    }).raise_for_status()
+    calls.clear()
+    auto_res = result(client, client.post(f"/api/projects/{auto_pid}/copy/recreate", json={"stage": "auto"}))
+    assert calls == ["source_review", "analyze", "outline", "write_draft", "draft_review"]
+    assert auto_res["result"]["book_recreation"]["metrics"]["effective_characters"]["draft"] > 0
+    lib_detail = client.get(f"/api/copy-library/{auto_pid}").raise_for_status().json()
+    assert lib_detail["progress"]["overall_status"] == "ready"
+    assert lib_detail["latest_report"]["draft"]["hooks"] == draft["hooks"]
+
+    calls.clear()
+    tuned = result(client, client.post(f"/api/projects/{auto_pid}/copy/recreate", json={
+        "stage": "auto", "previous_task_id": auto_res["id"], "quick_tune": "more_spoken",
+    }))
+    assert calls == ["write_draft", "draft_review"], f"Expected DAG reuse of source_review/analyze/outline, got {calls}"
+    assert tuned["result"]["book_recreation"]["quick_tune"] == "more_spoken"
 
 print(f"PASS: source of {len(source)} chars, staged recreation, reselecting and editing approved candidates, length checks, and natural paragraphs")

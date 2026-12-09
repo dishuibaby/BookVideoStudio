@@ -18,9 +18,12 @@ export default function CopyVersionPicker({
   const [versions, setVersions] = useState([]);
   const [version, setVersion] = useState(null);
   const [includeOriginal, setIncludeOriginal] = useState(!(project.original_text || project.source_text || '').trim());
+  const [includeCover, setIncludeCover] = useState(true);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
+  const [conflict, setConflict] = useState(false);
+  const [reloadTick, setReloadTick] = useState(0);
   const current = project.working_text ?? project.draft_text ?? '';
   const original = project.original_text ?? project.source_text ?? '';
 
@@ -61,13 +64,19 @@ export default function CopyVersionPicker({
     const request = new AbortController();
     setVersion(null);
     api.get('/api/copy-library/' + documentId + '/versions/' + versionId, { signal: request.signal })
-      .then((value) => { if (!request.signal.aborted) setVersion(value); })
+      .then((value) => {
+        if (request.signal.aborted) return;
+        setVersion(value);
+        setConflict(false);
+      })
       .catch((err) => { if (!request.signal.aborted) setError(err.message); });
     return () => request.abort();
-  }, [documentId, versionId]);
+  }, [documentId, versionId, reloadTick]);
 
   const eligible = Boolean(version && version.id === versionId && !loading);
+  const hasCoverTitles = Boolean(version?.cover_main_title || version?.cover_sub_title);
   const replaceOriginal = Boolean(includeOriginal && version?.original_text?.trim());
+  const applyCoverTitles = Boolean(hasCoverTitles && includeCover);
   const textChanges = eligible && (version.working_text !== current || (replaceOriginal && version.original_text !== original));
 
   async function adopt(event) {
@@ -75,13 +84,24 @@ export default function CopyVersionPicker({
     if (!eligible || saving) return;
     setSaving(true);
     setError('');
+    setConflict(false);
     try {
       const result = await api.post('/api/projects/' + project.id + '/copy-library/adopt', {
-        updated: project.updated, document_id: documentId, version_id: versionId, include_original: replaceOriginal,
+        updated: project.updated,
+        document_id: documentId,
+        version_id: versionId,
+        include_original: replaceOriginal,
+        revision_hash: version.revision_hash,
+        apply_cover_titles: applyCoverTitles,
       });
       onAdopted(result.project);
     } catch (err) {
-      setError(err.message || '采用失败，请重新打开项目再试');
+      if (err?.status === 409) {
+        setConflict(true);
+        setError(err.message || '该版本或项目内容已被更新，请刷新对比最新内容后再采用');
+      } else {
+        setError(err.message || '采用失败，请重新打开项目再试');
+      }
     } finally {
       setSaving(false);
     }
@@ -133,6 +153,20 @@ export default function CopyVersionPicker({
             onChange={(event) => setIncludeOriginal(event.target.checked)} />
           同时采用这一版原稿
         </label>
+        {hasCoverTitles && (
+          <div className="space-y-1">
+            <label className="flex items-center gap-2 text-xs">
+              <input type="checkbox" checked={includeCover} disabled={saving}
+                onChange={(event) => setIncludeCover(event.target.checked)} />
+              同时带入封面大字与小字
+            </label>
+            <p className="pl-5 text-xs text-slate-500">
+              {version.cover_main_title ? `大字：${version.cover_main_title}` : ''}
+              {version.cover_main_title && version.cover_sub_title ? ' · ' : ''}
+              {version.cover_sub_title ? `小字：${version.cover_sub_title}` : ''}
+            </p>
+          </div>
+        )}
         {replaceOriginal && original !== version.original_text && (
           <details className="rounded border border-slate-200 p-2 text-xs">
             <summary className="cursor-pointer font-semibold">查看将采用的原稿</summary>
@@ -142,7 +176,18 @@ export default function CopyVersionPicker({
         <p className="text-xs text-slate-600">
           {textChanges ? '采用后需重新确认口播稿。已有分镜、图片和配音会保留。' : '采用时会记录这篇文案和所选版本。'}
         </p>
-        {error && <p role="alert" className="text-xs text-red-800">{error}</p>}
+        {error && (
+          <div role="alert" className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-800">
+            <span>{error}</span>
+            {conflict && (
+              <button type="button" disabled={saving || loading}
+                onClick={() => { setConflict(false); setError(''); setReloadTick((v) => v + 1); }}
+                className="wb-btn-secondary py-1 text-xs">
+                刷新对比最新内容
+              </button>
+            )}
+          </div>
+        )}
         <div className="flex justify-end gap-2">
           <button type="button" disabled={saving} onClick={onClose} className="wb-btn-secondary py-1.5 text-xs">取消</button>
           <button type="submit" disabled={!eligible || saving} className="wb-btn-primary py-1.5 text-xs">

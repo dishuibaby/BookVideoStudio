@@ -66,6 +66,7 @@ from core_bridge import (
 )
 import hashlib
 import studio_copy_pipeline as copy_pipeline
+import recreation_metrics
 import studio_book_recreation as book_recreation
 import studio_copy_library as copy_library
 import studio_wenpp
@@ -1565,7 +1566,7 @@ def _require_copy_update(project, payload):
         raise bridge.ProjectConflict()
 
 
-def _copy_revision(document, versions, name, *, review_project=None):
+def _copy_revision(document, versions, name, *, review_project=None, cover_main_title="", cover_sub_title=""):
     working = document.working_text
     if not working.strip():
         raise HTTPException(status_code=400, detail="请先填写要保存的工作稿")
@@ -1574,13 +1575,23 @@ def _copy_revision(document, versions, name, *, review_project=None):
     evidence = {key: value for key, value in checked.items() if key not in {"stale", "evidence_url"}} if (
         checked.get("status") == "completed" and checked.get("stale") is False
     ) else {}
-    return {
-        "id": uid(), "number": len(versions) + 1, "name": name, "created": now(),
+    created_at = now()
+    cm = str(cover_main_title or "").strip()[:40]
+    cs = str(cover_sub_title or "").strip()[:60]
+    metrics = recreation_metrics.analyze_recreation(document.original_text, working) if document.original_text.strip() else None
+    entry = {
+        "id": uid(), "number": len(versions) + 1, "name": name, "created": created_at, "updated": created_at,
         "original_text": document.original_text, "working_text": working,
+        "cover_main_title": cm, "cover_sub_title": cs,
+        "revision_hash": copy_library.compute_revision_hash(document.original_text, working, cm, cs),
         "wenpp": evidence, "has_wenpp": bool(evidence),
+        "wenpp_stale": False, "review_stale": False,
         "natural": document.rewrite_report.get("mode") == "book_recreation"
         or reference.storyboard_mode == NATURAL_PARAGRAPH_MODE,
     }
+    if metrics is not None:
+        entry["metrics"] = metrics
+    return entry
 
 
 @app.get("/api/copy-library")
@@ -1594,14 +1605,38 @@ def api_copy_library(project_id: str = ""):
                 [project.original_text, project.working_text],
             )
     documents = store.copy_documents()
-    versions = store.read_settings(*(f"{copy_library.VERSIONS}:{item['id']}" for item in documents))
+    keys_to_read = []
+    for item in documents:
+        doc_id = item["id"]
+        keys_to_read.append(f"{copy_library.VERSIONS}:{doc_id}")
+        keys_to_read.append(f"{copy_library.PROGRESS}:{doc_id}")
+        keys_to_read.append(f"{copy_library.META}:{doc_id}")
+    settings_map = store.read_settings(*keys_to_read) if keys_to_read else {}
+
+    origin_ids = set()
+    for item in documents:
+        meta = settings_map.get(f"{copy_library.META}:{item['id']}", {})
+        if isinstance(meta, dict) and meta.get("origin_project_id"):
+            origin_ids.add(meta["origin_project_id"])
+    origin_titles = store.project_titles(origin_ids) if origin_ids else {}
+
     result = []
     for item in documents:
-        revisions = versions.get(f"{copy_library.VERSIONS}:{item['id']}", [])
-        result.append({"id": item["id"], "title": item["title"], "book_name": item["book_name"],
-                       "updated": item["updated"], "version_count": len(revisions),
-                       "latest": copy_library.revision_summary(revisions[-1]) if revisions else None})
-    return {"documents": result, "relation": relation}
+        doc_id = item["id"]
+        revisions = settings_map.get(f"{copy_library.VERSIONS}:{doc_id}", [])
+        progress = settings_map.get(f"{copy_library.PROGRESS}:{doc_id}") or copy_library.default_progress()
+        meta = settings_map.get(f"{copy_library.META}:{doc_id}", {})
+        origin_pid = meta.get("origin_project_id", "") if isinstance(meta, dict) else ""
+        origin_title = origin_titles.get(origin_pid) or (meta.get("origin_project_title", "") if isinstance(meta, dict) else "")
+        result.append({
+            "id": doc_id, "title": item["title"], "book_name": item["book_name"],
+            "updated": item["updated"], "version_count": len(revisions),
+            "latest": copy_library.revision_summary(revisions[-1]) if revisions else None,
+            "origin_project_id": origin_pid,
+            "origin_project_title": origin_title,
+            "progress": progress,
+        })
+    return {"documents": result, "groups": copy_library.group_documents(result), "relation": relation}
 
 
 @app.get("/api/copy-library/targets")
@@ -1616,6 +1651,7 @@ def api_create_copy_document(payload: dict[str, Any] = Body(...)):
         raise HTTPException(status_code=400, detail="请填写 1～80 字的文案名称")
     project = Project(id="copy-" + uid(), title=title.strip())
     _apply_project_updates(project, {key: payload[key] for key in ("book_name", "original_text") if key in payload})
+    project._pending_studio_settings = {copy_library.PROGRESS: copy_library.default_progress()}
     store.save(project, preserve_conflict=False)
     return {"document_id": project.id}
 
@@ -1623,16 +1659,28 @@ def api_create_copy_document(payload: dict[str, Any] = Body(...)):
 @app.get("/api/copy-library/{document_id}")
 def api_copy_document(document_id: str):
     document = _copy_document_or_404(document_id)
-    return {"project": _project_payload(document),
-            "versions": [copy_library.revision_summary(entry) for entry in reversed(_copy_versions(document_id))],
-            "projects": store.projects_linked_to_copy(document_id)}
+    progress = store.setting(f"{copy_library.PROGRESS}:{document_id}", None) or copy_library.default_progress()
+    latest_report = None
+    if progress.get("task_id"):
+        rec = tasks.get(str(progress["task_id"]))
+        if rec and rec.get("project_id") == document_id and rec.get("status") == "succeeded":
+            latest_report = (rec.get("result") or {}).get("book_recreation")
+    return {
+        "project": _project_payload(document),
+        "versions": [copy_library.revision_summary(entry) for entry in reversed(_copy_versions(document_id))],
+        "projects": store.projects_linked_to_copy(document_id),
+        "progress": progress,
+        "latest_report": latest_report,
+    }
 
 
 @app.get("/api/copy-library/{document_id}/versions/{version_id}")
 def api_copy_document_version(document_id: str, version_id: str):
     document = _copy_document_or_404(document_id)
     entry = _copy_version_or_404(document.id, version_id)
-    return {key: value for key, value in entry.items() if key != "wenpp"}
+    out = {key: value for key, value in entry.items() if key != "wenpp"}
+    out["revision_hash"] = copy_library.revision_hash_for(entry)
+    return out
 
 
 @app.post("/api/copy-library/{document_id}/versions")
@@ -1643,14 +1691,55 @@ def api_save_copy_version(document_id: str, payload: dict[str, Any] = Body(...))
     if not isinstance(name, str) or not 1 <= len(name.strip()) <= 40:
         raise HTTPException(status_code=400, detail="请填写 1～40 字的版本名称")
     versions = _copy_versions(document_id)
-    entry = _copy_revision(document, versions, name.strip())
+    entry = _copy_revision(
+        document, versions, name.strip(),
+        cover_main_title=payload.get("cover_main_title", ""),
+        cover_sub_title=payload.get("cover_sub_title", ""),
+    )
     if payload.get("reuse_latest") is True and versions and all(
         versions[-1].get(key) == entry[key] for key in ("original_text", "working_text", "wenpp", "natural")
-    ):
+    ) and versions[-1].get("cover_main_title", "") == entry["cover_main_title"] and versions[-1].get("cover_sub_title", "") == entry["cover_sub_title"]:
         return {"version": copy_library.revision_summary(versions[-1]), "project": _project_payload(document)}
     document._pending_studio_settings = {copy_library.VERSIONS: [*versions, entry]}
     store.save(document, preserve_conflict=False)
     return {"version": copy_library.revision_summary(entry), "project": _project_payload(document)}
+
+
+@app.put("/api/copy-library/{document_id}/versions/{version_id}")
+def api_overwrite_copy_version(document_id: str, version_id: str, payload: dict[str, Any] = Body(...)):
+    document = _copy_document_or_404(document_id)
+    versions = _copy_versions(document_id)
+    target_idx = next((idx for idx, item in enumerate(versions) if item["id"] == version_id), None)
+    if target_idx is None:
+        raise HTTPException(status_code=404, detail="文案版本不存在")
+    entry = dict(versions[target_idx])
+    expected_hash = payload.get("revision_hash")
+    current_hash = copy_library.revision_hash_for(entry)
+    if expected_hash is not None and expected_hash != current_hash:
+        raise HTTPException(status_code=409, detail="该版本已被其他窗口修改，请刷新后再保存")
+    working = payload.get("working_text")
+    if not isinstance(working, str) or not working.strip():
+        raise HTTPException(status_code=400, detail="正文不能为空")
+    cm = str(payload.get("cover_main_title", entry.get("cover_main_title", "")) or "").strip()[:40]
+    cs = str(payload.get("cover_sub_title", entry.get("cover_sub_title", "")) or "").strip()[:60]
+    text_changed = working != entry.get("working_text", "")
+    entry["working_text"] = working
+    entry["cover_main_title"] = cm
+    entry["cover_sub_title"] = cs
+    entry["updated"] = now()
+    entry["revision_hash"] = copy_library.compute_revision_hash(entry.get("original_text", ""), working, cm, cs)
+    if text_changed:
+        entry["wenpp_stale"] = True
+        entry["review_stale"] = True
+    src_for_metrics = entry.get("original_text", "") or document.original_text
+    if src_for_metrics.strip():
+        entry["metrics"] = recreation_metrics.analyze_recreation(src_for_metrics, working)
+    new_versions = list(versions)
+    new_versions[target_idx] = entry
+    document._pending_studio_settings = {copy_library.VERSIONS: new_versions}
+    store.save(document, preserve_conflict=False)
+    out = {key: value for key, value in entry.items() if key != "wenpp"}
+    return {"version": out, "summary": copy_library.revision_summary(entry), "project": _project_payload(document)}
 
 
 def _set_copy_relation(project, relation, document_id):
@@ -1694,6 +1783,11 @@ def api_send_copy_to_library(pid: str, payload: dict[str, Any] = Body(...)):
         document._pending_llm_model = store.project_llm_spec(pid)
         source_settings = store.read_settings(*(key + ":" + pid for key in ("studio_book_recreation", "studio_llm_models")))
         document._pending_studio_settings = {key.split(":", 1)[0]: value for key, value in source_settings.items()}
+        document._pending_studio_settings[copy_library.META] = {
+            "origin_project_id": pid,
+            "origin_project_title": project.title,
+        }
+        document._pending_studio_settings[copy_library.PROGRESS] = copy_library.default_progress()
         if document.working_text.strip():
             archived = _copy_revision(document, [], "项目送审稿", review_project=project)
             document._pending_studio_settings[copy_library.VERSIONS] = [archived]
@@ -1723,6 +1817,9 @@ def api_adopt_copy_version(pid: str, payload: dict[str, Any] = Body(...)):
     _require_copy_update(project, payload)
     document = _copy_document_or_404(payload.get("document_id"))
     revision = _copy_version_or_404(document.id, payload.get("version_id"))
+    expected_rev_hash = payload.get("revision_hash")
+    if expected_rev_hash is not None and expected_rev_hash != copy_library.revision_hash_for(revision):
+        raise HTTPException(status_code=409, detail="该版本已被覆盖更新，请刷新对比最新内容后再采用")
     relation = _copy_relation(pid)
     source = revision["original_text"] if payload.get("include_original") is True else project.original_text
     if payload.get("include_original") is True and not source.strip():
@@ -1741,6 +1838,17 @@ def api_adopt_copy_version(pid: str, payload: dict[str, Any] = Body(...)):
                                   "document_id": document.id, "version_id": revision["id"]}
         project.rewrite_input_hash = digest(source)
         project.rewrite_output_hash = digest(working)
+    apply_cover = payload.get("apply_cover_titles", True) is True
+    if apply_cover:
+        cm = str(revision.get("cover_main_title") or "").strip()
+        cs = str(revision.get("cover_sub_title") or "").strip()
+        if cm or cs:
+            info = dict(project.intake_info) if isinstance(project.intake_info, dict) else {}
+            if cm:
+                info["cover_main_title"] = cm
+            if cs:
+                info["cover_sub_title"] = cs
+            project.intake_info = info
     evidence = revision["wenpp"]
     matching = evidence and _wenpp_state_for_project(project, evidence).get("stale") is False
     if matching or changed:
@@ -3207,17 +3315,20 @@ def _copy_review_flags(before, after, *known_terms):
 
 
 @app.post("/api/projects/{pid}/copy/recreate")
-@queue_dispatch.operation("book_recreation", "mode source_mode regenerate stage previous_task_id edited_draft")
+@queue_dispatch.operation("book_recreation", "mode source_mode regenerate stage previous_task_id edited_draft quick_tune")
 async def api_project_book_recreation(pid: str, payload: dict[str, Any] = Body(default_factory=dict)):
     mode = payload.get("mode", "recreate")
     source_mode = payload.get("source_mode", "original")
     if mode not in ("recreate", "check"):
         raise HTTPException(status_code=400, detail="请选择同素材二创或合规检查")
     stage = payload.get("stage", "all")
-    if stage not in ("all", "source_review", "analyze", "outline", "write_draft", "draft_review") or (
-        mode == "check" and stage not in ("all", "source_review")
+    if stage not in ("all", "auto", "source_review", "analyze", "outline", "write_draft", "draft_review") or (
+        mode == "check" and stage not in ("all", "auto", "source_review")
     ):
         raise HTTPException(status_code=400, detail="请选择有效的二创步骤")
+    quick_tune = str(payload.get("quick_tune") or "").strip()
+    if len(quick_tune) > 200:
+        raise HTTPException(status_code=400, detail="追改指令最多 200 字")
     regenerate = payload.get("regenerate") is True
     edited_draft = payload.get("edited_draft")
     if edited_draft is not None:
@@ -3237,52 +3348,74 @@ async def api_project_book_recreation(pid: str, payload: dict[str, Any] = Body(d
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     signature = book_recreation.input_signature(project, source_mode, brief, cfg)
+    source_sig = book_recreation.source_signature(source)
     previous = None
-    required = {"outline": "source_review", "write_draft": "outline", "draft_review": "draft"}.get(stage)
-    if required or (stage in ("source_review", "analyze") and mode == "recreate" and payload.get("previous_task_id")):
-        record = tasks.get(str(payload.get("previous_task_id") or ""))
+    required = None if quick_tune else {"outline": "source_review", "write_draft": "outline", "draft_review": "draft"}.get(stage)
+    prev_tid = str(payload.get("previous_task_id") or "")
+    if required or (prev_tid and (stage in ("source_review", "analyze", "auto") or quick_tune)):
+        record = tasks.get(prev_tid)
         if record and record.get("project_id") == pid and record.get("status") == "succeeded":
             previous = (record.get("result") or {}).get("book_recreation")
         reference = previous.get("reference_text", source) if previous else source
         adopted = stage in ("write_draft", "draft_review") and book_recreation.can_resume_adopted(
             project, record, previous, reference, signature, allow_legacy=True,
         )
-        if not previous or previous["mode"] != mode or previous.get("source_mode") != source_mode or (
-            previous.get("input_signature") != signature and not adopted
-        ):
-            if required:
-                raise HTTPException(status_code=409, detail="原稿、资料或模型已变更，或上一步已失效，请重新检查原稿")
-            previous = None
-        if required and not previous.get(required):
-            raise HTTPException(status_code=409, detail="请先完成上一步")
-        if required:
+        same_source = bool(
+            previous and previous.get("mode") == mode and previous.get("source_mode") == source_mode
+            and (previous.get("source_signature") == source_sig or previous.get("input_signature") == signature)
+        )
+        if stage == "auto" or quick_tune:
+            if not same_source:
+                previous = None
+        else:
+            if not previous or previous["mode"] != mode or previous.get("source_mode") != source_mode or (
+                previous.get("input_signature") != signature and not adopted
+            ):
+                if required:
+                    raise HTTPException(status_code=409, detail="原稿、资料或模型已变更，或上一步已失效，请重新检查原稿")
+                previous = None
+            if required and not previous.get(required):
+                raise HTTPException(status_code=409, detail="请先完成上一步")
+        if previous and (required or quick_tune or stage == "auto"):
             source = reference
+
+    task_ref = [""]
+
+    def _save_progress(report_data, *, task_id="", task_status="succeeded"):
+        if copy_library.is_copy_document(pid):
+            prog = copy_library.materialize_progress(
+                report_data, task_id=task_id or task_ref[0], status=task_status, updated=now(),
+            )
+            store.set_setting(f"{copy_library.PROGRESS}:{pid}", prog)
 
     async def work(token, update):
         api = API(store, cfg, token, lambda msg: update(msg))
         context = {"book_name": project.book_name, "category": project.category, "brief": brief}
 
-        async def step(stage, progress, message, system, data, parse, *, reuse):
-            update(message, phase=stage, percent=progress)
+        async def step(step_name, progress, message, system, data, parse, *, reuse):
+            update(message, phase=step_name, percent=progress)
             user = json.dumps({**context, **data}, ensure_ascii=False)
-            scope = f"{pid}/book-recreation/{stage}"
+            scope = f"{pid}/book-recreation/{step_name}"
             if reuse:
                 inputs = llm_input_variants(cfg, digest(system), user)[0]
                 for row in store.matching_attempts("llm", scope, digest(inputs)):
                     if row["status"] == "succeeded":
                         saved = json.loads(row["data"])
                         try:
-                            result = parse(book_recreation.parse_object(saved.get("raw_output"), saved.get("finish_reason")))
+                            res_obj = parse(book_recreation.parse_object(saved.get("raw_output"), saved.get("finish_reason")))
                         except ValueError:
                             continue
                         bridge.record_cache_hit("book_recreation", cfg)
-                        return result
+                        return res_obj
             raw = await _limited("text", api.llm, system, user, scope)
             token.check()
             return parse(book_recreation.parse_object(raw, getattr(api, "llm_finish_reason", None)))
 
-        result = {"mode": mode, "source_mode": source_mode, "version": book_recreation.VERSION, "input_signature": signature,
-                  "source_effective_chars": book_recreation.effective_char_count(source)}
+        result = {
+            "mode": mode, "source_mode": source_mode, "version": book_recreation.VERSION,
+            "input_signature": signature, "source_signature": source_sig,
+            "source_effective_chars": book_recreation.effective_char_count(source),
+        }
         if source_mode == "working":
             result["reference_text"] = source
         if previous and previous.get("analysis"):
@@ -3294,36 +3427,75 @@ async def api_project_book_recreation(pid: str, payload: dict[str, Any] = Body(d
                                             book_recreation.ANALYZE_SOURCE, {"source": source},
                                             book_recreation.parse_analysis, reuse=not regenerate)
             update("拆解完成，可以查看结构交接卡", phase="analyze", percent=100)
+            _save_progress(result)
             return {"book_recreation": result}
-        source_review = previous["source_review"] if required else await step(
-            "source_review", 10, "正在检查原稿与商品主张…", book_recreation.REVIEW_SOURCE,
+
+        can_reuse_source_review = bool(
+            (required and previous and previous.get("source_review"))
+            or ((stage == "auto" or quick_tune) and previous and previous.get("source_review") and not regenerate)
+        )
+        source_review = previous["source_review"] if can_reuse_source_review else await step(
+            "source_review", 10, "正在帮您挑错别字和检查原稿…", book_recreation.REVIEW_SOURCE,
             {"source": source, "mode": mode},
             lambda data: book_recreation.parse_source_review(data, source, brief, for_recreation=mode == "recreate"),
-            reuse=stage == "all" or not regenerate,
+            reuse=stage in ("all", "auto") or not regenerate,
         )
         result["source_review"] = source_review
         if mode == "check" or stage == "source_review":
             update("原稿检查已完成", phase="source_review", percent=100)
+            _save_progress(result)
             return {"book_recreation": result}
+
+        if stage == "auto" and "analysis" not in result:
+            result["analysis"] = await step("analyze", 22, "正在拆解这条内容为什么火…",
+                                            book_recreation.ANALYZE_SOURCE, {"source": source},
+                                            book_recreation.parse_analysis, reuse=not regenerate)
 
         target = book_recreation.length_target(source, brief)
         if target:
             result["length_target"] = target
-        draft_input = {"source_review": source_review, "source_chars": result["source_effective_chars"], "length_target": target,
-                       "product_complete": bool(project.book_name and brief["selling_points"] and brief["purchase_entry"])}
+        draft_input = {
+            "source_review": source_review,
+            "source_chars": result["source_effective_chars"],
+            "length_target": target,
+            "product_complete": bool(project.book_name and brief["selling_points"] and brief["purchase_entry"]),
+        }
         if "analysis" in result:
             draft_input["analysis_card"] = result["analysis"]
+
         if stage == "outline":
             result["outline"] = await step("outline", 20, "正在设计新切口和提纲…", book_recreation.DESIGN_OUTLINE,
                                            draft_input, book_recreation.parse_outline, reuse=not regenerate)
             update("重构提纲已生成，等待确认", phase="outline", percent=100)
+            _save_progress(result)
             return {"book_recreation": result}
-        if previous and previous.get("outline"):
-            result["outline"] = draft_input["outline"] = previous["outline"]
 
-        def add_draft(draft):
-            result.update(draft=draft, long_paragraphs=book_recreation.paragraph_warnings(draft),
-                          product_complete=draft_input["product_complete"])
+        if previous and previous.get("outline") and (not quick_tune or previous.get("input_signature") == signature):
+            result["outline"] = draft_input["outline"] = previous["outline"]
+        elif stage == "auto":
+            result["outline"] = draft_input["outline"] = await step(
+                "outline", 35, "正在换个新角度设计提纲…", book_recreation.DESIGN_OUTLINE,
+                draft_input, book_recreation.parse_outline, reuse=not regenerate,
+            )
+
+        write_system = book_recreation.build_write_prompt(brief, quick_tune=quick_tune)
+        if quick_tune:
+            result["quick_tune"] = quick_tune
+            if previous and previous.get("draft"):
+                draft_input["previous_draft"] = previous["draft"]
+            draft_input["quick_tune"] = book_recreation.resolve_quick_tune(quick_tune)
+
+        def add_draft(draft_obj):
+            full_text = "\n\n".join([draft_obj["hooks"][0], *draft_obj["paragraphs"]])
+            metrics = recreation_metrics.analyze_recreation(
+                source, full_text, polyphone_watchlist=book_recreation.POLYPHONE_WATCHLIST,
+            )
+            result.update(
+                draft=draft_obj,
+                metrics=metrics,
+                long_paragraphs=book_recreation.paragraph_warnings(draft_obj),
+                product_complete=draft_input["product_complete"],
+            )
             if not result["product_complete"]:
                 book = project.book_name.strip() or "[书名]"
                 result["product_placeholder"] = f"想继续读这一类故事，可以了解《{book}》。[真实卖点]，详情见[实际购买入口]。"
@@ -3331,45 +3503,59 @@ async def api_project_book_recreation(pid: str, payload: dict[str, Any] = Body(d
         if stage == "write_draft":
             if previous.get("draft_review", {}).get("blocked"):
                 draft_input.update(repair=previous["draft_review"], previous_draft=previous["draft"])
-            draft = await step("write_draft", 35, "正在重构文案…", book_recreation.WRITE_DRAFT,
-                               draft_input, lambda data: book_recreation.parse_draft(data, require_subtitles=True),
-                               reuse=not regenerate)
-            if target and not target["min_chars"] <= book_recreation.draft_length(draft) <= target["max_chars"]:
-                draft_input.update(previous_draft=draft, length_feedback={"actual_chars": book_recreation.draft_length(draft),
-                                    **target})
-                draft = await step("write_draft", 70, "正在按目标调整篇幅…", book_recreation.WRITE_DRAFT,
+            draft_obj = await step("write_draft", 35, "正在重构文案…", write_system,
                                    draft_input, lambda data: book_recreation.parse_draft(data, require_subtitles=True),
                                    reuse=not regenerate)
-                if not target["min_chars"] <= book_recreation.draft_length(draft) <= target["max_chars"]:
-                    raise ValueError(f"候选为 {book_recreation.draft_length(draft)} 字，未达到目标范围 "
+            if target and not target["min_chars"] <= book_recreation.draft_length(draft_obj) <= target["max_chars"]:
+                draft_input.update(previous_draft=draft_obj, length_feedback={"actual_chars": book_recreation.draft_length(draft_obj),
+                                    **target})
+                draft_obj = await step("write_draft", 70, "正在按目标调整篇幅…", write_system,
+                                       draft_input, lambda data: book_recreation.parse_draft(data, require_subtitles=True),
+                                       reuse=not regenerate)
+                if not target["min_chars"] <= book_recreation.draft_length(draft_obj) <= target["max_chars"]:
+                    raise ValueError(f"候选为 {book_recreation.draft_length(draft_obj)} 字，未达到目标范围 "
                                      f"{target['min_chars']}–{target['max_chars']} 字。请重试或调整目标篇幅。")
-            add_draft(draft)
+            add_draft(draft_obj)
             update("候选已生成，等待成稿复查", phase="write_draft", percent=100)
+            _save_progress(result)
             return {"book_recreation": result}
 
         for attempt in range(2):
-            draft = (edited_draft or previous["draft"]) if stage == "draft_review" else await step(
-                               "write_draft", 35 + attempt * 35, "正在重构文案…" if not attempt else "正在修正候选中的问题…",
-                               book_recreation.WRITE_DRAFT, draft_input, book_recreation.parse_draft, reuse=not regenerate)
+            draft_obj = (edited_draft or previous["draft"]) if stage == "draft_review" else await step(
+                "write_draft", 45 + attempt * 25, "正在换个新角度重写口播稿…" if not attempt else "正在修正候选中的问题…",
+                write_system, draft_input, book_recreation.parse_draft, reuse=not regenerate and not quick_tune,
+            )
+            full_text = "\n\n".join([draft_obj["hooks"][0], *draft_obj["paragraphs"]])
+            local_metrics = recreation_metrics.analyze_recreation(
+                source, full_text, polyphone_watchlist=book_recreation.POLYPHONE_WATCHLIST,
+            )
             review = await step(
-                "draft_review", 60 + attempt * 30, "正在复查正文、开头和标题…", book_recreation.REVIEW_DRAFT,
-                {"source": source, "source_review": source_review, "draft": draft},
-                lambda data: book_recreation.parse_draft_review(data, draft, brief), reuse=not regenerate,
+                "draft_review", 75 + attempt * 15, "正在检查AI味、读音和平台规范…", book_recreation.REVIEW_DRAFT,
+                {"source": source, "source_review": source_review, "draft": draft_obj, "mechanical_metrics": local_metrics},
+                lambda data: book_recreation.parse_draft_review(data, draft_obj, brief), reuse=not regenerate and not quick_tune,
             )
             if stage == "draft_review" or not review["blocked"]:
                 break
-            draft_input = {**draft_input, "repair": review, "previous_draft": draft}
+            draft_input = {**draft_input, "repair": review, "previous_draft": draft_obj}
 
-        add_draft(draft)
+        add_draft(draft_obj)
         result["draft_review"] = review
         update("候选仍有待处理问题" if review["blocked"] else "二创稿已复查，等待采用", phase="draft_review", percent=100)
         response = {"book_recreation": result}
         if not review["blocked"]:
             response["copy_candidate"] = {"role": "book_recreation", "source_mode": source_mode,
                                           "input_signature": signature}
+        _save_progress(result)
         return response
 
     record = tasks.submit("book_recreation", work, project_id=pid, operation=mode, initial_message="正在准备图书二创…")
+    task_ref[0] = record["id"]
+    if copy_library.is_copy_document(pid):
+        prev_prog = store.setting(f"{copy_library.PROGRESS}:{pid}", None) or copy_library.default_progress()
+        prev_prog["overall_status"] = "running"
+        prev_prog["overall_label"] = copy_library.PLAIN_STATUS_LABELS["running"]
+        prev_prog["task_id"] = record["id"]
+        store.set_setting(f"{copy_library.PROGRESS}:{pid}", prev_prog)
     return _task_submission(record)
 
 
@@ -3406,6 +3592,23 @@ def api_apply_copy_candidate(pid: str, payload: dict[str, Any] = Body(...)):
                                   "adopted_signature": book_recreation.input_signature(project, candidate["source_mode"], brief, model)}
         project.rewrite_input_hash = digest(source)
         project.rewrite_output_hash = digest(revised)
+        if payload.get("apply_cover_titles", True) is True:
+            cm = str(payload.get("cover_main_title") or "").strip()[:40]
+            cs = str(payload.get("cover_sub_title") or "").strip()[:60]
+            if cm or cs:
+                info = dict(project.intake_info) if isinstance(project.intake_info, dict) else {}
+                if cm:
+                    info["cover_main_title"] = cm
+                if cs:
+                    info["cover_sub_title"] = cs
+                project.intake_info = info
+        if copy_library.is_copy_document(pid):
+            project._pending_studio_settings = {
+                **getattr(project, "_pending_studio_settings", {}),
+                copy_library.PROGRESS: copy_library.materialize_progress(
+                    report, task_id=record["id"], adopted=True, updated=now(),
+                ),
+            }
         project.touch()
         store.save(project, preserve_conflict=False)
         return {"project": _project_payload(project)}

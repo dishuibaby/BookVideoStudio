@@ -1,0 +1,20 @@
+{
+  "skill_name": "ai-book-video-script-recreator",
+  "skill_version": "1.2.2",
+  "rules_verified_date": "2026-11-22",
+  "supported_modes": ["recreate", "check"],
+  "supported_tracks": [
+    "auto",
+    "biography_history",
+    "health_wellness",
+    "family_culture",
+    "parenting_growth"
+  ],
+  "defaults": {
+    "audience": "中老年人",
+    "target_platform": "视频号",
+    "target_segment_chars": [35, 65],
+    "chars_per_minute": 280,
+    "breath_clause_max_chars": 25
+  }
+}

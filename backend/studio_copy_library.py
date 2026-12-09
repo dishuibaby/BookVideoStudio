@@ -1,11 +1,23 @@
-"""Independent manuscript identities and project version references."""
+"""Independent manuscript identities, version normalization, and progress summaries."""
 
+import hashlib
+import json
 import re
+from typing import Any
 
 
 DOCUMENT_PREFIX = "studio_copy_document:"
 VERSIONS = "studio_copy_versions"
 LINKS = "studio_copy_links"
+PROGRESS = "studio_copy_progress"
+META = "studio_copy_meta"
+
+PLAIN_STATUS_LABELS = {
+    "idle": "待开始",
+    "running": "生成中…",
+    "blocked": "有风险待改",
+    "ready": "已完成",
+}
 
 
 def is_copy_document(value):
@@ -23,5 +35,148 @@ def linked_state(value):
     }
 
 
-def revision_summary(entry):
-    return {key: entry[key] for key in ("id", "number", "name", "created")}
+def compute_revision_hash(original_text: str, working_text: str, cover_main_title: str = "", cover_sub_title: str = "") -> str:
+    payload = json.dumps(
+        [str(original_text or ""), str(working_text or ""), str(cover_main_title or ""), str(cover_sub_title or "")],
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:24]
+
+
+def revision_hash_for(entry: dict[str, Any]) -> str:
+    if entry.get("revision_hash"):
+        return str(entry["revision_hash"])
+    return compute_revision_hash(
+        entry.get("original_text", ""),
+        entry.get("working_text", ""),
+        entry.get("cover_main_title", ""),
+        entry.get("cover_sub_title", ""),
+    )
+
+
+def revision_summary(entry: dict[str, Any]) -> dict[str, Any]:
+    summary = {key: entry[key] for key in ("id", "number", "name", "created")}
+    summary["revision_hash"] = revision_hash_for(entry)
+    summary["updated"] = entry.get("updated") or entry.get("created")
+    summary["cover_main_title"] = entry.get("cover_main_title", "")
+    summary["cover_sub_title"] = entry.get("cover_sub_title", "")
+    summary["review_stale"] = bool(entry.get("review_stale", False))
+    summary["wenpp_stale"] = bool(entry.get("wenpp_stale", False))
+    if isinstance(entry.get("metrics"), dict):
+        summary["metrics"] = entry["metrics"]
+    return summary
+
+
+def default_progress() -> dict[str, Any]:
+    return {
+        "overall_status": "idle",
+        "overall_label": PLAIN_STATUS_LABELS["idle"],
+        "task_id": "",
+        "updated": "",
+        "steps": {
+            "1": "pending",
+            "2": "pending",
+            "3": "pending",
+            "4": "pending",
+            "5": "pending",
+            "6": "pending",
+        },
+    }
+
+
+def materialize_progress(
+    report: dict[str, Any] | None,
+    *,
+    task_id: str = "",
+    status: str = "succeeded",
+    adopted: bool = False,
+    updated: str = "",
+    stale_from_step: int | None = None,
+) -> dict[str, Any]:
+    """Compute compact 6-step progress summary from a recreation report."""
+    steps = {str(i): "pending" for i in range(1, 7)}
+    overall = "idle"
+
+    if status in ("queued", "running", "cancelling"):
+        overall = "running"
+    elif report:
+        has_source_review = bool(report.get("source_review"))
+        has_analysis = bool(report.get("analysis"))
+        has_outline = bool(report.get("outline"))
+        has_draft = bool(report.get("draft"))
+        draft_review = report.get("draft_review")
+        if has_source_review:
+            steps["1"] = "done"
+        if has_analysis:
+            steps["2"] = "done"
+        elif has_outline or has_draft:
+            steps["2"] = "skipped"
+        if has_outline:
+            steps["3"] = "done"
+        if has_draft:
+            steps["4"] = "done"
+        if draft_review:
+            if draft_review.get("blocked"):
+                steps["5"] = "blocked"
+                overall = "blocked"
+            else:
+                steps["5"] = "done"
+                steps["6"] = "done"
+                overall = "ready"
+        elif has_draft or has_outline or has_source_review or has_analysis:
+            overall = "running" if status in ("queued", "running") else "idle"
+
+    if adopted and steps["6"] == "done":
+        overall = "ready"
+
+    if stale_from_step is not None:
+        for i in range(max(1, stale_from_step), 7):
+            if steps[str(i)] in ("done", "blocked"):
+                steps[str(i)] = "stale"
+        if overall == "ready":
+            overall = "idle"
+
+    return {
+        "overall_status": overall,
+        "overall_label": PLAIN_STATUS_LABELS.get(overall, "待开始"),
+        "task_id": task_id,
+        "updated": updated,
+        "steps": steps,
+    }
+
+
+def group_documents(
+    documents: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Group copy documents by origin_project_id while keeping standalone docs separate."""
+    project_groups_map: dict[str, dict[str, Any]] = {}
+    standalone: list[dict[str, Any]] = []
+    for doc in documents:
+        origin_id = str(doc.get("origin_project_id") or "").strip()
+        if not origin_id:
+            standalone.append(doc)
+            continue
+        group = project_groups_map.get(origin_id)
+        if not group:
+            group = {
+                "project_id": origin_id,
+                "project_title": str(doc.get("origin_project_title") or "关联项目"),
+                "documents": [],
+                "overall_status": "idle",
+                "overall_label": PLAIN_STATUS_LABELS["idle"],
+            }
+            project_groups_map[origin_id] = group
+        group["documents"].append(doc)
+
+    # Compute group-level overall status from the most recent document in that group
+    for group in project_groups_map.values():
+        latest = group["documents"][0] if group["documents"] else {}
+        prog = latest.get("progress") or default_progress()
+        group["overall_status"] = prog.get("overall_status", "idle")
+        group["overall_label"] = prog.get("overall_label", PLAIN_STATUS_LABELS["idle"])
+
+    return {
+        "project_groups": list(project_groups_map.values()),
+        "standalone": standalone,
+    }

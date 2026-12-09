@@ -125,4 +125,35 @@ with TestClient(server.app, base_url="http://127.0.0.1") as client:
     assert not client.get("/api/copy-library/" + independent["document_id"]).json()["projects"]
     assert client.get("/api/projects/page").json()["total"] == 2
 
+    # Test project grouping, in-place version overwrite, 409 stale guard, and cover title sync
+    lib_list = client.get("/api/copy-library").raise_for_status().json()
+    assert len(lib_list["groups"]["project_groups"]) >= 1
+    assert any(d["id"] == independent["document_id"] for d in lib_list["groups"]["standalone"])
+    v2_detail = client.get(f"{library_route}/versions/{second['id']}").raise_for_status().json()
+    overwritten = client.put(f"{library_route}/versions/{second['id']}", json={
+        "working_text": "原位覆盖后的第二版正文。",
+        "revision_hash": v2_detail["revision_hash"],
+        "cover_main_title": "覆盖封面大字",
+        "cover_sub_title": "覆盖封面小字",
+    }).raise_for_status().json()
+    assert overwritten["summary"]["number"] == 2 and overwritten["summary"]["review_stale"] is True
+    assert client.put(f"{library_route}/versions/{second['id']}", json={
+        "working_text": "陈旧哈希应被拒绝",
+        "revision_hash": v2_detail["revision_hash"],
+    }).status_code == 409
+    latest_proj_updated = client.get(project_route).json()["project"]["updated"]
+    assert client.post(project_route + "/copy-library/adopt", json={
+        "document_id": document_id, "version_id": second["id"],
+        "revision_hash": v2_detail["revision_hash"],
+        "updated": latest_proj_updated,
+    }).status_code == 409
+    adopted_cover = client.post(project_route + "/copy-library/adopt", json={
+        "document_id": document_id, "version_id": second["id"],
+        "revision_hash": overwritten["summary"]["revision_hash"],
+        "updated": latest_proj_updated,
+        "apply_cover_titles": True,
+    }).raise_for_status().json()["project"]
+    assert adopted_cover["intake_info"]["cover_main_title"] == "覆盖封面大字"
+    assert adopted_cover["intake_info"]["cover_sub_title"] == "覆盖封面小字"
+
 print("PASS: independent documents, send, link, immutable versions, exact WenPP evidence, safe adoption, retained assets")
