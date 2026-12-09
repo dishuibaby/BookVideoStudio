@@ -3121,7 +3121,8 @@ async def api_project_book_recreation(pid: str, payload: dict[str, Any] = Body(d
         context = {"book_name": project.book_name, "category": project.category, "brief": brief}
 
         async def step(step_name, progress, message, system, data, parse, *, reuse):
-            use_write = step_name in ("outline", "write_draft", "write_variants", "write_series")
+            use_fast_fix = bool(quick_tune and previous and previous.get("draft") and step_name == "write_draft")
+            use_write = (not use_fast_fix) and step_name in ("outline", "write_draft", "write_variants", "write_series")
             step_cfg = write_cfg if use_write else review_cfg
             step_api = write_api if use_write else review_api
             update(message, phase=step_name, percent=progress)
@@ -3174,7 +3175,8 @@ async def api_project_book_recreation(pid: str, payload: dict[str, Any] = Body(d
 
         can_reuse_source_review = bool(
             (required and previous and previous.get("source_review"))
-            or ((stage == "auto" or quick_tune) and previous and previous.get("source_review") and not regenerate)
+            or (quick_tune and previous and previous.get("source_review"))
+            or (stage == "auto" and previous and previous.get("source_review") and not regenerate)
         )
         source_review = previous["source_review"] if can_reuse_source_review else await step(
             "source_review", 10, "正在帮您挑错别字和检查原稿…", book_recreation.REVIEW_SOURCE,
@@ -3188,7 +3190,7 @@ async def api_project_book_recreation(pid: str, payload: dict[str, Any] = Body(d
             _save_progress(result)
             return {"book_recreation": result}
 
-        if stage == "auto" and "analysis" not in result:
+        if stage == "auto" and "analysis" not in result and not (quick_tune and previous and previous.get("draft")):
             result["analysis"] = await step("analyze", 22, "正在拆解这条内容为什么火…",
                                             book_recreation.ANALYZE_SOURCE, {"source": source},
                                             book_recreation.parse_analysis, reuse=not regenerate)

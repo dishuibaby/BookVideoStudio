@@ -5,8 +5,36 @@ import { copyWorkbenchText } from './UiKit';
 const BRIEF_EXTRA_FIELDS = [
   ['author', '作者', 80],
   ['edition', '商品版本', 120],
-  ['audience', '受众', 120],
 ];
+
+const AUDIENCE_OPTIONS = [
+  '中老年人',
+  '宝妈与家长',
+  '职场与成长',
+  '银发养生人群',
+  '传统文化爱好者',
+  '大众通用',
+];
+
+function extractBookAndAuthor(text) {
+  const txt = String(text || '');
+  if (!txt.trim()) return { book: '', author: '' };
+  const books = [];
+  const bookRe = /《([^《》\n]{1,24})》/g;
+  let m;
+  while ((m = bookRe.exec(txt)) !== null) {
+    const cand = m[1].trim();
+    if (cand && !books.includes(cand)) books.push(cand);
+    if (books.length >= 2) break;
+  }
+  let author = '';
+  const authorMatch = txt.match(/(?:作家|作者|编著|著)[:：\s]*([\u4e00-\u9fa5]{2,4})/)
+    || txt.match(/([\u4e00-\u9fa5]{2,4})(?:写进了|所著|著有)/);
+  if (authorMatch && authorMatch[1]) {
+    author = authorMatch[1].trim();
+  }
+  return { book: books[0] || '', author };
+}
 
 const PURCHASE_ENTRY_PRESETS = ['橱窗', '左下角购买链接'];
 
@@ -380,7 +408,7 @@ export default function BookRecreationPanel({
     if (!pendingFixes.length || off) return;
     const combined = pendingFixes.map((x, idx) => `${idx + 1}. ${x.instruction}`).join('；');
     setPendingFixes([]);
-    await run('auto', true, null, combined.slice(0, 1180));
+    await run('auto', false, null, combined.slice(0, 1180));
   };
   const [publishData, setPublishData] = useState({
     views: '', three_second_retention: '', completion_rate: '',
@@ -878,7 +906,7 @@ export default function BookRecreationPanel({
                 </div>
               </div>
             )}
-            <div className="max-h-[380px] overflow-y-auto pr-1">
+            <div className="max-h-[480px] overflow-y-auto pr-1">
               {draftReview && (
                 <ReviewDetails
                   review={draftReview}
@@ -897,61 +925,6 @@ export default function BookRecreationPanel({
           </div>
         </div>
       </div>
-
-      {/* Full-width compact Product Bridge Bar (moved out of narrow right col) */}
-      {outcome && !outcome.product_complete && (
-        <div className="rounded-xl border border-amber-200 bg-amber-50/70 px-3.5 py-2.5 space-y-2">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <h4 className="text-xs font-semibold text-amber-950">当前已保留纯内容收尾（补充书名/卖点/购买入口可自动加上带货承接）</h4>
-            <div className="flex flex-wrap items-center gap-1.5">
-              <span className="text-[11px] font-semibold text-slate-700">快捷入口：</span>
-              {PURCHASE_ENTRY_PRESETS.map((preset) => (
-                <button
-                  key={preset}
-                  type="button"
-                  disabled={off}
-                  onClick={() => updateBrief({ purchase_entry: preset })}
-                  className={`rounded-md border px-2 py-0.5 text-[11px] font-semibold transition ${
-                    brief.purchase_entry === preset
-                      ? 'border-indigo-500 bg-indigo-50 text-indigo-800'
-                      : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-50'
-                  }`}
-                >
-                  {preset}
-                </button>
-              ))}
-            </div>
-          </div>
-          <div className="grid gap-2 sm:grid-cols-4 items-center">
-            <input
-              className="wb-input min-h-[34px] text-xs"
-              placeholder="书名"
-              value={project.book_name || ''}
-              onChange={(e) => editProject({ book_name: e.target.value })}
-            />
-            <input
-              className="wb-input min-h-[34px] text-xs"
-              placeholder="核心卖点（留空自动从原文提炼）"
-              value={brief.selling_points || ''}
-              onChange={(e) => updateBrief({ selling_points: e.target.value })}
-            />
-            <input
-              className="wb-input min-h-[34px] text-xs"
-              placeholder="购买入口（如：橱窗 / 左下角购买链接）"
-              value={brief.purchase_entry || ''}
-              onChange={(e) => updateBrief({ purchase_entry: e.target.value })}
-            />
-            <button
-              type="button"
-              disabled={off}
-              onClick={() => run('auto', true)}
-              className="wb-btn-secondary min-h-[34px] text-xs"
-            >
-              保存资料并补齐带货收尾
-            </button>
-          </div>
-        </div>
-      )}
 
       {/* Action Footer */}
       <div className="flex flex-wrap items-center gap-2 pt-1">
@@ -1066,6 +1039,20 @@ export default function BookRecreationPanel({
                 </>
               );
             })()}
+            <select
+              aria-label="目标受众"
+              className="wb-select h-[30px] w-28 py-0.5 px-1.5 text-xs"
+              disabled={off}
+              value={brief.audience || '中老年人'}
+              onChange={(e) => updateBrief({ audience: e.target.value })}
+            >
+              {AUDIENCE_OPTIONS.map((aud) => (
+                <option key={aud} value={aud}>{aud}</option>
+              ))}
+              {brief.audience && !AUDIENCE_OPTIONS.includes(brief.audience) && (
+                <option value={brief.audience}>{brief.audience}</option>
+              )}
+            </select>
             <select
               aria-label="文案模型"
               className="wb-select h-[30px] w-36 sm:w-44 py-0.5 px-2 text-xs"
@@ -1375,7 +1362,7 @@ export default function BookRecreationPanel({
                   value={source || ''}
                   onChange={(e) => editProject({ [sourceMode === 'original' ? 'source_text' : 'draft_text']: e.target.value })}
                   placeholder="把爆款参考文案或原稿粘贴到这里…"
-                  className="wb-input min-h-[260px] w-full text-[17px] leading-relaxed"
+                  className="wb-input min-h-[380px] lg:min-h-[440px] w-full text-[16px] leading-relaxed"
                 />
                 {Boolean(corrections.length) && (
                   <div className="rounded-xl border border-emerald-200 bg-emerald-50/70 p-3 text-sm">
@@ -1404,72 +1391,107 @@ export default function BookRecreationPanel({
                 )}
               </div>
 
-              <details className="rounded-xl border border-slate-200 p-3">
-                <summary className="min-h-[36px] cursor-pointer text-sm font-semibold text-slate-800 flex items-center">
-                  补充卖点与购买入口（选填）
-                </summary>
-                <div className="mt-3 space-y-3">
-                  <div className="grid gap-3 sm:grid-cols-2">
-                    <label className="block space-y-1">
-                      <span className="text-xs font-semibold">已核实的卖点（留空将从原文提炼）</span>
-                      <textarea
-                        className="wb-input w-full text-sm"
-                        rows={2}
-                        maxLength={1200}
+              <div className="rounded-xl border border-slate-200 bg-slate-50/40 p-3.5 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-sm font-bold text-slate-800">补充卖点与购买入口</span>
+                  {(() => {
+                    const detected = extractBookAndAuthor(source);
+                    const needBook = detected.book && !String(project.book_name || '').trim();
+                    const needAuthor = detected.author && !String(brief.author || '').trim();
+                    if (!needBook && !needAuthor) return null;
+                    return (
+                      <button
+                        type="button"
                         disabled={off}
-                        placeholder="留空时，AI 会自动从原稿提炼真实主题价值与卖点"
-                        value={brief.selling_points || ''}
-                        onChange={(e) => updateBrief({ selling_points: e.target.value })}
-                      />
-                    </label>
-                    <div className="space-y-1.5">
-                      <span className="block text-xs font-semibold">实际购买入口</span>
-                      <div className="flex flex-wrap gap-1.5">
-                        {PURCHASE_ENTRY_PRESETS.map((preset) => (
-                          <button
-                            key={preset}
-                            type="button"
-                            disabled={off}
-                            onClick={() => updateBrief({ purchase_entry: preset })}
-                            className={`rounded-lg border px-2.5 py-1 text-xs font-semibold transition ${
-                              brief.purchase_entry === preset
-                                ? 'border-indigo-500 bg-indigo-50 text-indigo-800'
-                                : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-50'
-                            }`}
-                          >
-                            {preset}
-                          </button>
-                        ))}
-                      </div>
-                      <input
-                        className="wb-input min-h-[36px] w-full text-sm"
-                        maxLength={500}
+                        onClick={() => {
+                          if (needBook) editProject({ book_name: detected.book });
+                          if (needAuthor) updateBrief({ author: detected.author });
+                        }}
+                        className="rounded-full border border-indigo-200 bg-indigo-50 px-2.5 py-0.5 text-[11px] font-semibold text-indigo-700 hover:bg-indigo-100"
+                      >
+                        从原稿识别：{needBook ? `《${detected.book}》` : ''}{needAuthor ? ` · ${detected.author}` : ''} · 一键填入
+                      </button>
+                    );
+                  })()}
+                </div>
+
+                {/* 1. 购买入口优先 */}
+                <div className="space-y-1.5">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-xs font-semibold text-slate-700">实际购买入口：</span>
+                    {PURCHASE_ENTRY_PRESETS.map((preset) => (
+                      <button
+                        key={preset}
+                        type="button"
                         disabled={off}
-                        placeholder="选择上方入口或自定义（如：橱窗 / 左下角购买链接）"
-                        value={brief.purchase_entry || ''}
-                        onChange={(e) => updateBrief({ purchase_entry: e.target.value })}
-                      />
-                      <p className="text-[11px] text-slate-500">
-                        提示：选「橱窗」时，AI 会自动结合原文提炼的卖点用自然口播话术引导，不会干巴巴只说“去橱窗”。
-                      </p>
-                    </div>
-                  </div>
-                  <div className="grid gap-3 sm:grid-cols-3">
-                    {BRIEF_EXTRA_FIELDS.map(([key, label, limit]) => (
-                      <label key={key} className="block space-y-1">
-                        <span className="text-xs">{label}</span>
-                        <input
-                          className="wb-input min-h-[40px] w-full text-sm"
-                          disabled={off}
-                          value={brief[key] || ''}
-                          maxLength={limit}
-                          onChange={(e) => updateBrief({ [key]: e.target.value })}
-                        />
-                      </label>
+                        onClick={() => updateBrief({ purchase_entry: preset })}
+                        className={`rounded-lg border px-2.5 py-1 text-xs font-semibold transition ${
+                          brief.purchase_entry === preset
+                            ? 'border-indigo-500 bg-indigo-50 text-indigo-800'
+                            : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-50'
+                        }`}
+                      >
+                        {preset}
+                      </button>
                     ))}
                   </div>
+                  <input
+                    className="wb-input min-h-[34px] w-full text-xs"
+                    maxLength={500}
+                    disabled={off}
+                    placeholder="选择上方入口或自定义（如：橱窗 / 左下角购买链接）"
+                    value={brief.purchase_entry || ''}
+                    onChange={(e) => updateBrief({ purchase_entry: e.target.value })}
+                  />
+                  <p className="text-[11px] text-slate-500">
+                    提示：选「橱窗」时，AI 会自动从原文提炼真实卖点并用自然口播话术引导。
+                  </p>
                 </div>
-              </details>
+
+                {/* 2. 核心卖点 */}
+                <label className="block space-y-1">
+                  <span className="text-xs font-semibold text-slate-700">已核实的卖点（留空自动从原文提炼）</span>
+                  <textarea
+                    className="wb-input w-full text-xs"
+                    rows={2}
+                    maxLength={1200}
+                    disabled={off}
+                    placeholder="留空时，AI 会自动从原稿提炼真实主题价值与卖点"
+                    value={brief.selling_points || ''}
+                    onChange={(e) => updateBrief({ selling_points: e.target.value })}
+                  />
+                </label>
+
+                {/* 3. 作者与商品版本 */}
+                <div className="grid gap-2.5 sm:grid-cols-2">
+                  {BRIEF_EXTRA_FIELDS.map(([key, label, limit]) => (
+                    <label key={key} className="block space-y-1">
+                      <span className="text-xs text-slate-700">{label}</span>
+                      <input
+                        className="wb-input min-h-[36px] w-full text-xs"
+                        disabled={off}
+                        value={brief[key] || ''}
+                        maxLength={limit}
+                        onChange={(e) => updateBrief({ [key]: e.target.value })}
+                      />
+                    </label>
+                  ))}
+                </div>
+
+                {outcome && !outcome.product_complete && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs">
+                    <span className="text-amber-900">当前成稿为纯内容收尾，补齐入口后可点右侧补全带货段</span>
+                    <button
+                      type="button"
+                      disabled={off}
+                      onClick={() => run('auto', false)}
+                      className="wb-btn-secondary py-1 px-2.5 text-xs"
+                    >
+                      保存资料并补齐带货收尾
+                    </button>
+                  </div>
+                )}
+              </div>
             </div>
 
             {/* Right Column: Step 2 Mode + Step 3 CTA + Results */}
