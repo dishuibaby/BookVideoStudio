@@ -3160,6 +3160,13 @@ async def api_project_book_recreation(pid: str, payload: dict[str, Any] = Body(d
         review_api = API(store, review_cfg, token, lambda msg: update(msg))
         write_api = write_cfg is review_cfg and review_api or API(store, write_cfg, token, lambda msg: update(msg))
         context = {"book_name": project.book_name, "category": project.category, "brief": brief}
+        is_pure_content = brief.get("content_goal") == "pure_content"
+        pure_content_notice = (
+            "\n\n【纯内容模式（不带货）】用户已明确本条为纯内容/涨粉视频，不需要引入任何书籍、书名、作者、出版社、商品卖点或购买入口。"
+            "严禁因为原稿缺少书名、出版资料、商品证据或购买入口而报错、扣分或提出待核实问题。"
+            if is_pure_content
+            else ""
+        )
 
         async def step(step_name, progress, message, system, data, parse, *, reuse):
             use_fast_fix = bool(quick_tune and previous and previous.get("draft") and step_name == "write_draft")
@@ -3220,7 +3227,7 @@ async def api_project_book_recreation(pid: str, payload: dict[str, Any] = Body(d
             or (stage == "auto" and previous and previous.get("source_review") and not regenerate)
         )
         source_review = previous["source_review"] if can_reuse_source_review else await step(
-            "source_review", 10, "正在帮您挑错别字和检查原稿…", book_recreation.REVIEW_SOURCE,
+            "source_review", 10, "正在帮您挑错别字和检查原稿…", book_recreation.REVIEW_SOURCE + pure_content_notice,
             {"source": source, "mode": mode},
             lambda data: book_recreation.parse_source_review(data, source, brief, for_recreation=mode == "recreate"),
             reuse=stage in ("all", "auto") or not regenerate,
@@ -3245,13 +3252,13 @@ async def api_project_book_recreation(pid: str, payload: dict[str, Any] = Body(d
             "source_review": source_review,
             "source_chars": result["source_effective_chars"],
             "length_target": target,
-            "product_complete": bool(project.book_name and brief["selling_points"] and brief["purchase_entry"]),
+            "product_complete": True if is_pure_content else bool(project.book_name and brief["selling_points"] and brief["purchase_entry"]),
         }
         if "analysis" in result:
             draft_input["analysis_card"] = result["analysis"]
 
         if stage == "outline":
-            result["outline"] = await step("outline", 20, "正在设计新切口和提纲…", book_recreation.DESIGN_OUTLINE,
+            result["outline"] = await step("outline", 20, "正在设计新切口和提纲…", book_recreation.DESIGN_OUTLINE + pure_content_notice,
                                            draft_input, book_recreation.parse_outline, reuse=not regenerate)
             update("重构提纲已生成，等待确认", phase="outline", percent=100)
             _save_progress(result)
@@ -3344,12 +3351,17 @@ async def api_project_book_recreation(pid: str, payload: dict[str, Any] = Body(d
             result["outline"] = draft_input["outline"] = previous["outline"]
         elif stage == "auto":
             result["outline"] = draft_input["outline"] = await step(
-                "outline", 35, "正在换个新角度设计提纲…", book_recreation.DESIGN_OUTLINE,
+                "outline", 35, "正在换个新角度设计提纲…", book_recreation.DESIGN_OUTLINE + pure_content_notice,
                 draft_input, book_recreation.parse_outline, reuse=not regenerate,
             )
             _save_progress(result, task_status="running", persist_partial=True)
 
-        write_system = book_recreation.build_write_prompt(brief, quick_tune=quick_tune, episode_position=ep_pos)
+        write_system = book_recreation.build_write_prompt(
+            brief,
+            quick_tune=quick_tune,
+            episode_position=ep_pos,
+            has_previous_draft=bool(previous and previous.get("draft")),
+        )
         if quick_tune:
             result["quick_tune"] = quick_tune
             if previous and previous.get("draft"):
@@ -3367,7 +3379,7 @@ async def api_project_book_recreation(pid: str, payload: dict[str, Any] = Body(d
                 long_paragraphs=book_recreation.paragraph_warnings(draft_obj),
                 product_complete=draft_input["product_complete"],
             )
-            if not result["product_complete"]:
+            if not result["product_complete"] and not is_pure_content:
                 book = project.book_name.strip() or "[书名]"
                 result["product_placeholder"] = f"想继续读这一类故事，可以了解《{book}》。[真实卖点]，详情见[实际购买入口]。"
 
@@ -3404,7 +3416,7 @@ async def api_project_book_recreation(pid: str, payload: dict[str, Any] = Body(d
                 source, full_text, polyphone_watchlist=book_recreation.POLYPHONE_WATCHLIST,
             )
             review = await step(
-                "draft_review", 75 + attempt * 15, "正在检查AI味、读音和平台规范…", book_recreation.REVIEW_DRAFT,
+                "draft_review", 75 + attempt * 15, "正在检查AI味、读音和平台规范…", book_recreation.REVIEW_DRAFT + pure_content_notice,
                 {"source": source, "source_review": source_review, "draft": draft_obj, "mechanical_metrics": local_metrics},
                 lambda data: book_recreation.parse_draft_review(data, draft_obj, brief), reuse=not regenerate and not quick_tune,
             )

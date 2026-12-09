@@ -295,8 +295,19 @@ function AnalysisCardGrid({ analysis }) {
 }
 
 function ReviewDetails({ review, pendingFixes = [], onToggleQueueFix, acked = {}, onToggleAck }) {
+  const [customReplies, setCustomReplies] = useState({});
   if (!review) return null;
   const queuedIds = new Set(pendingFixes.map((item) => item.id));
+  const submitCustomFix = (id, label, contextText) => {
+    const reply = String(customReplies[id] || '').trim();
+    if (!reply || !onToggleQueueFix) return;
+    onToggleQueueFix({
+      id,
+      label,
+      instruction: `针对「${contextText.slice(0, 60)}」，按用户确认结果处理：${reply}`,
+      forceSet: true,
+    });
+  };
   return (
     <div className="space-y-3 text-xs">
       {review.summary && (
@@ -377,6 +388,25 @@ function ReviewDetails({ review, pendingFixes = [], onToggleQueueFix, acked = {}
                         {isAcked ? '✓ 已核实忽略' : '已核实忽略'}
                       </button>
                     )}
+                    {onToggleQueueFix && !isAcked && (
+                      <div className="flex w-full items-center gap-1.5 pt-1">
+                        <input
+                          type="text"
+                          value={customReplies[fid] || ''}
+                          onChange={(e) => setCustomReplies((prev) => ({ ...prev, [fid]: e.target.value }))}
+                          placeholder="或输入你的真实答案/具体改法（如：改化名为陈玉珍）"
+                          className="wb-input min-h-[28px] flex-1 py-0.5 px-2 text-[11px]"
+                        />
+                        <button
+                          type="button"
+                          disabled={!String(customReplies[fid] || '').trim()}
+                          onClick={() => submitCustomFix(fid, quote || risk.slice(0, 14), quote || risk)}
+                          className="shrink-0 rounded-md border border-indigo-300 bg-indigo-50 px-2 py-1 text-[11px] font-semibold text-indigo-800 hover:bg-indigo-100 disabled:opacity-40"
+                        >
+                          按输入加入待修改
+                        </button>
+                      </div>
+                    )}
                   </div>
                 )}
               </li>
@@ -430,6 +460,25 @@ function ReviewDetails({ review, pendingFixes = [], onToggleQueueFix, acked = {}
                     >
                       {qAcked ? '✓ 已核实' : '标为已核实'}
                     </button>
+                  )}
+                  {onToggleQueueFix && !qAcked && (
+                    <div className="flex w-full items-center gap-1.5 pt-1">
+                      <input
+                        type="text"
+                        value={customReplies[qid] || ''}
+                        onChange={(e) => setCustomReplies((prev) => ({ ...prev, [qid]: e.target.value }))}
+                        placeholder="输入答案或处理方式（如：挂主页橱窗 / 改成年代演绎）"
+                        className="wb-input min-h-[28px] flex-1 bg-white py-0.5 px-2 text-[11px]"
+                      />
+                      <button
+                        type="button"
+                        disabled={!String(customReplies[qid] || '').trim()}
+                        onClick={() => submitCustomFix(qid, `待核实${index + 1}`, question)}
+                        className="shrink-0 rounded-md border border-indigo-300 bg-white px-2 py-1 text-[11px] font-semibold text-indigo-800 hover:bg-indigo-50 disabled:opacity-40"
+                      >
+                        按输入加入待修改
+                      </button>
+                    </div>
                   )}
                 </div>
               </li>
@@ -549,9 +598,13 @@ export default function BookRecreationPanel({
 
   const toggleFindingAck = (key) => setAckedFindings((prev) => ({ ...prev, [key]: !prev[key] }));
   const toggleQueueFix = (item) => {
-    setPendingFixes((prev) => (
-      prev.some((x) => x.id === item.id) ? prev.filter((x) => x.id !== item.id) : [...prev, item]
-    ));
+    setPendingFixes((prev) => {
+      const exists = prev.some((x) => x.id === item.id);
+      if (item.forceSet) {
+        return exists ? prev.map((x) => (x.id === item.id ? item : x)) : [...prev, item];
+      }
+      return exists ? prev.filter((x) => x.id !== item.id) : [...prev, item];
+    });
   };
   const applyPendingFixes = async () => {
     if (!pendingFixes.length || off) return;
@@ -1183,14 +1236,37 @@ export default function BookRecreationPanel({
             </span>
           )}
           <div className="flex flex-wrap items-center gap-1.5 text-xs">
-            <input
-              aria-label="书名"
-              className="wb-input h-[30px] w-28 sm:w-32 py-0.5 px-2 text-xs"
-              disabled={off}
-              placeholder="书名（选填）"
-              value={project.book_name || ''}
-              onChange={(e) => editProject({ book_name: e.target.value })}
-            />
+            <div className="inline-flex rounded-lg border border-slate-300 bg-white p-0.5" role="group" aria-label="创作目标">
+              {[
+                ['', '带货'],
+                ['pure_content', '纯内容'],
+              ].map(([val, lbl]) => {
+                const activeGoal = (brief.content_goal || '') === val;
+                return (
+                  <button
+                    key={val || 'commerce'}
+                    type="button"
+                    disabled={off}
+                    onClick={() => updateBrief({ content_goal: val })}
+                    className={`rounded-md px-2 py-0.5 text-[11px] font-semibold transition ${
+                      activeGoal ? 'bg-teal-600 text-white' : 'text-slate-600 hover:bg-slate-100'
+                    }`}
+                  >
+                    {lbl}
+                  </button>
+                );
+              })}
+            </div>
+            {(brief.content_goal || '') !== 'pure_content' && (
+              <input
+                aria-label="书名"
+                className="wb-input h-[30px] w-28 sm:w-32 py-0.5 px-2 text-xs"
+                disabled={off}
+                placeholder="书名（选填）"
+                value={project.book_name || ''}
+                onChange={(e) => editProject({ book_name: e.target.value })}
+              />
+            )}
             <select
               aria-label="内容赛道"
               className="wb-select h-[30px] w-28 sm:w-32 py-0.5 px-2 text-xs"
@@ -1766,6 +1842,11 @@ export default function BookRecreationPanel({
                 )}
               </div>
 
+              {(brief.content_goal || '') === 'pure_content' ? (
+                <div className="rounded-xl border border-teal-200 bg-teal-50/70 px-3.5 py-2.5 text-xs text-teal-900">
+                  当前为「纯内容（不带货）」模式：不引入书籍、卖点与购买入口，体检与改写不再纠结书目和来源。
+                </div>
+              ) : (
               <div className="rounded-xl border border-slate-200 bg-slate-50/40 p-3.5 space-y-3">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <span className="text-sm font-bold text-slate-800">补充卖点与购买入口</span>
@@ -1867,6 +1948,7 @@ export default function BookRecreationPanel({
                   </div>
                 )}
               </div>
+              )}
             </div>
 
             {/* Right Column: Step 2 Mode + Step 3 CTA + Results */}
@@ -2258,6 +2340,11 @@ export default function BookRecreationPanel({
                       placeholder="粘贴要检查的文案…"
                       onChange={(e) => editProject({ [sourceMode === 'original' ? 'source_text' : 'draft_text']: e.target.value })}
                     />
+                    {(brief.content_goal || '') === 'pure_content' ? (
+                      <div className="shrink-0 rounded-xl border border-teal-200 bg-teal-50/70 px-3 py-2 text-xs text-teal-900">
+                        当前为「纯内容（不带货）」模式：不引入书籍与购买入口，体检与改写不再纠结书目和来源。
+                      </div>
+                    ) : (
                     <div className="shrink-0 rounded-xl border border-slate-200 bg-slate-50/50 p-3 space-y-2">
                       <div className="flex flex-wrap items-center justify-between gap-2">
                         <span className="text-xs font-bold text-slate-800">补充卖点、购买入口与出处</span>
@@ -2346,6 +2433,7 @@ export default function BookRecreationPanel({
                         </label>
                       </div>
                     </div>
+                    )}
                   </div>
                   <div className="flex shrink-0 flex-wrap justify-end gap-2 border-t border-slate-100 pt-2.5">
                     <button
