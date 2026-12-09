@@ -1,12 +1,14 @@
 """Storyboard provenance shared by UI, queue, paid actions and export."""
 from .core import digest
-from .paragraph_storyboard import ECONOMY_MODE
+from .paragraph_storyboard import ECONOMY_MODE, NATURAL_PARAGRAPH_MODE
 
 
 def storyboard_mode_current(project):
     if not project.shots:
         return True
     if project.split_mode == "paragraph":
+        if project.storyboard_mode == NATURAL_PARAGRAPH_MODE:
+            return project.storyboard_text_hash == digest(project.working_text)
         budget = project.paragraph_budget
         return bool(project.storyboard_mode == ECONOMY_MODE
                     and budget.get("policy") == ECONOMY_MODE

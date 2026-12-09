@@ -8,6 +8,7 @@ from .core import Shot, digest
 from .storyboard_policy import content_char_count, estimate_duration_seconds
 
 ECONOMY_MODE = "paragraph_economy_v1"
+NATURAL_PARAGRAPH_MODE = "paragraph_natural_v1"
 SECONDS_PER_PICTURE = 40.0
 
 

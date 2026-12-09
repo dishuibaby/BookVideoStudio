@@ -1,0 +1,222 @@
+"""Offline book copy review, adoption and natural paragraph workflow."""
+import json
+import os
+import sys
+import tempfile
+import time
+from pathlib import Path
+from unittest.mock import patch
+
+from fastapi.testclient import TestClient
+
+workspace = Path(__file__).resolve().parent.parent
+(workspace / "tmp").mkdir(exist_ok=True)
+root = Path(tempfile.mkdtemp(prefix="book-recreation-test-", dir=workspace / "tmp"))
+os.environ["BINGVBOX_STUDIO_DATA_DIR"] = str(root / "data")
+sys.path.insert(0, str(workspace / "backend"))
+
+import server
+from app.storyboard_state import require_current_storyboard
+
+source = (Path(sys.argv[1]).read_text(encoding="utf-8").strip() if len(sys.argv) > 1 else
+          "陈国平回到上海，刘秀琴留在东北。小军在几个老知青家借住。\n\n"
+          "《年轮》让人想起老伙伴。点亮一颗小红心，正版大字本，七天无理由，视频左下角就有链接。")
+draft = {
+    "hooks": ["小军在上海念书时，为什么要在几个老知青家里借住？",
+              "刘秀琴到了上海才知道，儿子在老伙伴家轮流住过。",
+              "老知青们回城后，怎么又一起照看了同一个孩子？"],
+    "paragraphs": [
+        "陈国平回了上海，刘秀琴留在东北。小军去上海念书，几个老知青轮番搭手，让孩子有个落脚的地方。",
+        "多年后刘秀琴才听说这些事。最让人记住的，是遇上难处时愿意腾张床、留口饭的老朋友。",
+        "说起知青的聚散，《年轮》是一本可以对照着读的长篇。这段故事也容易让人想起年轻时的伙伴。",
+    ],
+    "titles": ["老伙伴家的那张床", "回城后还有老伙伴"],
+    "cover_subtitles": ["小军借住背后的老知青情谊", "多年后才知道谁照看过孩子"],
+    "voice_notes": ["刘秀琴"],
+    "questions": [],
+}
+calls = []
+scenario = "success"
+
+assert server.book_recreation.length_target(source, {"target": "10分钟"}) == {
+    "target_chars": 2800, "min_chars": 2520, "max_chars": 3080,
+}
+
+
+async def model(api, _system, user, scope):
+    stage = scope.rsplit("/", 1)[-1]
+    calls.append(stage)
+    data = json.loads(user)
+    if stage == "source_review":
+        assert data["source"] == source
+        return json.dumps({
+            "summary": "商品版本、售后和购买入口缺少依据。",
+            "findings": [{"quote": "点亮一颗小红心", "risk": "固定求赞口令", "action": "删除。"}],
+            "questions": ["故事是否与原著人物有关需要核实。"],
+            "facts": ["陈国平返城，刘秀琴留在东北，小军在老知青家轮流借住。"],
+            "mechanisms": ["先抛出借住悬念，再讲老朋友如何帮忙。"],
+        })
+    if stage == "analyze":
+        assert data["source"] == source
+        return json.dumps({
+            "summary": "从孩子借住讲老知青情谊。", "audience": "经历过下乡的观众",
+            "hook": "孩子为何轮流借住", "beats": ["提出借住悬念", "揭晓老友帮助"],
+            "facts": ["原稿提到小军在老友家借住"], "risks": [],
+            "product_gap": "大字本和购买入口待核实。",
+        })
+    if stage == "outline":
+        assert "source" not in data and data["source_review"]["facts"]
+        if scenario not in {"length", "length_failed"}:
+            assert data["analysis_card"]["hook"] == "孩子为何轮流借住"
+        return json.dumps({"angle": "从孩子借住切入", "beats": ["说清借住的原因", "讲老朋友接力帮助"], "closing": "回到老伙伴的情谊"})
+    if stage == "write_draft":
+        assert data["product_complete"] is False
+        if scenario in {"length", "length_failed"}:
+            target = data["length_target"]["target_chars"]
+            assert target == server.book_recreation.effective_char_count(source)
+            body_chars = target - 4 if scenario == "length" and data.get("length_feedback") else 2
+            return json.dumps({**draft, "hooks": ["听我讲讲", "先看这里", "往下听吧"],
+                               "paragraphs": ["文" * min(70, body_chars - start) for start in range(0, body_chars, 70)]})
+        if scenario == "truncated":
+            api.llm_finish_reason = "length"
+        if scenario == "blocked":
+            return json.dumps({**draft, "cover_subtitles": ["点亮一颗小红心，视频左下角就有链接。", draft["cover_subtitles"][1]]})
+        return json.dumps(draft)
+    assert stage == "draft_review" and len(data["draft"]["hooks"]) == 3 and data["source"] == source
+    return json.dumps({"blocked": False, "summary": "已复查三个开头、正文和标题。", "findings": [], "questions": []})
+
+
+def result(client, response, status="succeeded"):
+    submitted = response.raise_for_status().json()
+    for _ in range(250):
+        task = client.get(f"/api/tasks/{submitted['task_id']}").raise_for_status().json()
+        if task["status"] not in {"queued", "running", "cancelling"}:
+            assert task["status"] == status, task.get("error")
+            return task
+        time.sleep(.02)
+    raise AssertionError("Offline task did not finish")
+
+
+with TestClient(server.app, base_url="http://127.0.0.1") as client, \
+        patch.object(server.API, "__init__", lambda *_: None), patch.object(server.API, "llm", model):
+    client.post("/api/session", headers={"X-Studio-Client": "workbench"}).raise_for_status()
+    profile = client.post("/api/providers", json={
+        "name": "Offline book fixture", "kinds": ["llm"], "model": "book-fixture",
+        "base_url": "https://book-fixture.invalid/v1", "enabled_models": ["book-fixture"],
+    }).raise_for_status().json()["profile"]
+    project = client.post("/api/projects", json={
+        "title": "自然段测试", "original_text": source, "book_name": "年轮",
+        "llm_model": f"{profile['id']}::book-fixture",
+        "book_recreation_brief": {"author": "梁晓声", "format": "video", "target": "按测试稿篇幅"},
+    }).raise_for_status().json()["project"]
+    pid = project["id"]
+    route = f"/api/projects/{pid}"
+    recreate = route + "/copy/recreate"
+    apply = route + "/copy/apply"
+    assert project["book_recreation_brief"]["author"] == "梁晓声"
+    assert client.post(recreate, json={"mode": "variants"}).status_code == 400
+    assert client.post(recreate, json={"source_mode": "working"}).status_code == 400
+    checked = result(client, client.post(recreate, json={"mode": "check"}))
+    assert calls == ["source_review"] and "copy_candidate" not in checked["result"]
+    assert any("七天无理由" in f["quote"] for f in checked["result"]["book_recreation"]["source_review"]["findings"])
+    assert client.post(apply, json={"task_id": checked["id"]}).status_code == 409
+
+    generated = result(client, client.post(recreate))
+    assert calls[-3:] == ["source_review", "write_draft", "draft_review"]
+    assert client.get(route).json()["project"]["working_text"] == ""
+    assert client.post(apply, json={"task_id": generated["id"], "hook_index": 7}).status_code == 400
+    edited = client.put(route, json={"working_text": "用户已有工作稿。"}).raise_for_status().json()["project"]
+    assert client.post(apply, json={"task_id": generated["id"], "updated": edited["updated"]}).status_code == 409
+
+    scenario = "truncated"
+    truncated = result(client, client.post(recreate, json={"regenerate": True}), "failed")
+    assert "截断" in truncated["error"]
+    assert client.post(apply, json={"task_id": truncated["id"]}).status_code == 409
+
+    scenario = "blocked"
+    blocked = result(client, client.post(recreate, json={"regenerate": True}))
+    assert calls[-4:] == ["write_draft", "draft_review", "write_draft", "draft_review"]
+    assert blocked["result"]["book_recreation"]["draft_review"]["blocked"]
+    assert client.post(apply, json={"task_id": blocked["id"]}).status_code == 409
+
+    scenario = "success"
+    assert client.post(recreate, json={"stage": "outline", "previous_task_id": checked["id"]}).status_code == 409
+    calls.clear()
+    analysis = result(client, client.post(recreate, json={"stage": "analyze"}))
+    assert calls == ["analyze"] and "draft" not in analysis["result"]["book_recreation"]
+    assert client.post(apply, json={"task_id": analysis["id"]}).status_code == 409
+    checked_source = result(client, client.post(recreate, json={
+        "stage": "source_review", "regenerate": True, "previous_task_id": analysis["id"],
+    }))
+    assert calls == ["analyze", "source_review"]
+    assert client.post(recreate, json={"stage": "draft_review", "previous_task_id": checked_source["id"]}).status_code == 409
+    outline = result(client, client.post(recreate, json={"stage": "outline", "previous_task_id": checked_source["id"]}))
+    assert calls == ["analyze", "source_review", "outline"]
+    assert "draft" not in outline["result"]["book_recreation"]
+    scenario = "blocked"
+    initial = result(client, client.post(recreate, json={"stage": "write_draft", "previous_task_id": outline["id"]}))
+    assert calls[-1:] == ["write_draft"] and len(calls) == 4
+    assert "draft_review" not in initial["result"]["book_recreation"]
+    assert client.post(apply, json={"task_id": initial["id"]}).status_code == 409
+    rejected = result(client, client.post(recreate, json={"stage": "draft_review", "previous_task_id": initial["id"]}))
+    assert calls[-1:] == ["draft_review"] and len(calls) == 5
+    assert rejected["result"]["book_recreation"]["draft_review"]["blocked"]
+    scenario = "success"
+    revised = result(client, client.post(recreate, json={"stage": "write_draft", "previous_task_id": rejected["id"]}))
+    generated = result(client, client.post(recreate, json={"stage": "draft_review", "previous_task_id": revised["id"]}))
+    assert calls == ["analyze", "source_review", "outline", "write_draft", "draft_review", "write_draft", "draft_review"]
+    assert generated["result"]["book_recreation"]["draft"]["cover_subtitles"] == draft["cover_subtitles"]
+    assert client.get(route).json()["project"]["working_text"] == "用户已有工作稿。"
+    chosen = "\n\n".join([draft["hooks"][1], *draft["paragraphs"]])
+    adopted = client.post(apply, json={
+        "task_id": generated["id"], "hook_index": 1, "updated": edited["updated"],
+    }).raise_for_status().json()["project"]
+    assert adopted["working_text"] == chosen and adopted["original_text"] == source
+    assert client.post(recreate, json={"stage": "outline", "previous_task_id": checked_source["id"]}).status_code == 409
+    assert client.post(route + "/shots/split", json={"mode": "natural"}).status_code == 409
+    client.post(route + "/copy/confirm", json={"updated": adopted["updated"]}).raise_for_status()
+    splitted = result(client, client.post(route + "/shots/split", json={"mode": "natural"}))["result"]["project"]
+    assert [s["text"].strip() for s in splitted["shots"]] == [draft["hooks"][1], *draft["paragraphs"]]
+    assert "".join(s["text"] for s in splitted["shots"]) == chosen
+    require_current_storyboard(server.store.load(pid))
+    re_split = result(client, client.post(route + "/shots/split", json={"mode": "natural"}))
+    assert "split_candidate" in re_split["result"]
+    assert client.get(route).json()["project"]["shots"][0]["id"] == splitted["shots"][0]["id"]
+    client.post(route + "/shots/apply-split", json={"task_id": re_split["id"]}).raise_for_status()
+
+    current = client.get(route).json()["project"]
+    alternate = client.post(apply, json={
+        "task_id": generated["id"], "hook_index": 0, "updated": current["updated"],
+    }).raise_for_status().json()["project"]
+    assert alternate["working_text"].startswith(draft["hooks"][0])
+    manual = {**draft, "cover_subtitles": ["修改后的小字", draft["cover_subtitles"][1]]}
+    manual_review = result(client, client.post(recreate, json={
+        "stage": "draft_review", "previous_task_id": generated["id"], "edited_draft": manual,
+    }))
+    assert manual_review["result"]["book_recreation"]["draft"]["cover_subtitles"][0] == "修改后的小字"
+    assert client.get(route).json()["project"]["working_text"] == alternate["working_text"]
+    readopted = client.post(apply, json={
+        "task_id": manual_review["id"], "hook_index": 2, "updated": alternate["updated"],
+    }).raise_for_status().json()["project"]
+    assert readopted["working_text"].startswith(draft["hooks"][2]) and readopted["shots"]
+
+    scenario = "length"
+    longer = client.post("/api/projects", json={
+        "title": "按对标原稿长度", "original_text": source, "book_name": "年轮",
+        "llm_model": f"{profile['id']}::book-fixture",
+    }).raise_for_status().json()["project"]
+    length_route = f"/api/projects/{longer['id']}/copy/recreate"
+    source_result = result(client, client.post(length_route, json={"stage": "source_review"}))
+    outline_result = result(client, client.post(length_route, json={"stage": "outline", "previous_task_id": source_result["id"]}))
+    calls.clear()
+    length_result = result(client, client.post(length_route, json={"stage": "write_draft", "previous_task_id": outline_result["id"]}))
+    report = length_result["result"]["book_recreation"]
+    assert calls == ["write_draft", "write_draft"]
+    assert server.book_recreation.draft_length(report["draft"]) == report["source_effective_chars"]
+    scenario = "length_failed"
+    length_failure = result(client, client.post(length_route, json={
+        "stage": "write_draft", "previous_task_id": outline_result["id"], "regenerate": True,
+    }), "failed")
+    assert "未达到目标范围" in length_failure["error"]
+
+print(f"PASS: source of {len(source)} chars, staged recreation, reselecting and editing approved candidates, length checks, and natural paragraphs")

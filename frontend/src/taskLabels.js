@@ -1,6 +1,7 @@
 const TASK_LABELS = new Map([
   ['intake', { queue: '视频抓取与转写', progress: '视频采集' }],
   ['rewrite', { queue: 'AI 文案改写', progress: '文案处理' }],
+  ['book_recreation', { queue: '图书二创' }],
   ['split', { queue: '拆分分镜' }],
   ['video_titles', { queue: '生成视频标题', progress: '生成标题' }],
   ['prompts', { queue: '生成分镜提示词', progress: '绘图提示词' }],

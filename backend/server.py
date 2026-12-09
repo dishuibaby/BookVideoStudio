@@ -66,6 +66,7 @@ from core_bridge import (
 )
 import hashlib
 import studio_copy_pipeline as copy_pipeline
+import studio_book_recreation as book_recreation
 import studio_wenpp
 
 from fastapi import Body, FastAPI, File, Form, HTTPException, Query, Request, UploadFile
@@ -106,6 +107,7 @@ from app.intake import (
 from app.media import audio_duration, compose_frame, concat_audio, managed_copy, media_file_digest
 from app.paragraph_storyboard import (
     ECONOMY_MODE,
+    NATURAL_PARAGRAPH_MODE,
     lock_paragraph_budget,
     preserve_paragraph_budget,
     split_economy_paragraphs,
@@ -126,6 +128,7 @@ from app.speech_safety import neutralize_for_tts_review
 from app.stepfun_compat import (
     image_options,
     image_prompts_response_format,
+    llm_input_variants,
     storyboard_id_response_format,
     structured_llm,
     title_response_format,
@@ -516,6 +519,7 @@ def _project_payload(p: Project) -> dict[str, Any]:
         "studio_cover", "studio_disclaimer_opacity", "studio_bgm_playlist", "studio_visual_assets",
         "studio_cover_draft", "studio_wenpp_check", "project_llm", "studio_llm_models",
         "studio_archive_root", "studio_archive_path",
+        "studio_book_recreation",
     )
     metadata = store.read_settings(
         *(f"{key}:{p.id}" for key in metadata_keys), store.copy_review_key(p.id), "copy_strict_wenpp_gate",
@@ -535,6 +539,7 @@ def _project_payload(p: Project) -> dict[str, Any]:
     snap["disclaimer_opacity"] = setting("studio_disclaimer_opacity", DEFAULT_DISCLAIMER_OPACITY)
     snap["bgm_playlist"] = setting("studio_bgm_playlist", [])
     snap["visual_assets"] = setting("studio_visual_assets", {})
+    snap["book_recreation_brief"] = setting("studio_book_recreation", {})
     snap["cover_history"] = cover_state["history"]
     snap["cover_id"] = active_cover["id"] if active_cover else ""
     snap["cover_config"] = active_cover.get("config", {}) if active_cover else {}
@@ -1487,6 +1492,17 @@ def _prepare_project_llm(project: Project, payload: dict[str, Any]) -> None:
         project._pending_studio_settings = {**getattr(project, "_pending_studio_settings", {}), "studio_llm_models": models}
 
 
+def _prepare_book_recreation(project, payload):
+    if "book_recreation_brief" in payload:
+        try:
+            brief = book_recreation.normalize_brief(payload["book_recreation_brief"])
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        project._pending_studio_settings = {
+            **getattr(project, "_pending_studio_settings", {}), "studio_book_recreation": brief,
+        }
+
+
 @app.post("/api/projects")
 def api_create_project(payload: dict[str, Any] = Body(default_factory=dict)) -> dict[str, Any]:
     p = Project()
@@ -1495,6 +1511,7 @@ def api_create_project(payload: dict[str, Any] = Body(default_factory=dict)) -> 
     _prepare_project_llm(p, payload)
     _prepare_project_archive(p, payload)
     _prepare_visual_assets(p, payload)
+    _prepare_book_recreation(p, payload)
     if "disclaimer_opacity" in payload:
         p._pending_studio_settings = {**getattr(p, "_pending_studio_settings", {}),
                                       "studio_disclaimer_opacity": _validated_disclaimer_opacity(payload["disclaimer_opacity"])}
@@ -1532,6 +1549,7 @@ def api_update_project(pid: str, payload: dict[str, Any] = Body(...)) -> dict[st
     _prepare_project_llm(p, payload)
     _prepare_project_archive(p, payload)
     _prepare_visual_assets(p, payload)
+    _prepare_book_recreation(p, payload)
     if "disclaimer_opacity" in payload:
         p._pending_studio_settings = {**getattr(p, "_pending_studio_settings", {}),
                                       "studio_disclaimer_opacity": _validated_disclaimer_opacity(payload["disclaimer_opacity"])}
@@ -2964,6 +2982,173 @@ def _copy_review_flags(before, after, *known_terms):
     return flags[:30]
 
 
+@app.post("/api/projects/{pid}/copy/recreate")
+@queue_dispatch.operation("book_recreation", "mode source_mode regenerate stage previous_task_id edited_draft")
+async def api_project_book_recreation(pid: str, payload: dict[str, Any] = Body(default_factory=dict)):
+    mode = payload.get("mode", "recreate")
+    source_mode = payload.get("source_mode", "original")
+    if mode not in ("recreate", "check"):
+        raise HTTPException(status_code=400, detail="请选择同素材二创或合规检查")
+    stage = payload.get("stage", "all")
+    if stage not in ("all", "source_review", "analyze", "outline", "write_draft", "draft_review") or (
+        mode == "check" and stage not in ("all", "source_review")
+    ):
+        raise HTTPException(status_code=400, detail="请选择有效的二创步骤")
+    regenerate = payload.get("regenerate") is True
+    edited_draft = payload.get("edited_draft")
+    if edited_draft is not None:
+        if stage != "draft_review" or not isinstance(edited_draft, dict):
+            raise HTTPException(status_code=400, detail="请在成稿复查时提交修改后的候选")
+        try:
+            edited_draft = book_recreation.parse_draft(edited_draft)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+    project = _load_project_or_404(pid)
+    try:
+        source = book_recreation.source_text(project, source_mode)
+        brief = book_recreation.normalize_brief(store.setting("studio_book_recreation:" + pid, {}))
+        if not source or len(source) > book_recreation.MAX_SOURCE_CHARS:
+            raise ValueError(f"请选择有内容的稿件，最多支持 {book_recreation.MAX_SOURCE_CHARS} 字符")
+        cfg = _get_project_llm_profile(project, role="copy")
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    signature = book_recreation.input_signature(project, source_mode, brief, cfg)
+    previous = None
+    required = {"outline": "source_review", "write_draft": "outline", "draft_review": "draft"}.get(stage)
+    if required or (stage in ("source_review", "analyze") and mode == "recreate" and payload.get("previous_task_id")):
+        record = tasks.get(str(payload.get("previous_task_id") or ""))
+        if record and record.get("project_id") == pid and record.get("status") == "succeeded":
+            previous = (record.get("result") or {}).get("book_recreation")
+        reference = previous.get("reference_text", source) if previous else source
+        adopted = stage in ("write_draft", "draft_review") and book_recreation.can_resume_adopted(
+            project, record, previous, reference, signature, allow_legacy=True,
+        )
+        if not previous or previous["mode"] != mode or previous.get("source_mode") != source_mode or (
+            previous.get("input_signature") != signature and not adopted
+        ):
+            if required:
+                raise HTTPException(status_code=409, detail="原稿、资料或模型已变更，或上一步已失效，请重新检查原稿")
+            previous = None
+        if required and not previous.get(required):
+            raise HTTPException(status_code=409, detail="请先完成上一步")
+        if required:
+            source = reference
+
+    async def work(token, update):
+        api = API(store, cfg, token, lambda msg: update(msg))
+        context = {"book_name": project.book_name, "category": project.category, "brief": brief}
+
+        async def step(stage, progress, message, system, data, parse, *, reuse):
+            update(message, phase=stage, percent=progress)
+            user = json.dumps({**context, **data}, ensure_ascii=False)
+            scope = f"{pid}/book-recreation/{stage}"
+            if reuse:
+                inputs = llm_input_variants(cfg, digest(system), user)[0]
+                for row in store.matching_attempts("llm", scope, digest(inputs)):
+                    if row["status"] == "succeeded":
+                        saved = json.loads(row["data"])
+                        try:
+                            result = parse(book_recreation.parse_object(saved.get("raw_output"), saved.get("finish_reason")))
+                        except ValueError:
+                            continue
+                        bridge.record_cache_hit("book_recreation", cfg)
+                        return result
+            raw = await _limited("text", api.llm, system, user, scope)
+            token.check()
+            return parse(book_recreation.parse_object(raw, getattr(api, "llm_finish_reason", None)))
+
+        result = {"mode": mode, "source_mode": source_mode, "version": book_recreation.VERSION, "input_signature": signature,
+                  "source_effective_chars": book_recreation.effective_char_count(source)}
+        if source_mode == "working":
+            result["reference_text"] = source
+        if previous and previous.get("analysis"):
+            result["analysis"] = previous["analysis"]
+        if stage == "analyze":
+            if previous and previous.get("source_review"):
+                result["source_review"] = previous["source_review"]
+            result["analysis"] = await step("analyze", 20, "正在拆解开头、情绪和商品承接…",
+                                            book_recreation.ANALYZE_SOURCE, {"source": source},
+                                            book_recreation.parse_analysis, reuse=not regenerate)
+            update("拆解完成，可以查看结构交接卡", phase="analyze", percent=100)
+            return {"book_recreation": result}
+        source_review = previous["source_review"] if required else await step(
+            "source_review", 10, "正在检查原稿与商品主张…", book_recreation.REVIEW_SOURCE,
+            {"source": source, "mode": mode},
+            lambda data: book_recreation.parse_source_review(data, source, brief, for_recreation=mode == "recreate"),
+            reuse=stage == "all" or not regenerate,
+        )
+        result["source_review"] = source_review
+        if mode == "check" or stage == "source_review":
+            update("原稿检查已完成", phase="source_review", percent=100)
+            return {"book_recreation": result}
+
+        target = book_recreation.length_target(source, brief)
+        if target:
+            result["length_target"] = target
+        draft_input = {"source_review": source_review, "source_chars": result["source_effective_chars"], "length_target": target,
+                       "product_complete": bool(project.book_name and brief["selling_points"] and brief["purchase_entry"])}
+        if "analysis" in result:
+            draft_input["analysis_card"] = result["analysis"]
+        if stage == "outline":
+            result["outline"] = await step("outline", 20, "正在设计新切口和提纲…", book_recreation.DESIGN_OUTLINE,
+                                           draft_input, book_recreation.parse_outline, reuse=not regenerate)
+            update("重构提纲已生成，等待确认", phase="outline", percent=100)
+            return {"book_recreation": result}
+        if previous and previous.get("outline"):
+            result["outline"] = draft_input["outline"] = previous["outline"]
+
+        def add_draft(draft):
+            result.update(draft=draft, long_paragraphs=book_recreation.paragraph_warnings(draft),
+                          product_complete=draft_input["product_complete"])
+            if not result["product_complete"]:
+                book = project.book_name.strip() or "[书名]"
+                result["product_placeholder"] = f"想继续读这一类故事，可以了解《{book}》。[真实卖点]，详情见[实际购买入口]。"
+
+        if stage == "write_draft":
+            if previous.get("draft_review", {}).get("blocked"):
+                draft_input.update(repair=previous["draft_review"], previous_draft=previous["draft"])
+            draft = await step("write_draft", 35, "正在重构文案…", book_recreation.WRITE_DRAFT,
+                               draft_input, lambda data: book_recreation.parse_draft(data, require_subtitles=True),
+                               reuse=not regenerate)
+            if target and not target["min_chars"] <= book_recreation.draft_length(draft) <= target["max_chars"]:
+                draft_input.update(previous_draft=draft, length_feedback={"actual_chars": book_recreation.draft_length(draft),
+                                    **target})
+                draft = await step("write_draft", 70, "正在按目标调整篇幅…", book_recreation.WRITE_DRAFT,
+                                   draft_input, lambda data: book_recreation.parse_draft(data, require_subtitles=True),
+                                   reuse=not regenerate)
+                if not target["min_chars"] <= book_recreation.draft_length(draft) <= target["max_chars"]:
+                    raise ValueError(f"候选为 {book_recreation.draft_length(draft)} 字，未达到目标范围 "
+                                     f"{target['min_chars']}–{target['max_chars']} 字。请重试或调整目标篇幅。")
+            add_draft(draft)
+            update("候选已生成，等待成稿复查", phase="write_draft", percent=100)
+            return {"book_recreation": result}
+
+        for attempt in range(2):
+            draft = (edited_draft or previous["draft"]) if stage == "draft_review" else await step(
+                               "write_draft", 35 + attempt * 35, "正在重构文案…" if not attempt else "正在修正候选中的问题…",
+                               book_recreation.WRITE_DRAFT, draft_input, book_recreation.parse_draft, reuse=not regenerate)
+            review = await step(
+                "draft_review", 60 + attempt * 30, "正在复查正文、开头和标题…", book_recreation.REVIEW_DRAFT,
+                {"source": source, "source_review": source_review, "draft": draft},
+                lambda data: book_recreation.parse_draft_review(data, draft, brief), reuse=not regenerate,
+            )
+            if stage == "draft_review" or not review["blocked"]:
+                break
+            draft_input = {**draft_input, "repair": review, "previous_draft": draft}
+
+        add_draft(draft)
+        result["draft_review"] = review
+        update("候选仍有待处理问题" if review["blocked"] else "二创稿已复查，等待采用", phase="draft_review", percent=100)
+        response = {"book_recreation": result}
+        if not review["blocked"]:
+            response["copy_candidate"] = {"role": "book_recreation", "source_mode": source_mode,
+                                          "input_signature": signature}
+        return response
+
+    record = tasks.submit("book_recreation", work, project_id=pid, operation=mode, initial_message="正在准备图书二创…")
+    return _task_submission(record)
+
+
 @app.post("/api/projects/{pid}/copy/apply")
 def api_apply_copy_candidate(pid: str, payload: dict[str, Any] = Body(...)):
     project = _load_project_or_404(pid)
@@ -2971,6 +3156,35 @@ def api_apply_copy_candidate(pid: str, payload: dict[str, Any] = Body(...)):
     candidate = (record.get("result") or {}).get("copy_candidate") if (
         record and record.get("project_id") == pid and record.get("status") == "succeeded"
     ) else None
+    if candidate and candidate.get("role") == "book_recreation":
+        report = record["result"]["book_recreation"]
+        draft = report["draft"]
+        hook_index = payload.get("hook_index", 0)
+        if type(hook_index) is not int or not 0 <= hook_index < len(draft["hooks"]):
+            raise HTTPException(status_code=400, detail="请选择已复查的开头")
+        brief = book_recreation.normalize_brief(store.setting("studio_book_recreation:" + pid, {}))
+        try:
+            model = _get_project_llm_profile(project, role="copy")
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail="文案模型已变更，请重新生成候选") from exc
+        signature = book_recreation.input_signature(project, candidate["source_mode"], brief, model)
+        source = report.get("reference_text", book_recreation.source_text(project, candidate["source_mode"]))
+        if report["draft_review"]["blocked"] or (
+            candidate["input_signature"] != signature and not book_recreation.can_resume_adopted(project, record, report, source, signature)
+        ):
+            raise HTTPException(status_code=409, detail="稿件、商品资料或模型已变更，请重新生成候选")
+        if payload.get("updated") != project.updated:
+            raise bridge.ProjectConflict()
+        revised = "\n\n".join([draft["hooks"][hook_index], *draft["paragraphs"]])
+        project.working_text = revised
+        project.rewrite_report = {"mode": "book_recreation", "task_id": record["id"], "hook_index": hook_index,
+                                  "version": report["version"], "flags": _copy_review_flags(source, revised, project.book_name),
+                                  "adopted_signature": book_recreation.input_signature(project, candidate["source_mode"], brief, model)}
+        project.rewrite_input_hash = digest(source)
+        project.rewrite_output_hash = digest(revised)
+        project.touch()
+        store.save(project, preserve_conflict=False)
+        return {"project": _project_payload(project)}
     if not candidate or candidate.get("role") not in ("review", "rewrite", "preflight", "clean", "targeted_revise"):
         raise HTTPException(status_code=409, detail="找不到可采纳的文案候选，请重新生成")
     try:
@@ -3048,6 +3262,8 @@ async def api_project_split(pid: str, payload: dict[str, Any] = Body(default_fac
     initial = _load_project_or_404(pid)
     initial_text = _copy_text_for_review(initial)
     mode = str(payload.get("mode") or "ai").strip()
+    if mode not in ("ai", "paragraph", "natural"):
+        raise HTTPException(status_code=400, detail="请选择有效的拆镜方式")
     regenerate = payload.get("regenerate") is True
     raw_min = payload.get("min_shots")
     raw_max = payload.get("max_shots")
@@ -3086,12 +3302,17 @@ async def api_project_split(pid: str, payload: dict[str, Any] = Body(default_fac
             latest = _save_scoped_result(pid, lambda current: _apply_new_storyboard(current, proj, source_signature))
             return {"project": _project_payload(latest), "shot_count": len(proj.shots)}
 
-        if mode == "paragraph":
+        if mode in ("paragraph", "natural"):
             update("正在按段落拆分分镜…", stage=0, percent=40)
             proj.split_mode = "paragraph"
-            lock_paragraph_budget(proj)
-            proj.shots = split_economy_paragraphs(proj)
-            proj.storyboard_mode = ECONOMY_MODE
+            if mode == "natural":
+                proj.shots = book_recreation.split_natural_paragraphs(text)
+                proj.storyboard_mode = NATURAL_PARAGRAPH_MODE
+                proj.paragraph_budget = {}
+            else:
+                lock_paragraph_budget(proj)
+                proj.shots = split_economy_paragraphs(proj)
+                proj.storyboard_mode = ECONOMY_MODE
             proj.storyboard_text_hash = digest(proj.working_text)
             update(f"按段落分镜完成，共 {len(proj.shots)} 镜", stage=1, percent=100)
             return finish()
@@ -5876,6 +6097,11 @@ def _queue_fingerprint(kind, args, selection=None):
                                        "draft_root")]
     elif kind == "cover_generate":
         source += [bridge.material_inputs(project)["image"], project.cover_title]
+    elif kind == "book_recreation":
+        source += [
+            project.person_name, book_recreation.VERSION, store.project_llm_spec(project.id), _project_llm_models(project),
+            store.read_settings("copy_llm_provider_id", "copy_llm_model", "studio_book_recreation:" + project.id),
+        ]
     else:
         role = "storyboard" if kind in {"prompts", "split"} else "copy"
         source += [store.project_llm_spec(project.id), _project_llm_models(project),

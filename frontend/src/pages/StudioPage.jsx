@@ -269,7 +269,10 @@ export default function StudioPage({
 
   // Step 3: Shots & Images
   const [rewriteTemplate, setRewriteTemplate] = useState('');
-  const [splitMode, setSplitMode] = useState(project?.split_mode === 'paragraph' ? 'paragraph' : 'ai');
+  const [splitMode, setSplitMode] = useState(() => {
+    if (project?.storyboard_mode === 'paragraph_natural_v1' || project?.rewrite_report?.mode === 'book_recreation') return 'natural';
+    return project?.split_mode === 'paragraph' ? 'paragraph' : 'ai';
+  });
   const [minShots, setMinShots] = useState('');
   const [maxShots, setMaxShots] = useState('');
   const [activeShotIdx, setActiveShotIdx] = useState(0);
@@ -1999,7 +2002,7 @@ export default function StudioPage({
     ...activeCards,
   ];
   const findSlotTask = (types) => activeAllTasks.find((t) => types.includes(t?.type)) || null;
-  const copySlotTask = findSlotTask(['rewrite', 'copy_clean', 'copy_targeted_revise', 'copy_preflight', 'wenpp_check', 'intake', 'video_titles']);
+  const copySlotTask = findSlotTask(['rewrite', 'book_recreation', 'copy_clean', 'copy_targeted_revise', 'copy_preflight', 'wenpp_check', 'intake', 'video_titles']);
   const storyboardSlotTask = findSlotTask(['split', 'prompts']);
   const imageSlotTask = findSlotTask(['images', 'cover']);
   const audioSlotTask = findSlotTask(['tts', 'audio', 'recording', 'align', 'export']);
@@ -3383,7 +3386,8 @@ export default function StudioPage({
               </button>
               <fieldset aria-label="拆分设置" className="flex flex-wrap items-center gap-2 text-xs text-slate-600">
                 <SegGroup size="xs" value={splitMode} onChange={setSplitMode}
-                  options={[{ value: 'ai', label: 'AI 自动' }, { value: 'paragraph', label: '按段落' }]} />
+                  options={[{ value: 'ai', label: 'AI 自动' }, { value: 'paragraph', label: '按段落省图' },
+                    { value: 'natural', label: '按自然段' }]} />
                 {splitMode === 'ai' ? [
                   ['最少镜数', minShots, setMinShots], ['最多镜数', maxShots, setMaxShots],
                 ].map(([label, value, setValue]) => (
