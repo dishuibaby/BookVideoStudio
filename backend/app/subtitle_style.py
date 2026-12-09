@@ -1,5 +1,6 @@
 """Subtitle appearance shared by project defaults, previews and draft export."""
-import copy,math,re
+import copy,math,os,re
+from pathlib import Path
 
 SUBTITLE_FONT_OPTIONS=(
     ("剪映默认字体","default"),
@@ -12,8 +13,32 @@ SUBTITLE_FONT_OPTIONS=(
     ("后现代体","后现代体"),
     ("悠然体","悠然体"),
     ("新青年体","新青年体"),
+    ("霞鹜文楷","霞鹜文楷"),
 )
 SUBTITLE_FONT_KEYS=frozenset(value for _name,value in SUBTITLE_FONT_OPTIONS)
+
+LOCAL_FONT_PATTERNS = {
+    "霞鹜文楷": ("LXGWWenKai*.ttf", "LXGWWenKai*.otf", "*WenKai*.ttf", "*霞鹜文楷*.ttf"),
+}
+
+
+def find_local_font_path(name: str) -> str:
+    patterns = LOCAL_FONT_PATTERNS.get(str(name or "").strip())
+    if not patterns:
+        return ""
+    roots = []
+    local_app = os.environ.get("LOCALAPPDATA", "")
+    if local_app:
+        roots.append(Path(local_app) / "Microsoft" / "Windows" / "Fonts")
+    roots.append(Path(r"C:\Windows\Fonts"))
+    for folder in roots:
+        if not folder.is_dir():
+            continue
+        for pat in patterns:
+            matches = sorted(folder.glob(pat))
+            if matches and matches[0].is_file():
+                return str(matches[0])
+    return ""
 
 # Measured from the reference video's original, readable Jianying draft_info.
 # No font resource is specified there: Jianying's default font is used.

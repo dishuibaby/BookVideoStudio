@@ -8,7 +8,7 @@ from .storyboard_state import require_current_storyboard
 from .core import atomic_json,digest,uid,validate_subtitles
 from .media import (cropped_image,motion_values,audio_duration,audio_mix_safety,media_file_digest,
     render_gained_audio,render_looped_bgm)
-from .subtitle_style import validate_subtitle_style,layout_subtitles
+from .subtitle_style import find_local_font_path,validate_subtitle_style,layout_subtitles
 from .image_quality import image_quality_issue,image_upscale_report
 from .dynamics import normalize_dynamics,resolve_dynamics,apply_dynamics
 from .windows_paths import normalize_windows_path
@@ -32,7 +32,8 @@ def _rgb(value):
     return tuple(int(color[index:index+2],16)/255 for index in (0,2,4))
 
 def _draft_font(d,name):
-    return None if name=="default" else getattr(d.FontType,name)
+    if not name or name=="default":return None
+    return getattr(d.FontType,name,None)
 
 
 def add_script_track(script,d,track_type,name):
@@ -328,6 +329,25 @@ def build_draft(project,root,progress=lambda _:None,*,disclaimer_opacity=DEFAULT
                 if isinstance(value,dict):return {k:relocate(v) for k,v in value.items()}
                 return value
             data=relocate(data)
+            if filename=="draft_content.json" and project.subtitle_font and project.subtitle_font!="default" and not hasattr(d.FontType,project.subtitle_font):
+                local_font=find_local_font_path(project.subtitle_font)
+                for mat in data.get("materials",{}).get("texts",[]):
+                    raw_content=mat.get("content")
+                    if not isinstance(raw_content,str):
+                        continue
+                    try:
+                        parsed=json.loads(raw_content)
+                    except ValueError:
+                        continue
+                    if not isinstance(parsed,dict) or not isinstance(parsed.get("styles"),list):
+                        continue
+                    mat["font_title"]=project.subtitle_font
+                    if local_font:
+                        mat["font_path"]=local_font
+                        for st in parsed["styles"]:
+                            if isinstance(st,dict):
+                                st["font"]={"id":"","path":local_font}
+                        mat["content"]=json.dumps(parsed,ensure_ascii=False)
             if filename=="draft_meta_info.json":
                 data.update(draft_name=name,draft_fold_path=str(final),draft_root_path=str(root),draft_id=uid().upper(),
                     tm_draft_create=int(datetime.now().timestamp()*1e6),tm_draft_modified=int(datetime.now().timestamp()*1e6),

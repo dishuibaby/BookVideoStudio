@@ -21,69 +21,12 @@ import {
 import { api, pollTask, mediaUrl } from '../api';
 import { TaskProgressCard, taskButtonText } from '../components/TaskProgress';
 import { SegGroup } from '../components/UiKit';
+import VisualStylePicker from '../components/VisualStylePicker';
 import { isActiveTaskListStatus } from '../taskStatus';
 
 /* -------------------------------------------------------------------------- */
 /* 1. 独立生图实验室 (ImageLabPage)                                            */
 /* -------------------------------------------------------------------------- */
-const STYLE_DEMO_MOODS = {
-  'black-white': {
-    bg: 'from-slate-900 via-slate-700 to-zinc-800',
-    accent: 'text-slate-100',
-    sample: '纯灰阶高对比 · 复古胶片颗粒 · 适合历史人物/传记',
-  },
-  realistic: {
-    bg: 'from-amber-900/90 via-stone-700 to-sky-900',
-    accent: 'text-amber-50',
-    sample: '电影级写实摄影 · 自然光影层次 · 通用故事',
-  },
-  'oil-painting': {
-    bg: 'from-amber-800 via-orange-700/90 to-emerald-900',
-    accent: 'text-amber-50',
-    sample: '印象派厚涂笔触 · 柔和暖光 · 适合养生/田园/温情',
-  },
-  cinematic: {
-    bg: 'from-slate-900 via-cyan-900 to-amber-800',
-    accent: 'text-cyan-50',
-    sample: '宽银幕影院调色 · 景深虚化 · 适合现代故事/商战',
-  },
-  'ancient-cinematic': {
-    bg: 'from-stone-900 via-amber-900 to-red-950',
-    accent: 'text-amber-100',
-    sample: '东方史诗质感 · 历史厚重氛围 · 适合古代传记/文化',
-  },
-  'vintage-film': {
-    bg: 'from-amber-950 via-yellow-900/90 to-stone-700',
-    accent: 'text-amber-100',
-    sample: '80年代柯达胶片 · 怀旧暖色温 · 适合年代/知青题材',
-  },
-  watercolor: {
-    bg: 'from-sky-200 via-rose-100 to-amber-100',
-    accent: 'text-slate-800',
-    sample: '纸本水彩晕染 · 留白透气 · 适合童年回忆/治愈故事',
-  },
-  illustration: {
-    bg: 'from-indigo-600 via-teal-500 to-amber-400',
-    accent: 'text-white',
-    sample: '极简扁平色块 · 几何构图 · 适合科普/轻量资讯',
-  },
-  'pixar-3d': {
-    bg: 'from-sky-500 via-indigo-500 to-amber-400',
-    accent: 'text-white',
-    sample: '3D CG 立体光影 · 鲜亮精致 · 适合绘本/温馨故事',
-  },
-  'ink-wash': {
-    bg: 'from-zinc-800 via-stone-500 to-stone-200',
-    accent: 'text-zinc-900',
-    sample: '中国水墨留白 · 文人意境 · 适合国学/诗词/传统',
-  },
-  none: {
-    bg: 'from-slate-200 via-slate-100 to-white',
-    accent: 'text-slate-700',
-    sample: '不额外叠加画风词，完全按你的提示词自由发挥',
-  },
-};
-
 export function ImageLabPage({ imageModels = [], artStyles = [], notify }) {
   const [prompt, setPrompt] = useState('');
   const [ratio, setRatio] = useState('9:16');
@@ -189,9 +132,6 @@ export function ImageLabPage({ imageModels = [], artStyles = [], notify }) {
     }
   };
 
-  const activeStyle = artStyles.find((s) => s.id === style) || (style === 'none' ? { id: 'none', name: '不添加画风', tag: '原词直出', description: '不附加固定画风前后缀' } : null);
-  const styleMood = STYLE_DEMO_MOODS[style] || STYLE_DEMO_MOODS.cinematic;
-  const demoMatch = results.find((r) => r.available && r.url && r.style === style);
   const styleLabelMap = Object.fromEntries(artStyles.map((s) => [s.id, s.name]));
 
   return (
@@ -212,84 +152,29 @@ export function ImageLabPage({ imageModels = [], artStyles = [], notify }) {
           <SegGroup options={['1K', '2K']} value={resolution} onChange={setResolution} size="sm" />
         </div>
 
-        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-          <div>
-            <label className="mb-1 block text-xs font-semibold text-slate-600">生图模型</label>
-            <select value={model} onChange={(e) => setModel(e.target.value)} className="wb-select w-full text-xs">
-              {imageModels.length ? (
-                imageModels.map((m) => (
-                  <option key={m.value} value={m.value}>
-                    {m.label}
-                  </option>
-                ))
-              ) : (
-                <option value="">默认生图模型</option>
-              )}
-            </select>
-          </div>
-          <div>
-            <label className="mb-1 block text-xs font-semibold text-slate-600">预设画风</label>
-            <select value={style} onChange={(e) => setStyle(e.target.value)} className="wb-select w-full text-xs">
-              <option value="none">不添加画风（纯提示词）</option>
-              {artStyles.map((s) => (
-                <option key={s.id} value={s.id}>
-                  {s.name}
+        <div>
+          <label className="mb-1 block text-xs font-semibold text-slate-600">生图模型</label>
+          <select value={model} onChange={(e) => setModel(e.target.value)} className="wb-select w-full text-xs">
+            {imageModels.length ? (
+              imageModels.map((m) => (
+                <option key={m.value} value={m.value}>
+                  {m.label}
                 </option>
-              ))}
-            </select>
-          </div>
+              ))
+            ) : (
+              <option value="">默认生图模型</option>
+            )}
+          </select>
         </div>
 
-        {/* Visual Style Demo Preview */}
-        <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-3 space-y-2.5">
-          <div className="flex items-center justify-between gap-2">
-            <span className="text-xs font-bold text-slate-800">画风 Demo 效果预览</span>
-            {activeStyle?.tag && (
-              <span className="rounded-full bg-indigo-50 border border-indigo-200 px-2 py-0.5 text-[10px] font-semibold text-indigo-700">
-                {activeStyle.tag}
-              </span>
-            )}
-          </div>
-          <div className="overflow-hidden rounded-lg border border-slate-200 bg-white">
-            {demoMatch ? (
-              <div className="relative h-28 w-full bg-slate-900">
-                <img src={mediaUrl(demoMatch.url)} alt={activeStyle?.name || style} className="h-full w-full object-cover opacity-90" />
-                <div className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/75 to-transparent px-3 py-2 text-white">
-                  <div className="text-xs font-bold">{activeStyle?.name || style} · 实拍样例</div>
-                  <div className="text-[11px] opacity-90 line-clamp-1">{demoMatch.prompt}</div>
-                </div>
-              </div>
-            ) : (
-              <div className={`bg-gradient-to-r ${styleMood.bg} px-3.5 py-3 ${styleMood.accent}`}>
-                <div className="text-xs font-bold">{activeStyle?.name || '预设画风'}</div>
-                <div className="mt-1 text-[11px] opacity-90">{styleMood.sample}</div>
-              </div>
-            )}
-            {activeStyle?.description && (
-              <div className="px-3 py-2 text-[11px] text-slate-600 border-t border-slate-100">
-                {activeStyle.description}
-              </div>
-            )}
-          </div>
-          {artStyles.length > 0 && (
-            <div className="flex flex-wrap gap-1.5">
-              {artStyles.slice(0, 6).map((s) => (
-                <button
-                  key={s.id}
-                  type="button"
-                  onClick={() => setStyle(s.id)}
-                  className={`rounded-md px-2 py-1 text-[11px] font-medium transition ${
-                    style === s.id
-                      ? 'bg-indigo-600 text-white shadow-xs'
-                      : 'bg-white border border-slate-200 text-slate-600 hover:bg-slate-100'
-                  }`}
-                >
-                  {s.shortName || s.name}
-                </button>
-              ))}
-            </div>
-          )}
-        </div>
+        <VisualStylePicker
+          styles={[
+            ...artStyles,
+            { id: 'none', name: '不添加画风', description: '不叠加固定画风词，完全按提示词直出' },
+          ]}
+          value={style}
+          onChange={setStyle}
+        />
 
         <div>
           <label className="mb-1 block text-xs font-semibold text-slate-600">绘图提示词</label>

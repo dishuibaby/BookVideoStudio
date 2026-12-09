@@ -36,7 +36,7 @@ _CODEX_OUTPUT_SCHEMA = {
         "image_path": {"type": "string"},
         "note": {"type": "string"},
     },
-    "required": ["image_path"],
+    "required": ["image_path", "note"],
     "additionalProperties": False,
 }
 _CODEX_SEMAPHORE: asyncio.Semaphore | None = None
