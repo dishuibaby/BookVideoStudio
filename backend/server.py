@@ -8,6 +8,8 @@ import hmac
 import io
 from itertools import chain
 import json
+import logging
+from logging.handlers import RotatingFileHandler
 import math
 import mimetypes
 import re
@@ -262,6 +264,82 @@ app = FastAPI(title="BingVBox Workbench API", version="1.0.0", lifespan=lifespan
 app.state.storage_writes = 0
 app.state.storage_restarting = False
 DEV_ORIGINS = ["http://127.0.0.1:5173", "http://localhost:5173"]
+
+_OPS_LOG_DIR = Path(__file__).resolve().parent.parent / "data" / "logs"
+_OPS_LOG_DIR.mkdir(parents=True, exist_ok=True)
+_ops_logger = logging.getLogger("bingvbox.operations")
+_ops_logger.setLevel(logging.INFO)
+_ops_logger.propagate = False
+if not _ops_logger.handlers:
+    _ops_handler = RotatingFileHandler(
+        _OPS_LOG_DIR / "operations.log",
+        maxBytes=5 * 1024 * 1024,
+        backupCount=3,
+        encoding="utf-8",
+    )
+    _ops_handler.setFormatter(logging.Formatter("%(asctime)s | %(levelname)s | %(message)s"))
+    _ops_logger.addHandler(_ops_handler)
+
+
+def _sanitize_audit_payload(data: Any) -> dict[str, Any]:
+    if not isinstance(data, dict):
+        return {}
+    keys = ("task_id", "mode", "source_mode", "stage", "hook_index", "variant_index", "episode_index", "force_adopt", "regenerate", "reuse_outline")
+    out: dict[str, Any] = {}
+    for k in keys:
+        if k in data:
+            out[k] = data[k]
+    if data.get("quick_tune"):
+        out["quick_tune"] = str(data["quick_tune"])[:80]
+    return out
+
+
+@app.middleware("http")
+async def audit_operations_and_errors(request: Request, call_next):
+    path = request.url.path
+    method = request.method
+    is_write = method in {"POST", "PUT", "PATCH", "DELETE"} and path.startswith("/api/")
+    summary: dict[str, Any] = {}
+    if is_write and path != "/api/session":
+        try:
+            body_bytes = await request.body()
+            if body_bytes and len(body_bytes) <= 200_000 and "application/json" in (request.headers.get("content-type") or ""):
+                summary = _sanitize_audit_payload(json.loads(body_bytes))
+        except Exception:
+            summary = {}
+    t0 = time.monotonic()
+    try:
+        response = await call_next(request)
+    except Exception as exc:
+        elapsed_ms = int((time.monotonic() - t0) * 1000)
+        _ops_logger.error("EXC %s %s %dms params=%s err=%s", method, path, elapsed_ms, json.dumps(summary, ensure_ascii=False), repr(exc))
+        raise
+    elapsed_ms = int((time.monotonic() - t0) * 1000)
+    if (is_write and path != "/api/session") or response.status_code >= 400:
+        detail = ""
+        if response.status_code >= 400:
+            try:
+                body_chunks = [chunk async for chunk in response.body_iterator]
+                raw_body = b"".join(body_chunks)
+                response = Response(
+                    content=raw_body,
+                    status_code=response.status_code,
+                    headers=dict(response.headers),
+                    media_type=response.media_type,
+                )
+                parsed = json.loads(raw_body.decode("utf-8", errors="ignore"))
+                if isinstance(parsed, dict):
+                    detail = str(parsed.get("detail") or parsed.get("message") or "")[:240]
+            except Exception:
+                detail = ""
+        level = _ops_logger.warning if response.status_code >= 400 else _ops_logger.info
+        level(
+            "%s %s status=%s %dms params=%s detail=%s",
+            method, path, response.status_code, elapsed_ms,
+            json.dumps(summary, ensure_ascii=False),
+            detail,
+        )
+    return response
 LOCAL_HOSTS = {"localhost", "127.0.0.1", "::1"}
 SESSION_COOKIE = "bingvbox_studio_session"
 SESSION_KEY = secrets.token_bytes(32)
@@ -3473,14 +3551,23 @@ async def api_project_book_recreation(pid: str, payload: dict[str, Any] = Body(d
 @app.post("/api/projects/{pid}/copy/apply")
 def api_apply_copy_candidate(pid: str, payload: dict[str, Any] = Body(...)):
     project = _load_project_or_404(pid)
+    force_adopt = payload.get("force_adopt") is True
     record = tasks.get(str(payload.get("task_id") or ""))
-    candidate = (record.get("result") or {}).get("copy_candidate") if (
-        record and record.get("project_id") == pid and record.get("status") == "succeeded"
-    ) else None
-    if candidate and candidate.get("role") == "book_recreation":
-        report = record["result"]["book_recreation"]
+    valid_record = record if (record and record.get("project_id") == pid and record.get("status") == "succeeded") else None
+    candidate = (valid_record.get("result") or {}).get("copy_candidate") if valid_record else None
+    report = (valid_record.get("result") or {}).get("book_recreation") if valid_record else None
+    if report is None and force_adopt and copy_library.is_copy_document(pid):
+        persisted = store.setting(f"{copy_library.LATEST_REPORT}:{pid}", None)
+        if isinstance(persisted, dict):
+            report = persisted
+    if (candidate and candidate.get("role") == "book_recreation") or (
+        isinstance(report, dict) and report.get("draft") and (force_adopt or report.get("draft_review"))
+    ):
+        if not candidate and not force_adopt:
+            raise HTTPException(status_code=409, detail="当前成稿体检仍有待处理风险，请先修订或在前端确认强行采用")
+        source_mode = (candidate or {}).get("source_mode") or report.get("source_mode") or "original"
         draft = report["draft"]
-        active_review = report["draft_review"]
+        active_review = report.get("draft_review") or {}
         if isinstance(payload.get("variant_index"), int) and report.get("variants"):
             v_idx = payload["variant_index"]
             if not 0 <= v_idx < len(report["variants"]):
@@ -3500,11 +3587,15 @@ def api_apply_copy_candidate(pid: str, payload: dict[str, Any] = Body(...)):
         try:
             model = _get_project_llm_profile(project, role="copy")
         except ValueError as exc:
-            raise HTTPException(status_code=409, detail="文案模型已变更，请重新生成候选") from exc
-        signature = book_recreation.input_signature(project, candidate["source_mode"], brief, model)
-        source = report.get("reference_text", book_recreation.source_text(project, candidate["source_mode"]))
-        if active_review["blocked"] or (
-            candidate["input_signature"] != signature and not book_recreation.can_resume_adopted(project, record, report, source, signature)
+            if not force_adopt:
+                raise HTTPException(status_code=409, detail="文案模型已变更，请重新生成候选") from exc
+            model = {"id": "", "model": "", "provider": "", "reasoning_effort": ""}
+        signature = book_recreation.input_signature(project, source_mode, brief, model)
+        source = report.get("reference_text", book_recreation.source_text(project, source_mode))
+        sig_mismatch = bool(candidate and candidate.get("input_signature") != signature)
+        if not force_adopt and (
+            active_review.get("blocked")
+            or (sig_mismatch and not (valid_record and book_recreation.can_resume_adopted(project, valid_record, report, source, signature)))
         ):
             raise HTTPException(status_code=409, detail="稿件、商品资料或模型已变更，请重新生成候选")
         if payload.get("updated") != project.updated:
@@ -3514,9 +3605,11 @@ def api_apply_copy_candidate(pid: str, payload: dict[str, Any] = Body(...)):
         project.pronunciation_map = extract_pronunciation_map(
             draft.get("voice_notes"), revised, getattr(project, "pronunciation_map", None),
         )
-        project.rewrite_report = {"mode": "book_recreation", "task_id": record["id"], "hook_index": hook_index,
-                                  "version": report["version"], "flags": _copy_review_flags(source, revised, project.book_name),
-                                  "adopted_signature": book_recreation.input_signature(project, candidate["source_mode"], brief, model)}
+        applied_tid = (valid_record or {}).get("id") or str(report.get("task_id") or payload.get("task_id") or "")
+        project.rewrite_report = {"mode": "book_recreation", "task_id": applied_tid, "hook_index": hook_index,
+                                  "version": report.get("version", book_recreation.VERSION),
+                                  "flags": _copy_review_flags(source, revised, project.book_name),
+                                  "adopted_signature": book_recreation.input_signature(project, source_mode, brief, model)}
         project.rewrite_input_hash = digest(source)
         project.rewrite_output_hash = digest(revised)
         if payload.get("apply_cover_titles", True) is True:
@@ -3533,7 +3626,7 @@ def api_apply_copy_candidate(pid: str, payload: dict[str, Any] = Body(...)):
             project._pending_studio_settings = {
                 **getattr(project, "_pending_studio_settings", {}),
                 copy_library.PROGRESS: copy_library.materialize_progress(
-                    report, task_id=record["id"], adopted=True, updated=now(),
+                    report, task_id=applied_tid, adopted=True, updated=now(),
                 ),
             }
         project.touch()

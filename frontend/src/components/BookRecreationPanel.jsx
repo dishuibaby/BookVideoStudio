@@ -924,7 +924,11 @@ export default function BookRecreationPanel({
       await run('draft_review');
       return;
     }
-    if (!returnToProject && project.draft_text?.trim() && project.draft_text !== candidateText
+    let forceAdopt = Boolean(configStale);
+    if (draftReview?.blocked) {
+      if (!window.confirm('当前合规与节奏体检仍有提醒项，确认你已核实并仍要采用这份文案到工作稿吗？')) return;
+      forceAdopt = true;
+    } else if (!returnToProject && project.draft_text?.trim() && project.draft_text !== candidateText
       && !window.confirm('用这份候选替换当前工作稿？')) return;
     setBusy(true);
     setError('');
@@ -934,12 +938,13 @@ export default function BookRecreationPanel({
       let draftProject = saved;
       if (!sameSelection || saved.working_text !== candidateText) {
         const result = await api.post(`/api/projects/${saved.id}/copy/apply`, {
-          task_id: taskId,
+          task_id: taskId || outcome?.task_id || '',
           hook_index: hookIndex,
           ...(mode === 'variants' && variantsList.length ? { variant_index: variantIndex } : {}),
           ...(mode === 'series' && episodesList.length ? { episode_index: episodeIndex } : {}),
           cover_main_title: draft?.titles?.[coverIndex] || '',
           cover_sub_title: draft?.cover_subtitles?.[coverIndex] || '',
+          ...(forceAdopt ? { force_adopt: true } : {}),
           updated: saved.updated,
         });
         draftProject = result.project;
