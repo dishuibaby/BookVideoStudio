@@ -53,7 +53,7 @@ export default function HomePage({
   };
 
   return (
-    <div className="mx-auto max-w-6xl space-y-4">
+    <div className="mx-auto max-w-[1600px] space-y-4">
       {/* Header */}
       <div className="wb-card flex flex-wrap items-center justify-between gap-3 px-5 py-4">
         <div>
@@ -99,7 +99,7 @@ export default function HomePage({
         <div className="overflow-x-auto" aria-busy={loading}>
           <table className="w-full border-collapse text-left text-sm">
             <thead>
-              <tr className="border-b border-[#E5E9F2] bg-[#F8FAFC] text-xs font-semibold text-slate-500">
+              <tr className="border-b border-[#E2E8F0] bg-[#F1F5F9]/80 text-xs font-semibold text-slate-600">
                 <th className="px-4 py-3">项目名称 / 书籍</th>
                 <th className="px-4 py-3 w-28">画布规格</th>
                 <th className="px-4 py-3 w-24">分镜数</th>

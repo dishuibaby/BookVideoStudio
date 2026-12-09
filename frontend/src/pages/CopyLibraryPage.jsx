@@ -388,8 +388,10 @@ export default function CopyLibraryPage({
           type="button"
           aria-pressed={isSelected}
           disabled={actionBusy}
-          className={`w-full px-3 py-2 text-left text-xs transition ${
-            isSelected ? 'bg-indigo-50 text-indigo-900' : 'hover:bg-slate-50 text-slate-700'
+          className={`w-full px-3 py-2.5 text-left text-xs transition border-y border-transparent ${
+            isSelected
+              ? 'bg-teal-50/90 text-teal-950 border-teal-200/80 shadow-[inset_0_0_0_1px_rgba(13,148,136,0.12)]'
+              : 'hover:bg-slate-50 text-slate-700'
           }`}
           onClick={() => { if (item.id !== selected && guardedCanLeave()) choose(item.id); }}
         >
@@ -517,7 +519,7 @@ export default function CopyLibraryPage({
           <div className="max-h-[70vh] overflow-y-auto divide-y divide-slate-200">
             {projectGroups.length > 0 && (
               <div>
-                <div className="bg-slate-50 px-3 py-1.5 text-[11px] font-bold text-slate-500">项目文案</div>
+                <div className="bg-slate-100/80 px-3 py-1.5 text-[11px] font-bold tracking-wide text-slate-600">项目文案</div>
                 <div className="divide-y divide-slate-100">
                   {projectGroups.map((group) => {
                     const docs = group.documents || [];
@@ -539,7 +541,7 @@ export default function CopyLibraryPage({
 
             <div>
               {projectGroups.length > 0 && (
-                <div className="bg-slate-50 px-3 py-1.5 text-[11px] font-bold text-slate-500">独立文案</div>
+                <div className="bg-slate-100/80 px-3 py-1.5 text-[11px] font-bold tracking-wide text-slate-600">独立文案</div>
               )}
               <ul className="divide-y divide-slate-100">
                 {standaloneDocs.map(renderDocRow)}

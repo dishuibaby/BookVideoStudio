@@ -199,24 +199,156 @@ function toTtsHomophoneText(text) {
   return out;
 }
 
+function FactList({ items = [], emptyText = '暂无条目' }) {
+  if (!items?.length) {
+    return <p className="text-xs text-slate-500">{emptyText}</p>;
+  }
+  return (
+    <ol className="space-y-2 text-xs">
+      {items.map((item, idx) => {
+        const raw = String(item || '').trim();
+        const match = raw.match(/^(稿中叙述|原稿事实|书中情节|参考)[:：]\s*(.+)$/);
+        const tag = match ? match[1] : '';
+        const body = match ? match[2] : raw;
+        return (
+          <li
+            key={idx}
+            className={`flex items-start gap-2.5 rounded-lg border border-slate-200/85 px-3 py-2 leading-relaxed ${
+              idx % 2 === 0 ? 'bg-white' : 'bg-slate-50/90'
+            }`}
+          >
+            <span className="mt-0.5 inline-flex h-5 min-w-[24px] shrink-0 items-center justify-center rounded-md bg-teal-600/12 px-1 text-[11px] font-bold text-teal-800 tabular-nums">
+              {String(idx + 1).padStart(2, '0')}
+            </span>
+            <div className="min-w-0 flex-1 text-slate-800">
+              {tag && (
+                <span className="mr-1.5 inline-block rounded bg-slate-200/75 px-1.5 py-0.5 text-[10px] font-semibold text-slate-700 align-middle">
+                  {tag}
+                </span>
+              )}
+              <span className="align-middle">{body}</span>
+            </div>
+          </li>
+        );
+      })}
+    </ol>
+  );
+}
+
+function AnalysisCardGrid({ analysis }) {
+  if (!analysis) return null;
+  const fieldColors = {
+    audience: 'bg-sky-50 text-sky-900 border-sky-200',
+    hook: 'bg-amber-50 text-amber-900 border-amber-200',
+    beats: 'bg-indigo-50 text-indigo-900 border-indigo-200',
+    facts: 'bg-emerald-50 text-emerald-900 border-emerald-200',
+    risks: 'bg-rose-50 text-rose-900 border-rose-200',
+    product_gap: 'bg-violet-50 text-violet-900 border-violet-200',
+  };
+  return (
+    <div className="space-y-2.5 text-xs">
+      {analysis.summary && (
+        <div className="rounded-xl border border-slate-200 bg-slate-100/75 px-3.5 py-2.5 text-slate-800 leading-relaxed">
+          <span className="mr-2 inline-block rounded bg-slate-700 px-1.5 py-0.5 text-[10px] font-bold text-white">总结</span>
+          <span>{analysis.summary}</span>
+        </div>
+      )}
+      <div className="space-y-2">
+        {ANALYSIS_FIELDS.map(([key, label]) => {
+          const val = analysis[key];
+          const badgeCls = fieldColors[key] || 'bg-slate-100 text-slate-800 border-slate-200';
+          return (
+            <div key={key} className="rounded-xl border border-slate-200/90 bg-white p-2.5 space-y-1.5">
+              <span className={`inline-block rounded-md border px-2 py-0.5 text-[11px] font-bold ${badgeCls}`}>
+                {label}
+              </span>
+              {Array.isArray(val) ? (
+                key === 'beats' ? (
+                  <ol className="space-y-1 pt-0.5">
+                    {(val.length ? val : ['无补充']).map((b, i) => (
+                      <li key={i} className="flex items-start gap-2 rounded-md bg-slate-50 px-2.5 py-1.5 text-slate-800">
+                        <span className="mt-0.5 inline-flex h-4 min-w-[18px] shrink-0 items-center justify-center rounded bg-indigo-100 px-1 text-[10px] font-bold text-indigo-800">
+                          {i + 1}
+                        </span>
+                        <span className="leading-relaxed">{b}</span>
+                      </li>
+                    ))}
+                  </ol>
+                ) : (
+                  <ul className="space-y-1 pt-0.5">
+                    {(val.length ? val : ['无补充']).map((item, i) => (
+                      <li key={i} className="rounded-md bg-slate-50 px-2.5 py-1.5 text-slate-800 leading-relaxed">
+                        {item}
+                      </li>
+                    ))}
+                  </ul>
+                )
+              ) : (
+                <p className="rounded-md bg-slate-50 px-2.5 py-1.5 text-slate-800 leading-relaxed">{val || '无补充'}</p>
+              )}
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
 function ReviewDetails({ review, pendingFixes = [], onToggleQueueFix, acked = {}, onToggleAck }) {
   if (!review) return null;
   const queuedIds = new Set(pendingFixes.map((item) => item.id));
   return (
-    <div className="space-y-2 text-xs">
-      {review.summary && <p className="text-slate-800 leading-relaxed">{review.summary}</p>}
+    <div className="space-y-3 text-xs">
+      {review.summary && (
+        <div className="rounded-xl border border-slate-200 bg-slate-100/80 px-3 py-2.5 text-slate-800 leading-relaxed">
+          <span className="mr-2 inline-block rounded bg-slate-700 px-1.5 py-0.5 text-[10px] font-bold text-white align-middle">
+            总评
+          </span>
+          <span className="align-middle font-medium">{review.summary}</span>
+        </div>
+      )}
       {Boolean(review.findings?.length) && (
-        <ul className="divide-y divide-slate-200">
+        <ul className="space-y-2.5">
           {review.findings.map(({ quote, risk, action }, index) => {
             const fid = `f-${index}`;
             const isAcked = Boolean(acked[fid]);
             const isQueued = queuedIds.has(fid);
             const instruction = action || risk;
             return (
-              <li key={index} className={`py-2.5 leading-relaxed space-y-1.5 ${isAcked ? 'opacity-55' : ''}`}>
-                {quote && <div className="font-semibold text-slate-900">「{quote}」</div>}
-                <div className={isAcked ? 'line-through text-slate-600' : 'text-slate-800'}>{risk}</div>
-                {action && <div className="text-slate-600">{action}</div>}
+              <li
+                key={index}
+                className={`rounded-xl border p-3 leading-relaxed space-y-2 transition ${
+                  isAcked
+                    ? 'border-slate-200 bg-slate-50/70 opacity-60'
+                    : isQueued
+                      ? 'border-indigo-300 bg-indigo-50/30 shadow-xs'
+                      : 'border-slate-200/95 bg-white shadow-[0_1px_2px_rgba(15,23,42,0.03)]'
+                }`}
+              >
+                {quote && (
+                  <div className="flex items-start gap-2 rounded-lg border border-amber-200/80 bg-amber-50/85 px-2.5 py-1.5">
+                    <span className="mt-0.5 shrink-0 rounded bg-amber-500 px-1.5 py-0.5 text-[10px] font-bold text-white">
+                      原文
+                    </span>
+                    <span className="font-semibold text-amber-950">「{quote}」</span>
+                  </div>
+                )}
+                <div className="flex items-start gap-2 rounded-lg border border-rose-200/70 bg-rose-50/75 px-2.5 py-1.5">
+                  <span className="mt-0.5 shrink-0 rounded bg-rose-600 px-1.5 py-0.5 text-[10px] font-bold text-white">
+                    问题
+                  </span>
+                  <span className={isAcked ? 'line-through text-slate-600' : 'text-rose-950 font-medium'}>
+                    {risk}
+                  </span>
+                </div>
+                {action && (
+                  <div className="flex items-start gap-2 rounded-lg border border-emerald-200/75 bg-emerald-50/75 px-2.5 py-1.5">
+                    <span className="mt-0.5 shrink-0 rounded bg-emerald-600 px-1.5 py-0.5 text-[10px] font-bold text-white">
+                      建议
+                    </span>
+                    <span className="text-emerald-950">{action}</span>
+                  </div>
+                )}
                 {(onToggleQueueFix || onToggleAck) && (
                   <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
                     {onToggleQueueFix && !isAcked && (
@@ -226,7 +358,7 @@ function ReviewDetails({ review, pendingFixes = [], onToggleQueueFix, acked = {}
                         className={`rounded-md border px-2.5 py-1 text-[11px] font-semibold transition ${
                           isQueued
                             ? 'border-indigo-500 bg-indigo-600 text-white'
-                            : 'border-indigo-300 bg-white text-indigo-700 hover:bg-indigo-50'
+                            : 'border-indigo-300 bg-indigo-50/60 text-indigo-800 hover:bg-indigo-100'
                         }`}
                       >
                         {isQueued ? '✓ 已加入待修改' : '+ 加入待修改'}
@@ -253,21 +385,31 @@ function ReviewDetails({ review, pendingFixes = [], onToggleQueueFix, acked = {}
         </ul>
       )}
       {Boolean(review.questions?.length) && (
-        <ul className="space-y-1.5 pt-1 text-amber-950">
+        <ul className="space-y-2 pt-1">
           {review.questions.map((question, index) => {
             const qid = `q-${index}`;
             const qAcked = Boolean(acked[qid]);
             const qQueued = queuedIds.has(qid);
             const conservativeInstruction = `对于无法核实的细节（${question.slice(0, 60)}），改为温和的“年代故事演绎/概括表达”，不做未核实的史实或官方背书`;
             return (
-              <li key={index} className={`flex flex-col gap-1.5 rounded-lg bg-white/70 px-2.5 py-2 ${qAcked ? 'opacity-55' : ''}`}>
-                <span className={qAcked ? 'line-through' : ''}>• {question}</span>
+              <li
+                key={index}
+                className={`flex flex-col gap-2 rounded-xl border border-amber-200/90 bg-amber-50/75 px-3 py-2.5 text-amber-950 ${
+                  qAcked ? 'opacity-55' : ''
+                }`}
+              >
+                <div className="flex items-start gap-2">
+                  <span className="mt-0.5 shrink-0 rounded bg-amber-600 px-1.5 py-0.5 text-[10px] font-bold text-white">
+                    待核实 {index + 1}
+                  </span>
+                  <span className={`leading-relaxed ${qAcked ? 'line-through' : 'font-medium'}`}>{question}</span>
+                </div>
                 <div className="flex flex-wrap items-center gap-1.5">
                   {onToggleQueueFix && !qAcked && (
                     <button
                       type="button"
                       onClick={() => onToggleQueueFix({ id: qid, label: `待核实${index + 1}`, instruction: conservativeInstruction })}
-                      className={`rounded border px-2 py-0.5 text-[11px] font-semibold transition ${
+                      className={`rounded-md border px-2.5 py-1 text-[11px] font-semibold transition ${
                         qQueued
                           ? 'border-indigo-500 bg-indigo-600 text-white'
                           : 'border-indigo-300 bg-white text-indigo-700 hover:bg-indigo-50'
@@ -280,10 +422,10 @@ function ReviewDetails({ review, pendingFixes = [], onToggleQueueFix, acked = {}
                     <button
                       type="button"
                       onClick={() => onToggleAck(qid)}
-                      className={`rounded border px-2 py-0.5 text-[11px] font-medium ${
+                      className={`rounded-md border px-2.5 py-1 text-[11px] font-medium ${
                         qAcked
                           ? 'border-emerald-300 bg-emerald-50 text-emerald-800'
-                          : 'border-amber-300 bg-white text-amber-900 hover:bg-amber-50'
+                          : 'border-amber-300 bg-white text-amber-900 hover:bg-amber-100/70'
                       }`}
                     >
                       {qAcked ? '✓ 已核实' : '标为已核实'}
@@ -329,9 +471,14 @@ function ShotTextBox({ text, largeText, onToggleLarge, extraRight }) {
         }`}
       >
         {shots.length ? shots.map((line, index) => (
-          <div key={index} className="rounded-lg bg-slate-50/80 p-3">
-            <span className="mr-2 inline-block rounded bg-indigo-100 px-2 py-0.5 text-xs font-semibold text-indigo-800">
-              第 {index + 1} 段
+          <div
+            key={index}
+            className={`rounded-xl border border-slate-200/80 p-3.5 ${
+              index % 2 === 0 ? 'bg-white' : 'bg-slate-50/90'
+            }`}
+          >
+            <span className="mr-2.5 inline-flex items-center rounded-md bg-teal-600/12 px-2 py-0.5 text-xs font-bold text-teal-800 tabular-nums">
+              第 {String(index + 1).padStart(2, '0')} 段
             </span>
             <span className="whitespace-pre-wrap break-words text-slate-900">{line}</span>
           </div>
@@ -1906,7 +2053,7 @@ export default function BookRecreationPanel({
 
             {/* Diagnose result */}
             {mode === 'diagnose' && analysis && (
-              <div className="rounded-xl border border-slate-200 bg-slate-50 p-4 space-y-3">
+              <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-4 space-y-3">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <h4 className="text-base font-bold text-slate-900">爆款结构拆解卡</h4>
                   <button
@@ -1918,15 +2065,7 @@ export default function BookRecreationPanel({
                     直接拿这份拆解去改写 →
                   </button>
                 </div>
-                <p className="text-sm text-slate-700">{analysis.summary}</p>
-                <dl className="divide-y divide-slate-200 rounded-lg bg-white px-4">
-                  {ANALYSIS_FIELDS.map(([key, label]) => (
-                    <div key={key} className="grid gap-1 py-2.5 sm:grid-cols-[9rem_1fr] text-sm">
-                      <dt className="font-semibold text-slate-800">{label}</dt>
-                      <dd className="text-slate-700">{Array.isArray(analysis[key]) ? analysis[key].join(key === 'beats' ? ' → ' : '；') || '无补充' : analysis[key]}</dd>
-                    </div>
-                  ))}
-                </dl>
+                <AnalysisCardGrid analysis={analysis} />
               </div>
             )}
 
@@ -2209,14 +2348,19 @@ export default function BookRecreationPanel({
                 <div className="xl:col-span-6 space-y-3">
                   {sourceReview ? (
                     <div className="space-y-3 rounded-xl border border-slate-200 bg-slate-50/70 p-4">
-                      <h4 className="text-sm font-bold text-slate-900">原稿检查结果</h4>
+                      <div className="flex items-center justify-between gap-2">
+                        <h4 className="text-sm font-bold text-slate-900">原稿检查结果</h4>
+                        <span className="rounded-full bg-slate-200/80 px-2.5 py-0.5 text-[11px] font-semibold text-slate-700">
+                          {sourceReview.findings?.length || 0} 项提醒 · {sourceReview.facts?.length || 0} 条可用事实
+                        </span>
+                      </div>
                       <ReviewDetails review={sourceReview} />
                       {Boolean(sourceReview.facts?.length) && mode === 'recreate' && (
-                        <div className="border-t border-slate-200 pt-2.5">
-                          <h5 className="text-xs font-bold text-slate-800">可保留的真实内容</h5>
-                          <ul className="mt-1 list-disc space-y-1 pl-5 text-xs text-slate-700">
-                            {sourceReview.facts.map((item, idx) => <li key={idx}>{item}</li>)}
-                          </ul>
+                        <div className="border-t border-slate-200 pt-3 space-y-2">
+                          <h5 className="text-xs font-bold text-slate-900">可保留的真实内容</h5>
+                          <div className="max-h-[340px] overflow-y-auto pr-1">
+                            <FactList items={sourceReview.facts} />
+                          </div>
                         </div>
                       )}
                     </div>
@@ -2244,33 +2388,28 @@ export default function BookRecreationPanel({
 
             {view === 1 && (
               <div className="grid gap-5 xl:grid-cols-12 items-start">
-                <div className="xl:col-span-5 rounded-xl border border-slate-200 bg-slate-50/60 p-4 space-y-2.5 text-xs">
-                  <h4 className="text-sm font-bold text-slate-900">原稿核查参考</h4>
+                <div className="xl:col-span-5 rounded-xl border border-slate-200 bg-slate-50/70 p-4 space-y-2.5 text-xs">
+                  <div className="flex items-center justify-between gap-2">
+                    <h4 className="text-sm font-bold text-slate-900">原稿核查参考</h4>
+                    {sourceReview?.facts?.length > 0 && (
+                      <span className="rounded-full bg-teal-600/12 px-2 py-0.5 text-[11px] font-semibold text-teal-800">
+                        共 {sourceReview.facts.length} 条事实节点
+                      </span>
+                    )}
+                  </div>
                   {sourceReview?.facts?.length ? (
-                    <ul className="list-disc space-y-1 pl-5 text-slate-700">
-                      {sourceReview.facts.map((item, idx) => <li key={idx}>{item}</li>)}
-                    </ul>
+                    <div className="max-h-[560px] overflow-y-auto pr-1">
+                      <FactList items={sourceReview.facts} />
+                    </div>
                   ) : (
                     <p className="text-slate-500">{source?.trim() ? `当前原稿共 ${sourceLength} 字，可直接点击右侧「开始拆解」。` : '请先在第 1 步填入原稿。'}</p>
                   )}
                 </div>
                 <div className="xl:col-span-7 space-y-3">
                   {analysis ? (
-                    <div className="rounded-xl border border-slate-200 bg-white p-4 space-y-2.5">
+                    <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-4 space-y-2.5">
                       <h4 className="text-sm font-bold text-slate-900">爆款结构拆解卡</h4>
-                      <p className="text-xs text-slate-700 leading-relaxed">{analysis.summary}</p>
-                      <dl className="divide-y divide-slate-200 rounded-lg bg-slate-50 px-3">
-                        {ANALYSIS_FIELDS.map(([key, label]) => (
-                          <div key={key} className="grid gap-1 py-2 sm:grid-cols-[8rem_1fr] text-xs">
-                            <dt className="font-semibold text-slate-800">{label}</dt>
-                            <dd className="text-slate-700">
-                              {Array.isArray(analysis[key])
-                                ? analysis[key].join(key === 'beats' ? ' → ' : '；') || '无补充'
-                                : analysis[key]}
-                            </dd>
-                          </div>
-                        ))}
-                      </dl>
+                      <AnalysisCardGrid analysis={analysis} />
                     </div>
                   ) : (
                     <div className="rounded-xl border border-dashed border-slate-200 bg-slate-50/50 p-6 text-xs text-slate-500">
@@ -2327,15 +2466,34 @@ export default function BookRecreationPanel({
                 </div>
                 <div className="xl:col-span-7 space-y-3">
                   {outline ? (
-                    <div className="space-y-3 rounded-xl border border-slate-200 bg-white p-4 text-xs">
-                      <div><h4 className="font-bold text-slate-900">新切口</h4><p className="mt-1 text-slate-700">{outline.angle}</p></div>
-                      <div>
-                        <h4 className="font-bold text-slate-900">段落安排</h4>
-                        <ol className="mt-1 list-decimal space-y-1 pl-5 text-slate-700">
-                          {outline.beats.map((beat, idx) => <li key={idx}>{beat}</li>)}
+                    <div className="space-y-3 rounded-xl border border-slate-200 bg-slate-50/70 p-4 text-xs">
+                      <div className="rounded-xl border border-indigo-200/80 bg-indigo-50/70 p-3 space-y-1">
+                        <span className="inline-block rounded bg-indigo-600 px-1.5 py-0.5 text-[10px] font-bold text-white">
+                          新切口
+                        </span>
+                        <p className="text-indigo-950 font-medium leading-relaxed">{outline.angle}</p>
+                      </div>
+                      <div className="space-y-1.5">
+                        <span className="inline-block rounded bg-slate-700 px-1.5 py-0.5 text-[10px] font-bold text-white">
+                          段落安排（共 {outline.beats.length} 段）
+                        </span>
+                        <ol className="space-y-1.5">
+                          {outline.beats.map((beat, idx) => (
+                            <li key={idx} className="flex items-start gap-2.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-slate-800 leading-relaxed">
+                              <span className="mt-0.5 inline-flex h-5 min-w-[22px] shrink-0 items-center justify-center rounded bg-slate-100 px-1 text-[11px] font-bold text-slate-700">
+                                {idx + 1}
+                              </span>
+                              <span>{beat}</span>
+                            </li>
+                          ))}
                         </ol>
                       </div>
-                      <div><h4 className="font-bold text-slate-900">收尾承接</h4><p className="mt-1 text-slate-700">{outline.closing}</p></div>
+                      <div className="rounded-xl border border-emerald-200/80 bg-emerald-50/70 p-3 space-y-1">
+                        <span className="inline-block rounded bg-emerald-600 px-1.5 py-0.5 text-[10px] font-bold text-white">
+                          收尾承接
+                        </span>
+                        <p className="text-emerald-950 leading-relaxed">{outline.closing}</p>
+                      </div>
                     </div>
                   ) : (
                     <div className="rounded-xl border border-dashed border-slate-200 bg-slate-50/50 p-6 text-xs text-slate-500">
