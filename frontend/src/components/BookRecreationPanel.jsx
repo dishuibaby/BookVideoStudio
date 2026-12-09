@@ -1315,12 +1315,12 @@ export default function BookRecreationPanel({
             disabled={off}
             onClick={() => adopt(false)}
           >
-            {applied && !project.rewrite_report?.adopted_signature ? '复查所选开头' : '采用到工作稿'}
+            {applied && !project.rewrite_report?.adopted_signature ? '复查所选开头' : (onReturnDraft ? '仅存到文案库' : '采用到工作稿')}
           </button>
         )}
         {onReturnDraft && (
           <button type="button" className="wb-btn-primary min-h-[40px] text-xs" disabled={off} onClick={() => adopt(true)}>
-            带回项目去分镜 →
+            采用并进入视频制作 →
           </button>
         )}
       </div>

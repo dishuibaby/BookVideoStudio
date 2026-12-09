@@ -377,6 +377,30 @@ export default function CopyLibraryPage({
     }
   }
 
+  async function adoptIntoLinkedProject(docProject, targetProjectId, existingVersion = null) {
+    if (!docProject || !targetProjectId) return;
+    setActionBusy(true);
+    setError('');
+    try {
+      const version = existingVersion || await archive(docProject, '二创定稿', true);
+      if (!version) throw new Error('未能保存二创版本，请重试');
+      const { project: targetProj } = await api.get(`/api/projects/${targetProjectId}`);
+      await api.post(`/api/projects/${targetProjectId}/copy-library/adopt`, {
+        document_id: docProject.id,
+        version_id: version.id,
+        revision_hash: version.revision_hash,
+        apply_cover_titles: true,
+        updated: targetProj.updated,
+      });
+      notify?.('已采用定稿并同步到视频项目', 'success');
+      onOpenProject(targetProjectId);
+    } catch (err) {
+      setError(err.message || '同步到视频项目失败');
+    } finally {
+      setActionBusy(false);
+    }
+  }
+
   async function returnDraft(project) {
     setActionBusy(true);
     try {
@@ -396,6 +420,8 @@ export default function CopyLibraryPage({
     }
     return { projectGroups: [], standaloneDocs: documents };
   }, [groups, documents]);
+
+  const linkedProjectId = location.returnProjectId || current?.projects?.[0]?.id || '';
 
   const activeCopyText = currentVersion
     ? (editingVersion ? versionDraft?.working_text : versionPreview?.working_text)
@@ -679,7 +705,7 @@ export default function CopyLibraryPage({
                         onClick={() => {
                           if (!guardedCanLeave()) return;
                           if (currentVersion) returnVersion(doc, currentVersion);
-                          else returnDraft(doc);
+                          else adoptIntoLinkedProject(doc, location.returnProjectId);
                         }}
                         className="wb-btn-primary min-h-[32px] py-1 px-3 text-xs font-semibold"
                       >
@@ -688,9 +714,20 @@ export default function CopyLibraryPage({
                     ) : (
                       <button
                         type="button"
-                        disabled={!currentVersion || actionBusy}
-                        onClick={() => { if (guardedCanLeave()) prepareTarget('use'); }}
-                        title={!currentVersion ? '请先在下拉框中选择一个已保存版本，或从「更多」另存为新版本' : undefined}
+                        disabled={actionBusy || (!currentVersion && !doc.working_text?.trim())}
+                        onClick={() => {
+                          if (!guardedCanLeave()) return;
+                          if (linkedProjectId) {
+                            adoptIntoLinkedProject(doc, linkedProjectId, currentVersion);
+                          } else if (currentVersion) {
+                            prepareTarget('use');
+                          } else {
+                            archive(doc, '二创定稿', true).then((ver) => {
+                              if (ver) prepareTarget('use');
+                            });
+                          }
+                        }}
+                        title={!currentVersion && !doc.working_text?.trim() ? '请先生成或填写正文内容' : undefined}
                         className="wb-btn-primary min-h-[32px] py-1 px-3 text-xs font-semibold"
                       >
                         用这版去做视频 →
@@ -799,7 +836,7 @@ export default function CopyLibraryPage({
                   versionToolbar.current?.scrollIntoView({ block: 'nearest' });
                 }}
                 hasSavedVersions={Boolean(current.versions?.length)}
-                onReturnDraft={location.returnProjectId ? returnDraft : undefined}
+                onReturnDraft={linkedProjectId ? (docProj) => adoptIntoLinkedProject(docProj, linkedProjectId) : undefined}
                 displayedVersion={currentVersion ? { summary: currentVersion, detail: versionPreview, error: previewError } : null}
                 onShowCandidate={() => selectVersion('')}
                 editingVersion={editingVersion}
