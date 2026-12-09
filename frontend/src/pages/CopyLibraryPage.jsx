@@ -398,13 +398,20 @@ export default function CopyLibraryPage({
     );
   };
 
+  const activeGroupDocs = useMemo(() => {
+    const grp = projectGroups.find((g) => (g.documents || []).some((d) => d.id === selected));
+    return grp?.documents || [];
+  }, [projectGroups, selected]);
+
   return (
-    <div className="mx-auto w-full max-w-[1920px] space-y-3">
-      <header className="wb-card flex flex-wrap items-center justify-between gap-3 p-4">
-        <div>
-          <h1 className="text-lg font-bold text-slate-800">图书二创</h1>
+    <div className="mx-auto w-full max-w-[1920px] space-y-2.5">
+      <header className="wb-card flex flex-wrap items-center justify-between gap-2 px-4 py-2">
+        <div className="flex flex-wrap items-center gap-2.5 min-w-0">
+          <h1 className="text-base font-bold text-slate-800">图书二创</h1>
           {location.returnProjectTitle && (
-            <p className="text-xs text-slate-600">来源项目 · {location.returnProjectTitle}</p>
+            <span className="rounded-full bg-slate-100 px-2.5 py-0.5 text-xs text-slate-600 truncate">
+              来源项目：{location.returnProjectTitle}
+            </span>
           )}
         </div>
         <div className="flex flex-wrap gap-2">
@@ -412,7 +419,7 @@ export default function CopyLibraryPage({
             <button
               type="button"
               disabled={actionBusy}
-              className="wb-btn-secondary py-1.5 text-xs"
+              className="wb-btn-secondary py-1 px-3 text-xs"
               onClick={() => { if (guardedCanLeave()) onOpenProject(location.returnProjectId); }}
             >
               返回项目文案
@@ -421,7 +428,7 @@ export default function CopyLibraryPage({
           <button
             type="button"
             disabled={actionBusy}
-            className="wb-btn-primary py-1.5 text-xs"
+            className="wb-btn-primary py-1 px-3 text-xs"
             onClick={() => setCreating((value) => !value)}
           >
             新建文案
@@ -469,27 +476,16 @@ export default function CopyLibraryPage({
                 <div className="divide-y divide-slate-100">
                   {projectGroups.map((group) => {
                     const docs = group.documents || [];
-                    const multi = docs.length > 1;
-                    const collapsed = Boolean(collapsedGroups[group.project_id]);
-                    if (!multi && docs[0]) {
-                      return (
-                        <ul key={group.project_id} className="divide-y divide-slate-100">
-                          {renderDocRow(docs[0], { projectLabel: true, titleOverride: group.project_title || docs[0].title })}
-                        </ul>
-                      );
-                    }
+                    if (!docs.length) return null;
+                    const primaryDoc = docs.find((d) => d.id === selected) || docs[0];
+                    const totalVersions = docs.reduce((sum, d) => sum + (d.version_count || 0), 0);
                     return (
-                      <div key={group.project_id}>
-                        <button
-                          type="button"
-                          onClick={() => setCollapsedGroups((prev) => ({ ...prev, [group.project_id]: !prev[group.project_id] }))}
-                          className="flex w-full items-center justify-between gap-1 bg-slate-50/70 px-3 py-1.5 text-left text-[11px] font-semibold text-slate-600 hover:bg-slate-100"
-                        >
-                          <span className="truncate">{group.project_title}（{docs.length} 篇）</span>
-                          <span className="shrink-0 text-slate-400">{collapsed ? `+${docs.length}` : '▾'}</span>
-                        </button>
-                        {!collapsed && <ul className="ml-2.5 border-l-2 border-indigo-100 divide-y divide-slate-100">{docs.map((d) => renderDocRow(d))}</ul>}
-                      </div>
+                      <ul key={group.project_id} className="divide-y divide-slate-100">
+                        {renderDocRow(
+                          { ...primaryDoc, version_count: totalVersions || primaryDoc.version_count },
+                          { projectLabel: true, titleOverride: group.project_title || primaryDoc.title },
+                        )}
+                      </ul>
                     );
                   })}
                 </div>
@@ -513,35 +509,62 @@ export default function CopyLibraryPage({
         <div className="min-w-0 space-y-3">
           {current && doc && (
             <>
-              {/* Fixed 2-region top version bar */}
-              <section ref={versionToolbar} aria-label="稿件版本与项目关联" className="wb-card space-y-3 p-3 text-xs">
+              {/* Single compact top version & relation bar */}
+              <section ref={versionToolbar} aria-label="稿件版本与项目关联" className="wb-card space-y-2 px-3 py-2 text-xs">
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  {/* Left: Document title + Version selector */}
+                  {/* Left: Document title + Version selector + inline link badge */}
                   <div className="flex flex-wrap items-center gap-2 min-w-0">
-                    <h2 className="truncate max-w-[240px] text-sm font-bold text-slate-800">{doc.title}</h2>
+                    <h2 className="truncate max-w-[220px] text-sm font-bold text-slate-800">{doc.title}</h2>
                     <select
                       id="copy-library-version"
                       aria-label="文案版本"
                       value={versionId || ''}
                       disabled={actionBusy}
                       onChange={(event) => selectVersion(event.target.value)}
-                      className="wb-select min-h-[38px] w-48 py-1"
+                      className="wb-select min-h-[32px] w-48 py-1 text-xs"
                     >
-                      <option value="">当前二创成稿</option>
+                      <option value="">实时编辑稿（二创中）</option>
                       {current.versions.map((item) => (
                         <option key={item.id} value={item.id}>{versionLabel(item)}</option>
                       ))}
                     </select>
+                    {activeGroupDocs.length > 1 && (
+                      <select
+                        aria-label="同项目历史文案"
+                        value={selected}
+                        disabled={actionBusy}
+                        onChange={(event) => {
+                          if (event.target.value !== selected && guardedCanLeave()) choose(event.target.value);
+                        }}
+                        className="wb-select min-h-[32px] w-36 py-1 text-xs"
+                      >
+                        {activeGroupDocs.map((item, idx) => (
+                          <option key={item.id} value={item.id}>
+                            历史稿 {idx + 1}（{item.version_count}版）
+                          </option>
+                        ))}
+                      </select>
+                    )}
+                    {current.projects.map((item) => (
+                      <button
+                        key={item.id}
+                        type="button"
+                        className="rounded-md border border-slate-200 bg-slate-50 px-2 py-1 text-[11px] text-slate-600 hover:bg-slate-100"
+                        onClick={() => { if (guardedCanLeave()) onOpenProject(item.id); }}
+                      >
+                        关联：{item.title} · {item.active?.document_id === selected ? versionLabel(item.active) : '尚未采用'}
+                      </button>
+                    ))}
                   </div>
 
                   {/* Right: Primary actions + [ 更多 ▾ ] */}
-                  <div className="flex flex-wrap items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-1.5">
                     {currentVersion && !editingVersion && (
                       <button
                         type="button"
                         disabled={!versionPreview || actionBusy}
                         onClick={startEditVersion}
-                        className="wb-btn-secondary min-h-[38px] py-1"
+                        className="wb-btn-secondary min-h-[32px] py-1 px-2.5 text-xs"
                       >
                         编辑正文
                       </button>
@@ -552,7 +575,7 @@ export default function CopyLibraryPage({
                           type="button"
                           disabled={actionBusy}
                           onClick={cancelEditVersion}
-                          className="wb-btn-secondary min-h-[38px] py-1"
+                          className="wb-btn-secondary min-h-[32px] py-1 px-2.5 text-xs"
                         >
                           取消
                         </button>
@@ -560,7 +583,7 @@ export default function CopyLibraryPage({
                           type="button"
                           disabled={actionBusy || !versionDraft?.working_text?.trim()}
                           onClick={saveEditVersion}
-                          className="wb-btn-primary min-h-[38px] py-1"
+                          className="wb-btn-primary min-h-[32px] py-1 px-2.5 text-xs"
                         >
                           {actionBusy ? '保存中…' : `覆盖保存 V${currentVersion.number}`}
                         </button>
@@ -576,7 +599,7 @@ export default function CopyLibraryPage({
                           if (currentVersion) returnVersion(doc, currentVersion);
                           else returnDraft(doc);
                         }}
-                        className="wb-btn-primary min-h-[38px] py-1 font-semibold"
+                        className="wb-btn-primary min-h-[32px] py-1 px-3 text-xs font-semibold"
                       >
                         带回项目
                       </button>
@@ -586,7 +609,7 @@ export default function CopyLibraryPage({
                         disabled={!currentVersion || actionBusy}
                         onClick={() => { if (guardedCanLeave()) prepareTarget('use'); }}
                         title={!currentVersion ? '请先在下拉框中选择一个已保存版本，或从「更多」另存为新版本' : undefined}
-                        className="wb-btn-primary min-h-[38px] py-1 font-semibold"
+                        className="wb-btn-primary min-h-[32px] py-1 px-3 text-xs font-semibold"
                       >
                         用这版去做视频 →
                       </button>
@@ -599,7 +622,7 @@ export default function CopyLibraryPage({
                         aria-expanded={moreMenuOpen}
                         disabled={actionBusy}
                         onClick={() => setMoreMenuOpen((v) => !v)}
-                        className="wb-btn-secondary min-h-[38px] py-1"
+                        className="wb-btn-secondary min-h-[32px] py-1 px-2.5 text-xs"
                       >
                         更多 ▾
                       </button>

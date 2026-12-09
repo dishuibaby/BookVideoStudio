@@ -102,25 +102,75 @@ function mapSimpleStepIndex(phase, percent) {
   return 0;
 }
 
-function ReviewDetails({ review }) {
+function ReviewDetails({ review, onFixFinding, acked = {}, onToggleAck, disabled = false }) {
   if (!review) return null;
   return (
-    <div className="space-y-2 text-sm">
-      {review.summary && <p className="text-slate-800">{review.summary}</p>}
+    <div className="space-y-2 text-xs">
+      {review.summary && <p className="text-slate-800 leading-relaxed">{review.summary}</p>}
       {Boolean(review.findings?.length) && (
-        <ul className="divide-y divide-slate-200 px-1">
-          {review.findings.map(({ quote, risk, action }, index) => (
-            <li key={index} className="py-2 leading-relaxed">
-              {quote && <div className="font-semibold text-slate-800">「{quote}」</div>}
-              <div>{risk}</div>
-              {action && <div className="text-slate-600">{action}</div>}
-            </li>
-          ))}
+        <ul className="divide-y divide-slate-200">
+          {review.findings.map(({ quote, risk, action }, index) => {
+            const isAcked = Boolean(acked[`f-${index}`]);
+            return (
+              <li key={index} className={`py-2.5 leading-relaxed space-y-1.5 ${isAcked ? 'opacity-55' : ''}`}>
+                {quote && <div className="font-semibold text-slate-900">「{quote}」</div>}
+                <div className={isAcked ? 'line-through text-slate-600' : 'text-slate-800'}>{risk}</div>
+                {action && <div className="text-slate-600">{action}</div>}
+                {(onFixFinding || onToggleAck) && (
+                  <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                    {onFixFinding && !isAcked && (
+                      <button
+                        type="button"
+                        disabled={disabled}
+                        onClick={() => onFixFinding(action || risk)}
+                        className="rounded-md border border-indigo-300 bg-white px-2.5 py-1 text-[11px] font-semibold text-indigo-700 hover:bg-indigo-50 disabled:opacity-50"
+                      >
+                        一键按此修改
+                      </button>
+                    )}
+                    {onToggleAck && (
+                      <button
+                        type="button"
+                        onClick={() => onToggleAck(`f-${index}`)}
+                        className={`rounded-md border px-2.5 py-1 text-[11px] font-medium transition ${
+                          isAcked
+                            ? 'border-emerald-300 bg-emerald-50 text-emerald-800'
+                            : 'border-slate-300 bg-white text-slate-600 hover:bg-slate-50'
+                        }`}
+                      >
+                        {isAcked ? '✓ 已核实忽略' : '已核实忽略'}
+                      </button>
+                    )}
+                  </div>
+                )}
+              </li>
+            );
+          })}
         </ul>
       )}
       {Boolean(review.questions?.length) && (
-        <ul className="list-disc space-y-1 pl-5 text-amber-900">
-          {review.questions.map((question, index) => <li key={index}>{question}</li>)}
+        <ul className="space-y-1.5 pt-1 text-amber-950">
+          {review.questions.map((question, index) => {
+            const qAcked = Boolean(acked[`q-${index}`]);
+            return (
+              <li key={index} className={`flex flex-wrap items-start justify-between gap-2 rounded-lg bg-white/60 px-2.5 py-1.5 ${qAcked ? 'opacity-55' : ''}`}>
+                <span className={`flex-1 ${qAcked ? 'line-through' : ''}`}>• {question}</span>
+                {onToggleAck && (
+                  <button
+                    type="button"
+                    onClick={() => onToggleAck(`q-${index}`)}
+                    className={`shrink-0 rounded border px-2 py-0.5 text-[11px] font-medium ${
+                      qAcked
+                        ? 'border-emerald-300 bg-emerald-50 text-emerald-800'
+                        : 'border-amber-300 bg-white text-amber-900 hover:bg-amber-50'
+                    }`}
+                  >
+                    {qAcked ? '✓ 已核实' : '标为已核实'}
+                  </button>
+                )}
+              </li>
+            );
+          })}
         </ul>
       )}
     </div>
@@ -218,6 +268,13 @@ export default function BookRecreationPanel({
   const [variantIndex, setVariantIndex] = useState(0);
   const [episodeIndex, setEpisodeIndex] = useState(0);
   const [showMoreModes, setShowMoreModes] = useState(false);
+  const [ackedFindings, setAckedFindings] = useState({});
+
+  useEffect(() => {
+    setAckedFindings({});
+  }, [taskId]);
+
+  const toggleFindingAck = (key) => setAckedFindings((prev) => ({ ...prev, [key]: !prev[key] }));
   const [publishData, setPublishData] = useState({
     views: '', three_second_retention: '', completion_rate: '',
     product_clicks: '', orders: '', violation_feedback: '',
@@ -535,214 +592,221 @@ export default function BookRecreationPanel({
   }
 
   const renderResultWorkspace = () => (
-    <div className="space-y-5">
-      {/* 3-choice Hook cards */}
-      {Boolean(draft?.hooks?.length) && (
-        <fieldset className="space-y-2 rounded-xl border border-slate-200 p-4" disabled={off}>
-          <legend className="px-1 text-sm font-semibold text-slate-900">选一个开头（3 选 1）</legend>
-          <div className="grid gap-2.5 md:grid-cols-3">
-            {draft.hooks.map((hook, index) => {
-              const active = hookIndex === index;
-              const hookLabel = draft.hook_labels?.[index] || `开头 ${index + 1}`;
-              return (
-                <label
-                  key={index}
-                  className={`flex min-h-[44px] cursor-pointer flex-col justify-between gap-2 rounded-xl border p-3 transition ${
-                    active
-                      ? 'border-indigo-500 bg-indigo-50/70 shadow-sm'
-                      : 'border-slate-200 bg-white hover:border-slate-300'
-                  }`}
-                >
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="rounded bg-indigo-100 px-2 py-0.5 text-xs font-semibold text-indigo-800">
-                      {hookLabel}
-                    </span>
-                    <input
-                      type="radio"
-                      name="book-recreation-hook"
-                      checked={active}
-                      onChange={() => setHookIndex(index)}
-                      className="h-4 w-4 accent-indigo-600"
-                    />
-                  </div>
-                  <p className="text-sm leading-relaxed text-slate-800">{hook}</p>
-                </label>
-              );
-            })}
-          </div>
-        </fieldset>
-      )}
+    <div className="space-y-4">
+      <div className="grid gap-4 xl:grid-cols-12 items-start">
+        {/* Left Column: 3 Hooks + Body Preview + Quick Tune */}
+        <div className="space-y-3 xl:col-span-7">
+          {Boolean(draft?.hooks?.length) && (
+            <fieldset className="rounded-xl border border-slate-200 p-3 space-y-2" disabled={off}>
+              <div className="flex items-center justify-between">
+                <legend className="text-xs font-semibold text-slate-900">选一个开头（3 选 1）</legend>
+              </div>
+              <div className="grid gap-2 md:grid-cols-3">
+                {draft.hooks.map((hook, index) => {
+                  const active = hookIndex === index;
+                  const hookLabel = draft.hook_labels?.[index] || `开头 ${index + 1}`;
+                  return (
+                    <label
+                      key={index}
+                      className={`flex cursor-pointer flex-col justify-between gap-1.5 rounded-xl border p-2.5 transition ${
+                        active
+                          ? 'border-indigo-500 bg-indigo-50/70 shadow-sm'
+                          : 'border-slate-200 bg-white hover:border-slate-300'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-1.5">
+                        <span className="rounded bg-indigo-100 px-1.5 py-0.5 text-[11px] font-semibold text-indigo-800">
+                          {hookLabel}
+                        </span>
+                        <input
+                          type="radio"
+                          name="book-recreation-hook"
+                          checked={active}
+                          onChange={() => setHookIndex(index)}
+                          className="h-3.5 w-3.5 shrink-0 accent-indigo-600"
+                        />
+                      </div>
+                      <p className="text-xs leading-relaxed text-slate-800 line-clamp-4">{hook}</p>
+                    </label>
+                  );
+                })}
+              </div>
+            </fieldset>
+          )}
 
-      {/* Fixed-height body text with shot labels, large text toggle, TTS */}
-      <ShotTextBox
-        text={candidateText}
-        largeText={largeText}
-        onToggleLarge={() => setLargeText((v) => !v)}
-        speaking={speaking}
-        onToggleSpeak={() => toggleSpeak(candidateText)}
-      />
+          <ShotTextBox
+            text={candidateText}
+            largeText={largeText}
+            onToggleLarge={() => setLargeText((v) => !v)}
+          />
 
-      {/* Quick-tune capsules + custom 1-line tune */}
-      {mode === 'recreate' && (
-        <div className="rounded-xl border border-slate-200 bg-slate-50/80 p-3 space-y-2.5">
-          <div className="flex flex-wrap items-center gap-2">
-            <span className="text-xs font-semibold text-slate-700">一键微调：</span>
-            {QUICK_TUNES.map((item) => (
-              <button
-                key={item.key}
-                type="button"
-                disabled={off}
-                onClick={() => run('auto', true, null, item.key)}
-                className="min-h-[38px] rounded-full border border-slate-300 bg-white px-3.5 py-1 text-xs font-medium text-slate-700 hover:border-indigo-400 hover:bg-indigo-50 hover:text-indigo-800 disabled:opacity-50"
-              >
-                {item.label}
-              </button>
-            ))}
-          </div>
-          <form
-            className="flex flex-wrap gap-2"
-            onSubmit={(e) => {
-              e.preventDefault();
-              if (!customTune.trim() || off) return;
-              run('auto', true, null, customTune.trim());
-            }}
-          >
-            <input
-              type="text"
-              className="wb-input min-h-[44px] flex-1 min-w-[200px] text-sm"
-              placeholder="输入一句微调要求，例如：结尾再温柔一点、去掉专业术语"
-              value={customTune}
-              maxLength={120}
-              disabled={off}
-              onChange={(e) => setCustomTune(e.target.value)}
-            />
-            <button type="submit" disabled={off || !customTune.trim()} className="wb-btn-secondary min-h-[44px] px-4 text-sm">
-              按要求微调
-            </button>
-          </form>
-        </div>
-      )}
-
-      {/* Cover Title + Subtitle radio cards + Visual cover preview */}
-      {Boolean(draft?.titles?.length) && (
-        <section aria-label="封面大字与小字" className="rounded-xl border border-slate-200 p-4 space-y-3">
-          <div className="flex items-center justify-between">
-            <h4 className="text-sm font-semibold text-slate-900">封面标题（选 1 组带入做视频）</h4>
-            <button
-              type="button"
-              className="wb-btn-secondary py-1 text-xs"
-              onClick={() => copyWorkbenchText(
-                [draft.titles[coverIndex], draft.cover_subtitles?.[coverIndex]].filter(Boolean).join('\n'),
-                notify,
-              )}
-            >
-              复制选中标题
-            </button>
-          </div>
-          <div className="grid gap-3 md:grid-cols-[200px_1fr]">
-            <div className="flex min-h-[160px] flex-col items-center justify-center rounded-xl bg-gradient-to-br from-slate-800 via-slate-900 to-indigo-950 p-4 text-center text-white shadow-inner">
-              <span className="mb-2 rounded-full bg-white/15 px-2 py-0.5 text-[11px] text-indigo-100">封面效果预览</span>
-              <p className="text-base font-bold leading-snug">{draft.titles[coverIndex]}</p>
-              {draft.cover_subtitles?.[coverIndex] && (
-                <p className="mt-1.5 text-xs text-amber-200">{draft.cover_subtitles[coverIndex]}</p>
-              )}
-            </div>
-            <div className="space-y-2">
-              {draft.titles.map((title, index) => {
-                const subtitle = draft.cover_subtitles?.[index] || '';
-                const active = coverIndex === index;
-                return (
-                  <label
-                    key={index}
-                    className={`flex min-h-[44px] cursor-pointer items-center justify-between gap-3 rounded-xl border px-3 py-2.5 transition ${
-                      active ? 'border-indigo-500 bg-indigo-50/70' : 'border-slate-200 hover:border-slate-300'
-                    }`}
+          {mode === 'recreate' && (
+            <div className="rounded-xl border border-slate-200 bg-slate-50/80 p-3 space-y-2">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="text-xs font-semibold text-slate-700">一键微调：</span>
+                {QUICK_TUNES.map((item) => (
+                  <button
+                    key={item.key}
+                    type="button"
+                    disabled={off}
+                    onClick={() => run('auto', true, null, item.key)}
+                    className="min-h-[32px] rounded-full border border-slate-300 bg-white px-3 py-1 text-xs font-medium text-slate-700 hover:border-indigo-400 hover:bg-indigo-50 hover:text-indigo-800 disabled:opacity-50"
                   >
-                    <div className="flex items-center gap-3 min-w-0">
+                    {item.label}
+                  </button>
+                ))}
+              </div>
+              <form
+                className="flex flex-wrap gap-2"
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  if (!customTune.trim() || off) return;
+                  run('auto', true, null, customTune.trim());
+                }}
+              >
+                <input
+                  type="text"
+                  className="wb-input min-h-[38px] flex-1 min-w-[200px] text-xs"
+                  placeholder="输入一句微调要求，例如：结尾再温柔一点、去掉专业术语"
+                  value={customTune}
+                  maxLength={120}
+                  disabled={off}
+                  onChange={(e) => setCustomTune(e.target.value)}
+                />
+                <button type="submit" disabled={off || !customTune.trim()} className="wb-btn-secondary min-h-[38px] px-3.5 text-xs">
+                  按要求微调
+                </button>
+              </form>
+            </div>
+          )}
+        </div>
+
+        {/* Right Column: Cover Titles + Compliance Review + Product Bridge */}
+        <div className="space-y-3 xl:col-span-5">
+          {Boolean(draft?.titles?.length) && (
+            <section aria-label="封面大字与小字" className="rounded-xl border border-slate-200 p-3.5 space-y-2.5">
+              <div className="flex items-center justify-between">
+                <h4 className="text-xs font-semibold text-slate-900">封面标题（选 1 组带入做视频）</h4>
+                <button
+                  type="button"
+                  className="wb-btn-secondary py-1 px-2.5 text-[11px]"
+                  onClick={() => copyWorkbenchText(
+                    [draft.titles[coverIndex], draft.cover_subtitles?.[coverIndex]].filter(Boolean).join('\n'),
+                    notify,
+                  )}
+                >
+                  复制选中标题
+                </button>
+              </div>
+              <div className="flex flex-col items-center justify-center rounded-xl bg-gradient-to-br from-slate-800 via-slate-900 to-indigo-950 px-4 py-3 text-center text-white shadow-inner">
+                <p className="text-sm font-bold leading-snug">{draft.titles[coverIndex]}</p>
+                {draft.cover_subtitles?.[coverIndex] && (
+                  <p className="mt-1 text-xs text-amber-200">{draft.cover_subtitles[coverIndex]}</p>
+                )}
+              </div>
+              <div className="space-y-1.5">
+                {draft.titles.map((title, index) => {
+                  const subtitle = draft.cover_subtitles?.[index] || '';
+                  const active = coverIndex === index;
+                  return (
+                    <label
+                      key={index}
+                      className={`flex cursor-pointer items-center gap-2.5 rounded-lg border px-3 py-2 transition ${
+                        active ? 'border-indigo-500 bg-indigo-50/70' : 'border-slate-200 hover:border-slate-300'
+                      }`}
+                    >
                       <input
                         type="radio"
                         name="book-recreation-cover"
                         checked={active}
                         onChange={() => setCoverIndex(index)}
-                        className="h-4 w-4 shrink-0 accent-indigo-600"
+                        className="h-3.5 w-3.5 shrink-0 accent-indigo-600"
                       />
                       <div className="min-w-0 break-words">
-                        <p className="text-sm font-bold text-slate-900">{title}</p>
-                        {subtitle && <p className="text-xs text-slate-600">{subtitle}</p>}
+                        <p className="text-xs font-bold text-slate-900">{title}</p>
+                        {subtitle && <p className="text-[11px] text-slate-600">{subtitle}</p>}
                       </div>
-                    </div>
-                  </label>
-                );
-              })}
+                    </label>
+                  );
+                })}
+              </div>
+            </section>
+          )}
+
+          <div className={`rounded-xl border p-3.5 space-y-2 ${trafficLight.tone}`}>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2 text-xs font-semibold">
+                <span className={`inline-block h-2.5 w-2.5 rounded-full ${trafficLight.dot}`} />
+                <span>合规与节奏体检 · {trafficLight.label}</span>
+              </div>
+              <div className="flex flex-wrap gap-2 text-[11px]">
+                <span>{metrics.chars} 字</span>
+                <span>约 {metrics.estSeconds} 秒</span>
+                <span>均句 {metrics.avgSentence} 字</span>
+                <span>{metrics.shotCount} 段</span>
+                {metrics.longCount > 0 && <span className="font-semibold text-amber-800">{metrics.longCount} 段偏长</span>}
+              </div>
             </div>
-          </div>
-        </section>
-      )}
-
-      {/* Traffic-light Compliance & Mechanical Metrics */}
-      <div className={`rounded-xl border p-4 space-y-2 ${trafficLight.tone}`}>
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-center gap-2 font-semibold">
-            <span className={`inline-block h-2.5 w-2.5 rounded-full ${trafficLight.dot}`} />
-            <span>合规与节奏体检 · {trafficLight.label}</span>
-          </div>
-          <div className="flex flex-wrap gap-3 text-xs">
-            <span>成稿 {metrics.chars} 字</span>
-            <span>约 {metrics.estSeconds} 秒预估时长</span>
-            <span>平均句长 {metrics.avgSentence} 字</span>
-            <span>{metrics.shotCount} 段</span>
-            {metrics.longCount > 0 && <span className="font-semibold text-amber-800">{metrics.longCount} 段偏长(&gt;100字)</span>}
-          </div>
-        </div>
-        {draftReview && <ReviewDetails review={draftReview} />}
-        {Boolean(draft?.voice_notes?.length) && (
-          <p className="text-xs">配音易错读：{draft.voice_notes.join('、')}</p>
-        )}
-      </div>
-
-      {/* Dual-module Product Bridge */}
-      {outcome && !outcome.product_complete && (
-        <div className="rounded-xl border border-amber-200 bg-amber-50/70 p-4 space-y-3">
-          <div className="space-y-1">
-            <h4 className="text-sm font-semibold text-amber-950">当前已保留纯内容收尾（书名/卖点/购买入口未填全）</h4>
-            {outcome.product_placeholder && (
-              <p className="rounded-lg bg-white/80 px-3 py-2 text-xs text-slate-700">
-                建议承接模板：{outcome.product_placeholder}
+            {draftReview && (
+              <ReviewDetails
+                review={draftReview}
+                acked={ackedFindings}
+                onToggleAck={toggleFindingAck}
+                disabled={off}
+                onFixFinding={(instruction) => run('auto', true, null, String(instruction || '').slice(0, 180))}
+              />
+            )}
+            {Boolean(draft?.voice_notes?.length) && (
+              <p className="text-[11px] text-slate-700 pt-1 border-t border-slate-200/70">
+                配音易错读：{draft.voice_notes.join('、')}
               </p>
             )}
           </div>
-          <div className="grid gap-2 sm:grid-cols-3">
-            <input
-              className="wb-input min-h-[44px] text-sm"
-              placeholder="书名"
-              value={project.book_name || ''}
-              onChange={(e) => editProject({ book_name: e.target.value })}
-            />
-            <input
-              className="wb-input min-h-[44px] text-sm"
-              placeholder="核心卖点"
-              value={brief.selling_points || ''}
-              onChange={(e) => updateBrief({ selling_points: e.target.value })}
-            />
-            <input
-              className="wb-input min-h-[44px] text-sm"
-              placeholder="购买入口（如：左下角小黄车）"
-              value={brief.purchase_entry || ''}
-              onChange={(e) => updateBrief({ purchase_entry: e.target.value })}
-            />
-          </div>
-          <div className="flex justify-end">
-            <button
-              type="button"
-              disabled={off}
-              onClick={() => run('auto', true)}
-              className="wb-btn-secondary min-h-[44px] text-sm"
-            >
-              保存资料并补齐带货收尾
-            </button>
-          </div>
+
+          {outcome && !outcome.product_complete && (
+            <div className="rounded-xl border border-amber-200 bg-amber-50/70 p-3.5 space-y-2.5">
+              <div className="space-y-1">
+                <h4 className="text-xs font-semibold text-amber-950">当前已保留纯内容收尾（书名/卖点/购买入口未填全）</h4>
+                {outcome.product_placeholder && (
+                  <p className="rounded-lg bg-white/80 px-2.5 py-1.5 text-[11px] text-slate-700">
+                    建议承接模板：{outcome.product_placeholder}
+                  </p>
+                )}
+              </div>
+              <div className="grid gap-2">
+                <input
+                  className="wb-input min-h-[36px] text-xs"
+                  placeholder="书名"
+                  value={project.book_name || ''}
+                  onChange={(e) => editProject({ book_name: e.target.value })}
+                />
+                <input
+                  className="wb-input min-h-[36px] text-xs"
+                  placeholder="核心卖点"
+                  value={brief.selling_points || ''}
+                  onChange={(e) => updateBrief({ selling_points: e.target.value })}
+                />
+                <input
+                  className="wb-input min-h-[36px] text-xs"
+                  placeholder="购买入口（如：左下角小黄车）"
+                  value={brief.purchase_entry || ''}
+                  onChange={(e) => updateBrief({ purchase_entry: e.target.value })}
+                />
+              </div>
+              <div className="flex justify-end">
+                <button
+                  type="button"
+                  disabled={off}
+                  onClick={() => run('auto', true)}
+                  className="wb-btn-secondary min-h-[36px] text-xs"
+                >
+                  保存资料并补齐带货收尾
+                </button>
+              </div>
+            </div>
+          )}
         </div>
-      )}
+      </div>
 
       {/* Action Footer */}
       <div className="flex flex-wrap items-center gap-2 pt-1">
@@ -781,30 +845,30 @@ export default function BookRecreationPanel({
 
   return (
     <section className="wb-card overflow-hidden text-sm text-slate-700" aria-label="图书二创工作区">
-      {/* Top Mode Bar — Always visible even when viewing a saved version */}
-      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 bg-slate-50 px-4 py-3 sm:px-6">
-        <div className="min-w-0 space-y-0.5">
-          <h3 ref={heading} tabIndex={-1} className="text-base font-bold text-slate-900">
+      {/* Compact Top Mode Bar */}
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 bg-slate-50 px-4 py-2">
+        <div className="flex flex-wrap items-center gap-2 min-w-0">
+          <h3 ref={heading} tabIndex={-1} className="text-sm font-bold text-slate-900">
             {displayedVersion
               ? `版本详情 · V${displayedVersion.summary.number} ${displayedVersion.summary.name}`
               : expertMode
                 ? `专业分步版 · ${mode === 'check' ? '合规检查' : EXPERT_STEPS[view]}`
                 : '小白一键版 · 3 步出稿'}
           </h3>
-          {displayedVersion && (
-            <p className="text-xs text-slate-500">
-              当前正在查看已保存版本；随时可点击右侧「小白一键版」或「专业分步版」进入二创创作，也可点「已存版本」切回。
-            </p>
+          {displayedVersion && displayedVersion.detail && (
+            <span className="text-xs text-slate-500">
+              · {countChars(editingVersion ? versionDraft?.working_text : displayedVersion.detail.working_text)} 字
+            </span>
           )}
         </div>
-        <div className="inline-flex rounded-xl border border-slate-300 bg-white p-1 shadow-xs" role="tablist" aria-label="工作模式切换">
+        <div className="inline-flex rounded-lg border border-slate-300 bg-white p-0.5 shadow-xs" role="tablist" aria-label="工作模式切换">
           {hasSavedVersions && onOpenVersions && (
             <button
               type="button"
               role="tab"
               aria-selected={Boolean(displayedVersion)}
               onClick={() => onOpenVersions()}
-              className={`min-h-[38px] rounded-lg px-3.5 py-1.5 text-xs font-semibold transition ${
+              className={`min-h-[30px] rounded-md px-2.5 py-1 text-xs font-semibold transition ${
                 displayedVersion
                   ? 'bg-slate-800 text-white shadow-xs'
                   : 'text-slate-700 hover:bg-slate-100'
@@ -821,7 +885,7 @@ export default function BookRecreationPanel({
               if (displayedVersion) onShowCandidate?.();
               setExpertMode(false);
             }}
-            className={`min-h-[38px] rounded-lg px-3.5 py-1.5 text-xs font-semibold transition ${
+            className={`min-h-[30px] rounded-md px-2.5 py-1 text-xs font-semibold transition ${
               !displayedVersion && !expertMode
                 ? 'bg-emerald-600 text-white shadow-xs'
                 : 'text-slate-700 hover:bg-slate-100'
@@ -837,7 +901,7 @@ export default function BookRecreationPanel({
               if (displayedVersion) onShowCandidate?.();
               setExpertMode(true);
             }}
-            className={`min-h-[38px] rounded-lg px-3.5 py-1.5 text-xs font-semibold transition ${
+            className={`min-h-[30px] rounded-md px-2.5 py-1 text-xs font-semibold transition ${
               !displayedVersion && expertMode
                 ? 'bg-indigo-600 text-white shadow-xs'
                 : 'text-slate-700 hover:bg-slate-100'
@@ -937,14 +1001,7 @@ export default function BookRecreationPanel({
 
         {/* Displayed Saved Version (view & in-place edit) */}
         {displayedVersion && (
-          <div className="space-y-4">
-            <div className="flex flex-wrap items-center justify-between gap-2 text-sm text-slate-600">
-              <span>
-                已保存版本 · V{displayedVersion.summary.number} {displayedVersion.summary.name}
-                {displayedVersion.detail && ` · ${countChars(editingVersion ? versionDraft?.working_text : displayedVersion.detail.working_text)} 字`}
-              </span>
-            </div>
-
+          <div className="space-y-3">
             {displayedVersion.detail?.review_stale && (
               <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-200 bg-amber-50 px-4 py-2.5 text-sm text-amber-900">
                 <span>该版本正文已手动修改，建议重新做一次合规复查。</span>

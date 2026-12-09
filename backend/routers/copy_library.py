@@ -183,15 +183,22 @@ def create_copy_library_router(d: SimpleNamespace) -> APIRouter:
         carry_current = payload.get("carry_current") is True and not new_document
         if documents and not new_document:
             active = relation["active"] or {}
-            if not carry_current:
-                document_id = active.get("document_id") or documents[-1]
-                d.copy_document_or_404(document_id)
+            document_id = active.get("document_id") or documents[-1]
+            associated = d.copy_document_or_404(document_id)
+            if not carry_current or (associated.original_text, associated.working_text) == (project.original_text, project.working_text):
                 return {"document_id": document_id}
-            for document_id in dict.fromkeys((documents[-1], active.get("document_id") or documents[-1])):
-                associated = d.copy_document_or_404(document_id)
-                if (associated.original_text, associated.working_text) == (project.original_text, project.working_text):
-                    return {"document_id": document_id}
-            new_document = True
+            # 1 project = 1 document: append a new version instead of spawning duplicate documents.
+            versions = list(store.setting(f"{copy_library.VERSIONS}:{document_id}", None) or [])
+            associated.original_text = project.original_text
+            associated.working_text = project.working_text
+            if project.book_name and not associated.book_name:
+                associated.book_name = project.book_name
+            if associated.working_text.strip():
+                archived = _copy_revision(associated, versions, "项目送审稿", review_project=project)
+                versions.insert(0, archived)
+                associated._pending_studio_settings = {copy_library.VERSIONS: versions}
+            store.save(associated, preserve_conflict=False)
+            return {"document_id": document_id, "project": d.project_payload(project)}
         snapshot = [pid, project.original_text, project.working_text]
         if carry_current and documents:
             snapshot.append(documents[-1])
