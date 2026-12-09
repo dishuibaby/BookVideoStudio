@@ -20,6 +20,25 @@ function getStatusBadge(progress) {
   return { label: progress?.overall_label || preset.label, cls: preset.cls };
 }
 
+function readLastVersionPref(docId) {
+  if (!docId || typeof window === 'undefined') return undefined;
+  try {
+    const val = window.localStorage.getItem(`bingvbox_copy_last_version:${docId}`);
+    return val === null ? undefined : val;
+  } catch {
+    return undefined;
+  }
+}
+
+function writeLastVersionPref(docId, versionId) {
+  if (!docId || typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(`bingvbox_copy_last_version:${docId}`, String(versionId ?? ''));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
 export default function CopyLibraryPage({
   location, canLeave, onDirtyChange, onOpenProject, notify, llmModels,
 }) {
@@ -92,7 +111,14 @@ export default function CopyLibraryPage({
           ? { ...result, project: current.project } : result));
         setVersionId((current) => {
           if (current === '' || result.versions.some((item) => item.id === current)) return current;
-          return selected === location.documentId && location.returnProjectId ? '' : result.versions[0]?.id || '';
+          const remembered = readLastVersionPref(selected);
+          if (remembered !== undefined && (remembered === '' || result.versions.some((item) => item.id === remembered))) {
+            return remembered;
+          }
+          if (result.latest_report || (selected === location.documentId && location.returnProjectId)) {
+            return '';
+          }
+          return result.versions[0]?.id || '';
         });
       })
       .catch((err) => { if (!request.signal.aborted) setError(err.message); });
@@ -171,6 +197,7 @@ export default function CopyLibraryPage({
   function selectVersion(id) {
     if (id === (versionId || '')) return;
     if (!confirmDiscardVersionEdit()) return;
+    writeLastVersionPref(selected, id);
     setEditingVersion(false);
     setVersionDraft(null);
     setVersionId(id);
@@ -268,6 +295,7 @@ export default function CopyLibraryPage({
     });
     if (visibleDocument.current === targetProject.id) {
       updatedProject(result.project);
+      writeLastVersionPref(targetProject.id, result.version.id);
       setVersionId(result.version.id);
       reload();
     }

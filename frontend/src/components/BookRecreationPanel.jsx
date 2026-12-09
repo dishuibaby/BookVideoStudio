@@ -764,6 +764,10 @@ export default function BookRecreationPanel({
       const needOutline = configStale || /换切口|重写提纲|重构提纲|调整结构|换角度|补齐带货|上下集/.test(quickTune);
       setStage(needOutline ? '已跳过原稿检查，正在从第 2 步重构提纲…' : '已跳过前两步，正在从第 3 步改写正文…');
       setTaskProgress({ phase: needOutline ? 'outline' : 'write_draft', percent: needOutline ? 30 : 48 });
+    } else if (step === 'auto' && outcome?.source_review) {
+      const skipOutline = !configStale && Boolean(outcome?.outline);
+      setStage(skipOutline ? '已复用原稿检查与提纲，正在第 3 步改写正文…' : '已复用第 1 步原稿检查，正在第 2 步设计提纲…');
+      setTaskProgress({ phase: skipOutline ? 'write_draft' : 'outline', percent: skipOutline ? 45 : 30 });
     } else {
       setStage('正在保存资料并启动第 1 步检查…');
       setTaskProgress({ phase: 'source_review', percent: 8 });

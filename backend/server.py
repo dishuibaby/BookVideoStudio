@@ -3193,6 +3193,7 @@ async def api_project_book_recreation(pid: str, payload: dict[str, Any] = Body(d
 
         result = {
             "mode": mode, "source_mode": source_mode, "version": book_recreation.VERSION,
+            "content_goal": brief.get("content_goal", ""),
             "input_signature": signature, "source_signature": source_sig,
             "source_effective_chars": book_recreation.effective_char_count(source),
         }
@@ -3221,10 +3222,21 @@ async def api_project_book_recreation(pid: str, payload: dict[str, Any] = Body(d
             _save_progress(result)
             return {"book_recreation": result}
 
+        same_content_goal = (previous or {}).get("content_goal", "") == brief.get("content_goal", "")
         can_reuse_source_review = bool(
-            (required and previous and previous.get("source_review"))
-            or (quick_tune and previous and previous.get("source_review"))
-            or (stage == "auto" and previous and previous.get("source_review") and not regenerate)
+            previous
+            and previous.get("source_review")
+            and same_content_goal
+            and not (stage == "source_review" and regenerate)
+            and (
+                required
+                or quick_tune
+                or (
+                    previous.get("source_signature") == source_sig
+                    and previous.get("mode") == mode
+                    and previous.get("source_mode") == source_mode
+                )
+            )
         )
         source_review = previous["source_review"] if can_reuse_source_review else await step(
             "source_review", 10, "正在帮您挑错别字和检查原稿…", book_recreation.REVIEW_SOURCE + pure_content_notice,
@@ -3347,9 +3359,12 @@ async def api_project_book_recreation(pid: str, payload: dict[str, Any] = Body(d
                 or re.search(r"换切口|重写提纲|重构提纲|调整结构|换角度|补齐带货|上下集", quick_tune)
             )
         )
-        if previous and previous.get("outline") and not needs_outline_rebuild:
-            result["outline"] = draft_input["outline"] = previous["outline"]
-        elif stage == "auto":
+        if previous and previous.get("outline") and not needs_outline_rebuild and not (
+            regenerate and not quick_tune and previous.get("input_signature") != signature
+        ):
+            if not regenerate or quick_tune or previous.get("input_signature") == signature:
+                result["outline"] = draft_input["outline"] = previous["outline"]
+        if "outline" not in result and stage == "auto":
             result["outline"] = draft_input["outline"] = await step(
                 "outline", 35, "正在换个新角度设计提纲…", book_recreation.DESIGN_OUTLINE + pure_content_notice,
                 draft_input, book_recreation.parse_outline, reuse=not regenerate,
