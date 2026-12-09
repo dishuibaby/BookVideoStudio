@@ -106,6 +106,20 @@ def create_copy_library_router(d: SimpleNamespace) -> APIRouter:
             persisted = store.setting(f"{copy_library.LATEST_REPORT}:{document_id}", None)
             if isinstance(persisted, dict):
                 latest_report = dict(persisted)
+        if progress.get("overall_status") == "running":
+            running_tid = str(progress.get("task_id") or "")
+            running_rec = tasks.get(running_tid) if running_tid else None
+            if not running_rec or running_rec.get("status") not in ("queued", "running", "cancelling"):
+                last_tid = str(progress.get("last_succeeded_task_id") or "")
+                healed = copy_library.materialize_progress(
+                    latest_report,
+                    task_id=last_tid,
+                    status="succeeded" if latest_report else "idle",
+                    updated=now(),
+                    last_succeeded_task_id=last_tid,
+                )
+                store.set_setting(f"{copy_library.PROGRESS}:{document_id}", healed)
+                progress = healed
         return {
             "project": d.project_payload(document),
             "versions": [copy_library.revision_summary(entry) for entry in reversed(d.copy_versions(document_id))],

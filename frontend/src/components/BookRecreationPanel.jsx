@@ -390,6 +390,7 @@ export default function BookRecreationPanel({
   const [variantIndex, setVariantIndex] = useState(0);
   const [episodeIndex, setEpisodeIndex] = useState(0);
   const [showMoreModes, setShowMoreModes] = useState(false);
+  const [inspectStep, setInspectStep] = useState(null);
   const [ackedFindings, setAckedFindings] = useState({});
   const [pendingFixes, setPendingFixes] = useState([]);
 
@@ -1205,26 +1206,30 @@ export default function BookRecreationPanel({
                 const isBlockedStep = !busy && idx === 3 && Boolean(draftReview?.blocked);
                 const isRunningCurrent = busy && idx === activeIdx;
                 const isRunningDone = busy && idx < activeIdx;
+                const isInspecting = inspectStep === idx;
                 return (
-                  <div
+                  <button
                     key={label}
-                    className={`flex items-center justify-center gap-1 rounded-md border px-2 py-1 text-[11px] font-semibold transition ${
+                    type="button"
+                    onClick={() => setInspectStep((cur) => (cur === idx ? null : idx))}
+                    title="点击查看本步已保存结果或单独重跑"
+                    className={`flex items-center justify-center gap-1 rounded-md border px-2 py-1 text-[11px] font-semibold transition cursor-pointer ${
                       isRunningCurrent
                         ? 'border-emerald-600 bg-emerald-600 text-white shadow-xs'
                         : isRunningDone
                           ? 'border-emerald-200 bg-emerald-100 text-emerald-800'
                           : isBlockedStep
-                            ? 'border-amber-300 bg-amber-50 text-amber-900'
+                            ? 'border-amber-300 bg-amber-50 text-amber-900 hover:bg-amber-100/70'
                             : hasOutcomeDone
-                              ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
-                              : 'border-slate-200 bg-white text-slate-500'
-                    }`}
+                              ? 'border-emerald-200 bg-emerald-50 text-emerald-800 hover:bg-emerald-100/70'
+                              : 'border-slate-200 bg-white text-slate-600 hover:border-slate-300 hover:bg-slate-50'
+                    } ${isInspecting ? 'ring-2 ring-indigo-500 ring-offset-1' : ''}`}
                   >
                     <span>
                       {(isRunningDone || (hasOutcomeDone && !isBlockedStep)) ? '✓' : `${idx + 1}.`}
                     </span>
                     <span className="truncate">{label}</span>
-                  </div>
+                  </button>
                 );
               })}
             </div>
@@ -1253,14 +1258,131 @@ export default function BookRecreationPanel({
               />
             </div>
           )}
+          {inspectStep !== null && (
+            <div className="rounded-lg border border-indigo-200 bg-white p-3 text-xs space-y-2 shadow-xs">
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-bold text-slate-900">
+                  第 {inspectStep + 1} 步：{SIMPLE_PROGRESS_STEPS[inspectStep]}（已自动保存数据）
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setInspectStep(null)}
+                  className="text-slate-500 hover:text-slate-800 px-1.5"
+                >
+                  收起 ▴
+                </button>
+              </div>
+              {inspectStep === 0 && (
+                <div className="space-y-2">
+                  {sourceReview ? (
+                    <>
+                      <p className="text-slate-700 leading-relaxed">{sourceReview.summary}</p>
+                      <div className="flex flex-wrap gap-2 text-[11px] text-slate-500">
+                        <span>可保留事实：{sourceReview.facts?.length || 0} 条</span>
+                        <span>错别字纠错：{sourceReview.corrections?.length || 0} 处</span>
+                        <span>风险提醒：{sourceReview.findings?.length || 0} 处</span>
+                      </div>
+                    </>
+                  ) : (
+                    <p className="text-slate-500">尚未检查原稿。可直接单独执行第 1 步，或点下方绿色按钮全流程生成。</p>
+                  )}
+                  <div className="flex justify-end">
+                    <button
+                      type="button"
+                      disabled={off || !source?.trim()}
+                      onClick={() => run('source_review', Boolean(sourceReview))}
+                      className="wb-btn-secondary py-1 px-2.5 text-[11px]"
+                    >
+                      {sourceReview ? '重新检查原稿' : '单独执行第 1 步：检查原稿'}
+                    </button>
+                  </div>
+                </div>
+              )}
+              {inspectStep === 1 && (
+                <div className="space-y-2">
+                  {outline ? (
+                    <div className="space-y-1 text-slate-700">
+                      <div><span className="font-semibold text-slate-900">新切口：</span>{outline.angle}</div>
+                      <div><span className="font-semibold text-slate-900">段落安排：</span>{outline.beats?.length || 0} 段（{outline.beats?.slice(0, 3).join(' → ')}{outline.beats?.length > 3 ? '…' : ''}）</div>
+                    </div>
+                  ) : analysis ? (
+                    <p className="text-slate-700">已完成爆款拆解：{analysis.summary}</p>
+                  ) : (
+                    <p className="text-slate-500">尚未生成提纲。</p>
+                  )}
+                  <div className="flex justify-end">
+                    <button
+                      type="button"
+                      disabled={off || !sourceReview}
+                      title={!sourceReview ? '请先完成第 1 步检查原稿' : undefined}
+                      onClick={() => run('outline', Boolean(outline))}
+                      className="wb-btn-secondary py-1 px-2.5 text-[11px]"
+                    >
+                      {outline ? '重新设计提纲' : '生成第 2 步提纲'}
+                    </button>
+                  </div>
+                </div>
+              )}
+              {inspectStep === 2 && (
+                <div className="space-y-2">
+                  {draft ? (
+                    <p className="text-slate-700">
+                      已生成成稿（共 {metrics.chars} 字，{draft.hooks?.length || 0} 个备选开头，{draft.paragraphs?.length || 0} 段正文），下方已可直接预览与微调。
+                    </p>
+                  ) : (
+                    <p className="text-slate-500">尚未生成改写正文。</p>
+                  )}
+                  <div className="flex justify-end">
+                    <button
+                      type="button"
+                      disabled={off || !outline}
+                      title={!outline ? '请先完成第 2 步提纲' : undefined}
+                      onClick={() => run('write_draft', true)}
+                      className="wb-btn-secondary py-1 px-2.5 text-[11px]"
+                    >
+                      {draft ? '重新改写正文' : '生成第 3 步正文'}
+                    </button>
+                  </div>
+                </div>
+              )}
+              {inspectStep === 3 && (
+                <div className="space-y-2">
+                  {draftReview ? (
+                    <p className="text-slate-700">{draftReview.summary}</p>
+                  ) : (
+                    <p className="text-slate-500">尚未执行成稿复查优化。</p>
+                  )}
+                  <div className="flex justify-end">
+                    <button
+                      type="button"
+                      disabled={off || !draft}
+                      title={!draft ? '请先完成第 3 步改写正文' : undefined}
+                      onClick={() => run('draft_review', Boolean(draftReview))}
+                      className="wb-btn-secondary py-1 px-2.5 text-[11px]"
+                    >
+                      {draftReview ? '重新复查成稿' : '执行第 4 步复查'}
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
         </div>
       )}
 
       <div className="w-full space-y-5 p-4 sm:p-6">
         {!displayedVersion && error && (
-          <p role="alert" className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-800">
-            {error}
-          </p>
+          <div role="alert" className="flex items-center justify-between gap-2 rounded-xl border border-rose-200 bg-rose-50 px-4 py-2.5 text-sm text-rose-800">
+            <span>{error}</span>
+            <button
+              type="button"
+              aria-label="关闭提示"
+              onClick={() => setError('')}
+              className="shrink-0 rounded px-1.5 py-0.5 text-xs font-semibold text-rose-600 hover:bg-rose-100"
+            >
+              ✕
+            </button>
+          </div>
         )}
 
         {!displayedVersion && configStale && outcome && !busy && (

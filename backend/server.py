@@ -3113,7 +3113,7 @@ async def api_project_book_recreation(pid: str, payload: dict[str, Any] = Body(d
 
     task_ref = [""]
 
-    def _save_progress(report_data, *, task_id="", task_status="succeeded"):
+    def _save_progress(report_data, *, task_id="", task_status="succeeded", persist_partial=False):
         if copy_library.is_copy_document(pid):
             tid = task_id or task_ref[0]
             prev_prog = store.setting(f"{copy_library.PROGRESS}:{pid}", None) or {}
@@ -3123,7 +3123,7 @@ async def api_project_book_recreation(pid: str, payload: dict[str, Any] = Body(d
                 last_succeeded_task_id=prev_last,
             )
             store.set_setting(f"{copy_library.PROGRESS}:{pid}", prog)
-            if task_status == "succeeded" and isinstance(report_data, dict):
+            if (task_status == "succeeded" or persist_partial) and isinstance(report_data, dict):
                 store.set_setting(f"{copy_library.LATEST_REPORT}:{pid}", {**report_data, "task_id": tid})
 
     def _restore_progress_on_error():
@@ -3132,14 +3132,13 @@ async def api_project_book_recreation(pid: str, payload: dict[str, Any] = Body(d
         prev_prog = store.setting(f"{copy_library.PROGRESS}:{pid}", None) or {}
         last_tid = str(prev_prog.get("last_succeeded_task_id") or "")
         saved_report = None
-        if last_tid:
+        persisted = store.setting(f"{copy_library.LATEST_REPORT}:{pid}", None)
+        if isinstance(persisted, dict):
+            saved_report = persisted
+        elif last_tid:
             rec = tasks.get(last_tid)
             if rec and rec.get("project_id") == pid and rec.get("status") == "succeeded":
                 saved_report = (rec.get("result") or {}).get("book_recreation")
-        if saved_report is None:
-            persisted = store.setting(f"{copy_library.LATEST_REPORT}:{pid}", None)
-            if isinstance(persisted, dict):
-                saved_report = persisted
         if saved_report:
             restored = copy_library.materialize_progress(
                 saved_report, task_id=last_tid, status="succeeded", updated=now(),
@@ -3231,11 +3230,13 @@ async def api_project_book_recreation(pid: str, payload: dict[str, Any] = Body(d
             update("原稿检查已完成", phase="source_review", percent=100)
             _save_progress(result)
             return {"book_recreation": result}
+        _save_progress(result, task_status="running", persist_partial=True)
 
         if stage == "auto" and "analysis" not in result and not (quick_tune and previous and previous.get("draft")):
             result["analysis"] = await step("analyze", 22, "正在拆解这条内容为什么火…",
                                             book_recreation.ANALYZE_SOURCE, {"source": source},
                                             book_recreation.parse_analysis, reuse=not regenerate)
+            _save_progress(result, task_status="running", persist_partial=True)
 
         target = book_recreation.length_target(source, brief)
         if target:
@@ -3346,6 +3347,7 @@ async def api_project_book_recreation(pid: str, payload: dict[str, Any] = Body(d
                 "outline", 35, "正在换个新角度设计提纲…", book_recreation.DESIGN_OUTLINE,
                 draft_input, book_recreation.parse_outline, reuse=not regenerate,
             )
+            _save_progress(result, task_status="running", persist_partial=True)
 
         write_system = book_recreation.build_write_prompt(brief, quick_tune=quick_tune, episode_position=ep_pos)
         if quick_tune:
@@ -3395,6 +3397,9 @@ async def api_project_book_recreation(pid: str, payload: dict[str, Any] = Body(d
                 write_system, draft_input, book_recreation.parse_draft, reuse=not regenerate and not quick_tune,
             )
             full_text = "\n\n".join([draft_obj["hooks"][0], *draft_obj["paragraphs"]])
+            if stage != "draft_review":
+                add_draft(draft_obj)
+                _save_progress(result, task_status="running", persist_partial=True)
             local_metrics = recreation_metrics.analyze_recreation(
                 source, full_text, polyphone_watchlist=book_recreation.POLYPHONE_WATCHLIST,
             )

@@ -736,22 +736,6 @@ export default function CopyLibraryPage({
                   </form>
                 )}
 
-                {!!current.projects.length && (
-                  <div className="flex flex-wrap items-center gap-2 text-slate-600">
-                    已关联
-                    {current.projects.map((item) => (
-                      <button
-                        key={item.id}
-                        type="button"
-                        className="wb-btn-secondary py-1"
-                        onClick={() => { if (guardedCanLeave()) onOpenProject(item.id); }}
-                      >
-                        {item.title} · {item.active?.document_id === selected ? versionLabel(item.active) : '尚未采用'}
-                      </button>
-                    ))}
-                  </div>
-                )}
-
                 {targetAction && (
                   <div className="flex flex-wrap items-center gap-2 rounded-lg bg-indigo-50/50 p-2">
                     <label className="flex items-center gap-2">
