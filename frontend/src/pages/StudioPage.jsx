@@ -837,6 +837,13 @@ export default function StudioPage({
             notify?.(msg, 'error');
             return;
           }
+          // A completed check updates settings without changing the draft revision.
+          setEditState((current) => {
+            if (current.base?.id !== fresh.id || current.base?.updated !== fresh.updated) return current;
+            const base = { ...current.base, wenpp_check: fresh.wenpp_check };
+            const local = current.local === current.base ? base : { ...current.local, wenpp_check: fresh.wenpp_check };
+            return { ...current, base, local };
+          });
           if (nextWenpp.similarity != null) setSimilarity(String(nextWenpp.similarity));
           if (Array.isArray(nextWenpp.flagged_phrases) && nextWenpp.flagged_phrases.length) {
             setManualFlaggedText(nextWenpp.flagged_phrases.join('\n'));
