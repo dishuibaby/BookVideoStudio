@@ -131,6 +131,14 @@ ITERATE_DIAGNOSE = """你是视频号图书带货发后复盘专家。根据用�
 "next_actions":["具体操作建议1","具体操作建议2"],
 "compliance_note":"合规与素材核对提醒（若无则写“暂无额外违规提示”）"}。"""
 
+REGENERATE_COVER_TITLES = """你是百万播放图书/故事口播爆款封面策划，严格遵守《短视频文案二创 Skill》封面标题规则：
+根据提供的成稿正文（以及可选的书名/赛道与需避开的旧标题），重新生成 3 组封面大字与小字组合：
+1. 每组封面大字（titles）控制在 6 至 12 字，适合分成两行醒目大字排版（可用空格分隔两行断句），核心情绪词/矛盾词靠前，方便安全区居中不裁切。
+2. 每组封面小字（cover_subtitles）控制在 10 至 18 字，用自然口语补充反差、悬念或具体看点，不堆砌形容词、不生硬书面语。
+3. 必须与正文真实内容严格兑现一致，绝不写标题党、绝对化承诺或医疗/运势/发财承诺，不出现“稿里”“化名”等元说明。
+4. 若输入包含 previous_titles，3 组新大字必须换用不同切入角度，不要与 previous_titles 重复或仅改一两个字。
+只返回完整 JSON 对象：{"titles":["封面大字1","封面大字2","封面大字3"],"cover_subtitles":["封面小字1","封面小字2","封面小字3"]}。"""
+
 _UNVERIFIED_OFFER = re.compile(
     r"全网最低|仅剩.{0,8}(?:本|件)|最后一批|限时优惠|"
     r"(?:七天|7天|七日)无理由|正版大字本|米黄(?:色)?纸|"
@@ -482,6 +490,12 @@ def parse_draft(data, *, require_subtitles=False):
     return {"hooks": hooks, "hook_labels": hook_labels, "paragraphs": paragraphs,
             "product_bridge": product_bridge, "titles": titles, "cover_subtitles": subtitles,
             "voice_notes": _texts(data, "voice_notes", 20, 120), "questions": _texts(data, "questions", 16, 240)}
+
+
+def parse_cover_titles(data):
+    titles = _texts(data, "titles", 3, 32, 3)
+    subtitles = _texts(data, "cover_subtitles", len(titles), 40, len(titles))
+    return {"titles": titles, "cover_subtitles": subtitles}
 
 
 def parse_draft_review(data, draft, brief):

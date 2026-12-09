@@ -654,6 +654,7 @@ export default function BookRecreationPanel({
   const [taskProgress, setTaskProgress] = useState({ phase: '', percent: 0 });
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
+  const [regeneratingTitles, setRegeneratingTitles] = useState(false);
   const [applied, setApplied] = useState(() => Boolean(project.rewrite_report?.mode === 'book_recreation' && project.rewrite_report?.task_id));
   const [configStale, setConfigStale] = useState(false);
   const [editor, setEditor] = useState(null);
@@ -918,6 +919,58 @@ export default function BookRecreationPanel({
     }
   }
 
+  async function regenerateCoverTitles() {
+    const text = (candidateText || draft?.paragraphs?.join('\n\n') || '').trim();
+    if (!text) {
+      setError('请先生成成稿正文后再重新生成封面标题');
+      return;
+    }
+    setRegeneratingTitles(true);
+    setError('');
+    try {
+      const payload = {
+        task_id: taskId || outcome?.task_id || '',
+        text,
+        previous_titles: draft?.titles || [],
+        ...(mode === 'variants' && variantsList.length ? { variant_index: variantIndex } : {}),
+        ...(mode === 'series' && episodesList.length ? { episode_index: episodeIndex } : {}),
+      };
+      const res = await api.post(`/api/projects/${project.id}/copy/regenerate-cover-titles`, payload);
+      const nextTitles = Array.isArray(res?.titles) ? res.titles : [];
+      const nextSubtitles = Array.isArray(res?.cover_subtitles) ? res.cover_subtitles : [];
+      if (!nextTitles.length) throw new Error('未返回有效封面标题');
+      setOutcome((prev) => {
+        if (!prev) return prev;
+        if (mode === 'variants' && Array.isArray(prev.variants) && prev.variants[variantIndex]) {
+          const nextVariants = prev.variants.map((item, idx) => (
+            idx === variantIndex
+              ? { ...item, draft: { ...item.draft, titles: nextTitles, cover_subtitles: nextSubtitles } }
+              : item
+          ));
+          return { ...prev, variants: nextVariants };
+        }
+        if (mode === 'series' && Array.isArray(prev.episodes) && prev.episodes[episodeIndex]) {
+          const nextEpisodes = prev.episodes.map((item, idx) => (
+            idx === episodeIndex
+              ? { ...item, draft: { ...item.draft, titles: nextTitles, cover_subtitles: nextSubtitles } }
+              : item
+          ));
+          return { ...prev, episodes: nextEpisodes };
+        }
+        if (prev.draft) {
+          return { ...prev, draft: { ...prev.draft, titles: nextTitles, cover_subtitles: nextSubtitles } };
+        }
+        return prev;
+      });
+      setCoverIndex(0);
+      notify?.('已重新生成 3 组封面标题', 'success');
+    } catch (err) {
+      setError(err.message || '重新生成封面标题失败');
+    } finally {
+      setRegeneratingTitles(false);
+    }
+  }
+
   async function adopt(returnToProject = false) {
     const sameSelection = adoptedSelection && project.draft_text === candidateText;
     if (!sameSelection && applied && !project.rewrite_report?.adopted_signature) {
@@ -1152,18 +1205,28 @@ export default function BookRecreationPanel({
         <div className="space-y-3 xl:col-span-5">
           {Boolean(draft?.titles?.length) && (
             <section aria-label="封面大字与小字" className="rounded-xl border border-slate-200 p-3.5 space-y-2.5">
-              <div className="flex items-center justify-between">
+              <div className="flex items-center justify-between gap-2">
                 <h4 className="text-xs font-semibold text-slate-900">封面标题（选 1 组带入做视频）</h4>
-                <button
-                  type="button"
-                  className="wb-btn-secondary py-1 px-2.5 text-[11px]"
-                  onClick={() => copyWorkbenchText(
-                    [draft.titles[coverIndex], draft.cover_subtitles?.[coverIndex]].filter(Boolean).join('\n'),
-                    notify,
-                  )}
-                >
-                  复制选中标题
-                </button>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    disabled={regeneratingTitles || busy}
+                    className="wb-btn-secondary py-1 px-2.5 text-[11px] disabled:opacity-50"
+                    onClick={regenerateCoverTitles}
+                  >
+                    {regeneratingTitles ? '生成中…' : '重新生成标题'}
+                  </button>
+                  <button
+                    type="button"
+                    className="wb-btn-secondary py-1 px-2.5 text-[11px]"
+                    onClick={() => copyWorkbenchText(
+                      [draft.titles[coverIndex], draft.cover_subtitles?.[coverIndex]].filter(Boolean).join('\n'),
+                      notify,
+                    )}
+                  >
+                    复制选中标题
+                  </button>
+                </div>
               </div>
               <div className="space-y-1.5">
                 {draft.titles.map((title, index) => {

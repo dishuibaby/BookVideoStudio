@@ -3667,6 +3667,81 @@ def api_apply_copy_candidate(pid: str, payload: dict[str, Any] = Body(...)):
     return {"project": _project_payload(project)}
 
 
+def _patch_cover_titles_in_report(
+    report: dict[str, Any] | None,
+    parsed: dict[str, list[str]],
+    *,
+    variant_index: int | None = None,
+    episode_index: int | None = None,
+) -> bool:
+    if not isinstance(report, dict):
+        return False
+    target = None
+    if isinstance(variant_index, int) and isinstance(report.get("variants"), list) and 0 <= variant_index < len(report["variants"]):
+        target = report["variants"][variant_index].get("draft")
+    elif isinstance(episode_index, int) and isinstance(report.get("episodes"), list) and 0 <= episode_index < len(report["episodes"]):
+        target = report["episodes"][episode_index].get("draft")
+    elif isinstance(report.get("draft"), dict):
+        target = report["draft"]
+    if not isinstance(target, dict):
+        return False
+    target["titles"] = list(parsed["titles"])
+    target["cover_subtitles"] = list(parsed["cover_subtitles"])
+    return True
+
+
+@app.post("/api/projects/{pid}/copy/regenerate-cover-titles")
+async def api_regenerate_cover_titles(pid: str, payload: dict[str, Any] = Body(...)):
+    project = _load_project_or_404(pid)
+    task_id = str(payload.get("task_id") or "")
+    v_idx = payload.get("variant_index") if isinstance(payload.get("variant_index"), int) else None
+    e_idx = payload.get("episode_index") if isinstance(payload.get("episode_index"), int) else None
+    text = str(payload.get("text") or "").strip()
+    if not text:
+        text = str(project.working_text or project.original_text or "").strip()
+    if not text:
+        raise HTTPException(status_code=400, detail="请先生成或填写成稿正文再重新生成封面标题")
+    try:
+        cfg = _get_project_llm_profile(project, role="copy")
+        review_cfg = _recreation_stage_profile(project, "recreation_review", cfg)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    prev_titles = payload.get("previous_titles")
+    if not isinstance(prev_titles, list):
+        prev_titles = []
+    api = API(store, review_cfg, bridge.CancelToken())
+    user_payload = {
+        "book_name": project.book_name,
+        "category": project.category,
+        "previous_titles": [str(t).strip() for t in prev_titles if str(t).strip()][:6],
+        "draft_text": text[:6000],
+    }
+    try:
+        raw = await _limited(
+            "text",
+            api.llm,
+            book_recreation.REGENERATE_COVER_TITLES,
+            json.dumps(user_payload, ensure_ascii=False),
+            f"{pid}/book-recreation/cover-titles",
+        )
+        parsed = book_recreation.parse_cover_titles(
+            book_recreation.parse_object(raw, getattr(api, "llm_finish_reason", None))
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"封面标题生成失败：{exc}") from exc
+
+    record = tasks.get(task_id) if task_id else None
+    if record and record.get("project_id") == pid and isinstance(record.get("result"), dict):
+        _patch_cover_titles_in_report(
+            record["result"].get("book_recreation"), parsed, variant_index=v_idx, episode_index=e_idx,
+        )
+    if copy_library.is_copy_document(pid):
+        persisted = store.setting(f"{copy_library.LATEST_REPORT}:{pid}", None)
+        if _patch_cover_titles_in_report(persisted, parsed, variant_index=v_idx, episode_index=e_idx):
+            store.set_setting(f"{copy_library.LATEST_REPORT}:{pid}", persisted)
+    return parsed
+
+
 def _copy_text_for_review(project: Project, override: Any = None) -> str:
     return str(override or project.working_text or project.original_text or "").strip()
 
