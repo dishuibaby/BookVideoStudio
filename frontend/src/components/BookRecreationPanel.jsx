@@ -1,31 +1,94 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { api, pollTask } from '../api';
 import { copyWorkbenchText } from './UiKit';
 
-const BRIEF_FIELDS = [
-  ['author', '作者', 80], ['edition', '商品版本', 120], ['audience', '受众', 120],
-  ['target', '目标篇幅或时长', 120], ['purchase_entry', '实际购买入口', 500],
-];
-const BRIEF_NOTES = [
-  ['selling_points', '已核实的卖点', 1200], ['evidence', '出处或商品页依据', 1500],
-];
-const WAIT_OPTIONS = { timeoutMs: 55 * 60 * 1000 };
-const STEPS = ['检查原稿', '拆解原稿', '设计提纲', '生成候选', '复查成稿', '改编文案'];
-const ANALYSIS_FIELDS = [
-  ['audience', '目标受众与场景'], ['hook', '核心悬念机制'], ['beats', '段落功能链'],
-  ['facts', '可保留的内容'], ['risks', '不可照搬与待核实'], ['product_gap', '商品承接与缺口'],
+const BRIEF_EXTRA_FIELDS = [
+  ['author', '作者', 80],
+  ['edition', '商品版本', 120],
+  ['audience', '受众', 120],
+  ['target', '目标篇幅或时长', 120],
 ];
 
+const TRACK_OPTIONS = [
+  { value: 'auto', label: '自动识别' },
+  { value: 'biography_history', label: '人物传记·历史' },
+  { value: 'health_wellness', label: '健康养生' },
+  { value: 'family_culture', label: '家庭关系·国学' },
+  { value: 'parenting_growth', label: '育儿·成长' },
+];
+
+const SIMPLE_PROGRESS_STEPS = ['检查原稿', '拆解提纲', '改写正文', '复查优化'];
+const EXPERT_STEPS = ['检查原稿', '拆解原稿', '设计提纲', '生成候选', '复查成稿', '改编文案'];
+const ANALYSIS_FIELDS = [
+  ['audience', '目标受众与场景'],
+  ['hook', '核心悬念机制'],
+  ['beats', '段落功能链'],
+  ['facts', '可保留的内容'],
+  ['risks', '不可照搬与待核实'],
+  ['product_gap', '商品承接与缺口'],
+];
+
+const QUICK_TUNES = [
+  { key: 'more_spoken', label: '再口语一点' },
+  { key: 'shorter_20', label: '精简 20%' },
+  { key: 'delay_product', label: '卖书往后挪' },
+];
+
+const WAIT_OPTIONS = { timeoutMs: 55 * 60 * 1000 };
+
+function countChars(text) {
+  return (String(text || '').match(/[\p{L}\p{N}]/gu) || []).length;
+}
+
+function splitShots(text) {
+  return String(text || '')
+    .split(/\r?\n\s*\r?\n|\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+}
+
+function computeMechanicalMetrics(text, longParagraphs = []) {
+  const chars = countChars(text);
+  const shots = splitShots(text);
+  const sentences = String(text || '')
+    .split(/[。！？!?…\n]+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const avgSentence = sentences.length ? Math.round(chars / sentences.length) : 0;
+  const estSeconds = Math.max(1, Math.round((chars / 280) * 60));
+  return {
+    chars,
+    shotCount: shots.length,
+    avgSentence,
+    estSeconds,
+    longCount: Array.isArray(longParagraphs) ? longParagraphs.length : shots.filter((s) => countChars(s) > 100).length,
+  };
+}
+
+function mapSimpleStepIndex(phase, percent) {
+  if (phase === 'source_review') return 0;
+  if (phase === 'analyze' || phase === 'outline') return 1;
+  if (phase === 'write_draft') return 2;
+  if (phase === 'draft_review') return 3;
+  const p = Number(percent || 0);
+  if (p >= 75) return 3;
+  if (p >= 45) return 2;
+  if (p >= 20) return 1;
+  return 0;
+}
+
 function ReviewDetails({ review }) {
+  if (!review) return null;
   return (
-    <div className="space-y-2">
-      <p>{review.summary}</p>
+    <div className="space-y-2 text-sm">
+      {review.summary && <p className="text-slate-800">{review.summary}</p>}
       {Boolean(review.findings?.length) && (
         <ul className="divide-y divide-slate-200 px-1">
           {review.findings.map(({ quote, risk, action }, index) => (
             <li key={index} className="py-2 leading-relaxed">
               {quote && <div className="font-semibold text-slate-800">「{quote}」</div>}
-              <div>{risk}</div><div className="text-slate-600">{action}</div>
+              <div>{risk}</div>
+              {action && <div className="text-slate-600">{action}</div>}
             </li>
           ))}
         </ul>
@@ -39,117 +102,227 @@ function ReviewDetails({ review }) {
   );
 }
 
+function ShotTextBox({ text, largeText, onToggleLarge, speaking, onToggleSpeak, extraRight }) {
+  const shots = useMemo(() => splitShots(text), [text]);
+  return (
+    <div className="rounded-xl border border-slate-200 bg-white">
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 bg-slate-50 px-3 py-2">
+        <span className="text-xs font-semibold text-slate-700">正文分镜预览（共 {shots.length} 镜）</span>
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={onToggleLarge}
+            aria-pressed={largeText}
+            className={`min-h-[36px] rounded-lg border px-2.5 py-1 text-xs font-medium transition ${
+              largeText
+                ? 'border-indigo-500 bg-indigo-50 text-indigo-800'
+                : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-50'
+            }`}
+          >
+            大字模式
+          </button>
+          <button
+            type="button"
+            onClick={onToggleSpeak}
+            className={`min-h-[36px] rounded-lg border px-2.5 py-1 text-xs font-medium transition ${
+              speaking
+                ? 'border-emerald-500 bg-emerald-50 text-emerald-800'
+                : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-50'
+            }`}
+          >
+            {speaking ? '停止试听' : '试听前 15 秒'}
+          </button>
+          {extraRight}
+        </div>
+      </div>
+      <div
+        tabIndex={0}
+        aria-label="改编文案全文"
+        className={`h-[52vh] max-h-[540px] min-h-[280px] overflow-y-auto p-4 space-y-3 ${
+          largeText ? 'text-xl leading-loose' : 'text-base leading-relaxed'
+        }`}
+      >
+        {shots.length ? shots.map((line, index) => (
+          <div key={index} className="rounded-lg bg-slate-50/80 p-3">
+            <span className="mr-2 inline-block rounded bg-indigo-100 px-2 py-0.5 text-xs font-semibold text-indigo-800">
+              第 {index + 1} 镜
+            </span>
+            <span className="whitespace-pre-wrap break-words text-slate-900">{line}</span>
+          </div>
+        )) : (
+          <p className="text-slate-500">暂无正文内容</p>
+        )}
+      </div>
+    </div>
+  );
+}
+
 export default function BookRecreationPanel({
-  project, updateProject, llmModels, saveProject, refreshProject, notify, disabled, onAdopted, onOpenVersions, onReturnDraft,
-  displayedVersion, onShowCandidate,
+  project,
+  updateProject,
+  llmModels = [],
+  saveProject,
+  refreshProject,
+  notify,
+  disabled = false,
+  onAdopted,
+  onOpenVersions,
+  onReturnDraft,
+  displayedVersion,
+  onShowCandidate,
+  editingVersion = false,
+  versionDraft = null,
+  onVersionDraftChange,
+  onStartEditVersion,
+  onCancelEditVersion,
+  onSaveEditVersion,
+  savingVersion = false,
+  onCoverSelectionChange,
+  latestReport = null,
+  serverProgress = null,
 }) {
+  const [expertMode, setExpertMode] = useState(false);
   const [mode, setMode] = useState('recreate');
-  const [sourceMode, setSourceMode] = useState(() => project.source_text?.trim() || !project.draft_text?.trim() ? 'original' : 'working');
+  const [sourceMode, setSourceMode] = useState(() => (project.source_text?.trim() || !project.draft_text?.trim() ? 'original' : 'working'));
   const [brief, setBrief] = useState(() => project.book_recreation_brief || {});
-  const [taskId, setTaskId] = useState('');
-  const [outcome, setOutcome] = useState(null);
+  const [taskId, setTaskId] = useState(() => latestReport?.task_id || project.latest_report?.task_id || project.rewrite_report?.task_id || '');
+  const [outcome, setOutcome] = useState(() => latestReport || project.latest_report || project.book_recreation_report || null);
   const [hookIndex, setHookIndex] = useState(0);
+  const [coverIndex, setCoverIndex] = useState(0);
   const [stage, setStage] = useState('');
+  const [taskProgress, setTaskProgress] = useState({ phase: '', percent: 0 });
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
-  const [applied, setApplied] = useState(false);
+  const [applied, setApplied] = useState(() => Boolean(project.rewrite_report?.mode === 'book_recreation' && project.rewrite_report?.task_id));
+  const [configStale, setConfigStale] = useState(false);
   const [editor, setEditor] = useState(null);
   const [candidateView, setView] = useState(0);
+  const [largeText, setLargeText] = useState(false);
+  const [speaking, setSpeaking] = useState(false);
+  const [customTune, setCustomTune] = useState('');
   const view = displayedVersion ? 5 : candidateView;
   const controller = useRef(null);
   const heading = useRef(null);
-  const recentTaskKey = `book-recreation:${project.id}`;
-  const completedTaskKey = recentTaskKey + ':completed';
 
   function receive(record) {
-    const report = record?.result?.book_recreation;
+    const report = record?.result?.book_recreation || record;
     setOutcome(report || null);
     if (report) {
-      setMode(report.mode);
-      setSourceMode(report.source_mode || 'original');
-      setTaskId(record.id);
-      sessionStorage.setItem(completedTaskKey, record.id);
+      if (report.mode) setMode(report.mode);
+      if (report.source_mode) setSourceMode(report.source_mode);
+      if (record?.id) setTaskId(record.id);
+      setConfigStale(false);
     }
-    const alreadyApplied = project.rewrite_report?.task_id === record?.id;
-    setHookIndex(alreadyApplied ? project.rewrite_report.hook_index : 0);
+    const alreadyApplied = Boolean(record?.id && project.rewrite_report?.task_id === record.id);
+    setHookIndex(alreadyApplied ? (project.rewrite_report.hook_index || 0) : 0);
+    setCoverIndex(0);
     setApplied(alreadyApplied);
     return report;
   }
 
   useEffect(() => {
-    const appliedTask = project.rewrite_report?.mode === 'book_recreation' ? project.rewrite_report.task_id : '';
-    const recent = sessionStorage.getItem(recentTaskKey) || sessionStorage.getItem(completedTaskKey) || appliedTask;
-    if (recent) {
-      const abort = new AbortController();
-      controller.current = abort;
-      setTaskId(recent);
-      setBusy(true);
-      pollTask(recent, (record) => setStage(record.message || ''), { ...WAIT_OPTIONS, signal: abort.signal })
-        .then(async (record) => {
-          if (appliedTask && record.id !== appliedTask) {
-            const adopted = await api.get('/api/tasks/' + appliedTask, { signal: abort.signal }).catch(() => null);
-            if (adopted?.status === 'succeeded' && Date.parse(adopted.created) > Date.parse(record.created)) {
-              record = adopted;
-              sessionStorage.setItem(recentTaskKey, adopted.id);
-            }
-          }
-          if (abort.signal.aborted) return;
-          const report = receive(record);
-          if (report?.mode === 'recreate') {
-            setView(report.draft_review && !report.draft_review.blocked ? 5
-              : report.draft ? 4 : report.outline ? 2 : report.analysis ? 1 : 0);
-          }
-        })
-        .catch(async (err) => {
-          if (abort.signal.aborted) return;
-          setError(err.message);
-          const lastCompleted = sessionStorage.getItem(completedTaskKey);
-          if (!lastCompleted || lastCompleted === recent) return;
-          try {
-            const completed = await api.get('/api/tasks/' + lastCompleted, { signal: abort.signal });
-            if (!abort.signal.aborted) receive(completed);
-          } catch {
-            // The last completed task may have expired.
-          }
-        })
-        .finally(() => { if (!abort.signal.aborted) setBusy(false); });
-    }
-    return () => controller.current?.abort();
-  }, [recentTaskKey]);
-
-  function changeConfig(setter, value) {
-    setter(value);
-    setOutcome(null);
-    setTaskId('');
-    setApplied(false);
+    setBrief(project.book_recreation_brief || {});
+    setSourceMode(project.source_text?.trim() || !project.draft_text?.trim() ? 'original' : 'working');
+    setConfigStale(false);
     setEditor(null);
     setError('');
     setStage('');
-    sessionStorage.removeItem(recentTaskKey);
-    sessionStorage.removeItem(completedTaskKey);
+
+    const serverReport = latestReport || project.latest_report || project.book_recreation_report || null;
+    if (serverReport) {
+      setOutcome(serverReport);
+      if (serverReport.mode) setMode(serverReport.mode);
+      if (serverReport.source_mode) setSourceMode(serverReport.source_mode);
+      setTaskId(serverReport.task_id || project.rewrite_report?.task_id || '');
+    } else {
+      setOutcome(null);
+      setTaskId(project.rewrite_report?.task_id || '');
+    }
+
+    const activeProgress = serverProgress || project.progress;
+    const activeTask = activeProgress?.active ? activeProgress.task_id : (activeProgress?.overall_status === 'running' ? activeProgress.task_id : project.active_task_id);
+    const appliedTask = !serverReport && project.rewrite_report?.mode === 'book_recreation' ? project.rewrite_report.task_id : '';
+    const targetTask = activeTask || appliedTask;
+
+    if (!targetTask) return undefined;
+
+    const abort = new AbortController();
+    controller.current?.abort();
+    controller.current = abort;
+    setTaskId(targetTask);
+    setBusy(Boolean(activeTask));
+    pollTask(
+      targetTask,
+      (record) => {
+        setStage(record.message || '');
+        setTaskProgress({ phase: record.phase || '', percent: Number(record.percent || 0) });
+      },
+      { ...WAIT_OPTIONS, signal: abort.signal },
+    )
+      .then((record) => {
+        if (abort.signal.aborted || !record) return;
+        const report = receive(record);
+        if (report?.mode === 'recreate') {
+          setView(report.draft_review && !report.draft_review.blocked ? 5
+            : report.draft ? 4 : report.outline ? 2 : report.analysis ? 1 : 0);
+        }
+      })
+      .catch((err) => {
+        if (!abort.signal.aborted && activeTask) setError(err.message);
+      })
+      .finally(() => {
+        if (!abort.signal.aborted) setBusy(false);
+      });
+
+    return () => abort.abort();
+  }, [project.id]);
+
+  useEffect(() => () => {
+    controller.current?.abort();
+    if (typeof window !== 'undefined' && window.speechSynthesis) {
+      window.speechSynthesis.cancel();
+    }
+  }, []);
+
+  const { draft, draft_review: draftReview, source_review: sourceReview, outline, analysis } = outcome || {};
+  const reviewed = Boolean(draftReview && !draftReview.blocked);
+
+  useEffect(() => {
+    if (!draft) return;
+    const selectedMain = draft.titles?.[coverIndex] || '';
+    const selectedSub = draft.cover_subtitles?.[coverIndex] || '';
+    onCoverSelectionChange?.({ cover_main_title: selectedMain, cover_sub_title: selectedSub });
+  }, [coverIndex, draft, onCoverSelectionChange]);
+
+  function markFieldChanged() {
+    setError('');
+    if (outcome) setConfigStale(true);
   }
 
   function editProject(patch) {
-    changeConfig(updateProject, patch);
+    updateProject(patch);
+    markFieldChanged();
+  }
+
+  function updateBrief(patch) {
+    setBrief((prev) => ({ ...prev, ...patch }));
+    markFieldChanged();
   }
 
   function goTo(index) {
     if (displayedVersion) {
       if (index === 5) return;
-      onShowCandidate();
-      if (mode === 'check' && index !== 0) {
-        changeConfig(setMode, 'recreate');
-        index = 0;
-      }
+      onShowCandidate?.();
     }
     setView(index);
     if (index !== view) requestAnimationFrame(() => heading.current?.focus());
   }
 
-  async function run(step, regenerate = false, editedDraft = null) {
+  async function run(step, regenerate = false, editedDraft = null, quickTune = '') {
     setBusy(true);
     setError('');
     setStage('正在保存资料…');
+    setTaskProgress({ phase: 'source_review', percent: 8 });
     const abort = new AbortController();
     controller.current?.abort();
     controller.current = abort;
@@ -158,23 +331,38 @@ export default function BookRecreationPanel({
       if (!saved) throw new Error('请先保存项目');
       if (abort.signal.aborted) return;
       const submission = await api.post(`/api/projects/${saved.id}/copy/recreate`, {
-        mode, source_mode: sourceMode, stage: step, regenerate, previous_task_id: taskId,
+        mode,
+        source_mode: sourceMode,
+        stage: step,
+        track: brief.track || 'auto',
+        regenerate,
+        previous_task_id: taskId,
+        ...(quickTune ? { quick_tune: quickTune } : {}),
         ...(editedDraft && { edited_draft: editedDraft }),
       });
-      sessionStorage.setItem(recentTaskKey, submission.task_id);
-      const completed = await pollTask(submission.task_id, (record) => setStage(record.message || ''), {
-        ...WAIT_OPTIONS, signal: abort.signal,
-      });
+      setTaskId(submission.task_id);
+      const completed = await pollTask(
+        submission.task_id,
+        (record) => {
+          setStage(record.message || '');
+          setTaskProgress({ phase: record.phase || '', percent: Number(record.percent || 0) });
+        },
+        { ...WAIT_OPTIONS, signal: abort.signal },
+      );
       const report = receive(completed);
       if (step === 'draft_review') {
         setHookIndex(hookIndex);
         if (editedDraft) {
           setEditor(null);
-          goTo(report.draft_review.blocked ? 4 : 5);
+          goTo(report?.draft_review?.blocked ? 4 : 5);
         }
       } else {
         setEditor(null);
+        if (step === 'auto' && report?.mode === 'recreate') {
+          setView(report.draft_review && !report.draft_review.blocked ? 5 : report.draft ? 4 : 0);
+        }
       }
+      if (quickTune) setCustomTune('');
     } catch (err) {
       if (!abort.signal.aborted) setError(err.message || '图书二创失败');
     } finally {
@@ -198,14 +386,18 @@ export default function BookRecreationPanel({
       let draftProject = saved;
       if (!sameSelection || saved.working_text !== candidateText) {
         const result = await api.post(`/api/projects/${saved.id}/copy/apply`, {
-          task_id: taskId, hook_index: hookIndex, updated: saved.updated,
+          task_id: taskId,
+          hook_index: hookIndex,
+          cover_main_title: draft?.titles?.[coverIndex] || '',
+          cover_sub_title: draft?.cover_subtitles?.[coverIndex] || '',
+          updated: saved.updated,
         });
         draftProject = result.project;
-        await refreshProject();
+        await refreshProject?.();
         setApplied(true);
-        onAdopted();
+        onAdopted?.();
       }
-      if (returnToProject) {
+      if (returnToProject && onReturnDraft) {
         await onReturnDraft(draftProject);
       } else {
         notify?.('已采用到工作稿', 'success');
@@ -217,28 +409,92 @@ export default function BookRecreationPanel({
     }
   }
 
-  const { draft, draft_review: draftReview, source_review: sourceReview, outline, analysis } = outcome || {};
-  const reviewed = Boolean(draftReview && !draftReview.blocked);
-  const completed = [sourceReview, analysis, outline, draft, reviewed, applied];
+  function toggleSpeak(text) {
+    if (typeof window === 'undefined' || !window.speechSynthesis || typeof window.SpeechSynthesisUtterance === 'undefined') {
+      notify?.('当前浏览器不支持语音试听，可直接复制正文预览', 'info');
+      return;
+    }
+    if (speaking) {
+      window.speechSynthesis.cancel();
+      setSpeaking(false);
+      return;
+    }
+    const sample = String(text || '').trim().slice(0, 95);
+    if (!sample) {
+      notify?.('暂无可试听的正文', 'info');
+      return;
+    }
+    window.speechSynthesis.cancel();
+    const utterance = new window.SpeechSynthesisUtterance(sample);
+    utterance.lang = 'zh-CN';
+    utterance.rate = 1.05;
+    utterance.onend = () => setSpeaking(false);
+    utterance.onerror = () => setSpeaking(false);
+    setSpeaking(true);
+    window.speechSynthesis.speak(utterance);
+  }
+
+  const serverSteps = (serverProgress || project.progress)?.steps || {};
+  const completed = [
+    Boolean(sourceReview || serverSteps['1'] === 'done'),
+    Boolean(analysis || serverSteps['2'] === 'done'),
+    Boolean(outline || serverSteps['3'] === 'done'),
+    Boolean(draft || serverSteps['4'] === 'done'),
+    Boolean(reviewed || serverSteps['5'] === 'done'),
+    Boolean(applied || serverSteps['6'] === 'done'),
+  ];
   const nextRequired = !sourceReview ? 0 : !outline && !draft ? 2 : !draft ? 3 : 4;
-  const prerequisite = (view === 5 && !displayedVersion && !reviewed && !editor) || (view === 4 && !draft) || (view === 3 && !outline && !draft)
-    ? nextRequired : view === 2 && !sourceReview ? 0 : null;
+  const prerequisite = expertMode && ((view === 5 && !displayedVersion && !reviewed && !editor)
+    || (view === 4 && !draft) || (view === 3 && !outline && !draft))
+    ? nextRequired
+    : (expertMode && view === 2 && !sourceReview ? 0 : null);
+
   const source = sourceMode === 'original' ? project.source_text : project.draft_text;
-  const candidateText = draft ? [draft.hooks[hookIndex], ...draft.paragraphs].join('\n\n') : '';
-  const length = (candidateText.match(/[\p{L}\p{N}]/gu) || []).length;
+  const candidateText = draft ? [draft.hooks?.[hookIndex], ...(draft.paragraphs || [])].filter(Boolean).join('\n\n') : '';
+  const length = countChars(candidateText);
   const referenceText = outcome?.reference_text ?? source;
-  const sourceLength = (referenceText?.match(/[\p{L}\p{N}]/gu) || []).length;
+  const sourceLength = countChars(referenceText);
   const adoptedSelection = applied && project.rewrite_report?.hook_index === hookIndex;
   const off = disabled || busy;
 
+  const corrections = outcome?.corrections || sourceReview?.corrections || [];
+  const conflicts = outcome?.conflicts || sourceReview?.conflicts || [];
+
+  const activeTextForMetrics = displayedVersion
+    ? (editingVersion ? versionDraft?.working_text : displayedVersion.detail?.working_text)
+    : candidateText;
+  const metrics = useMemo(() => {
+    const local = computeMechanicalMetrics(activeTextForMetrics, outcome?.long_paragraphs);
+    const srv = outcome?.metrics;
+    if (!srv || displayedVersion) return local;
+    return {
+      ...local,
+      chars: srv.effective_characters?.draft ?? local.chars,
+      estSeconds: srv.estimated_ai_voice_seconds ?? local.estSeconds,
+      longCount: srv.voice_and_rhythm_hints?.long_paragraphs?.length ?? local.longCount,
+      aiCliches: srv.voice_and_rhythm_hints?.ai_cliche_hits || [],
+      polyphones: srv.voice_and_rhythm_hints?.polyphone_hits || [],
+    };
+  }, [outcome?.metrics, outcome?.long_paragraphs, activeTextForMetrics, displayedVersion]);
+
+  const trafficLight = useMemo(() => {
+    if (draftReview?.blocked || outcome?.compliance?.level === 'red') {
+      return { level: 'red', label: '有风险待改', tone: 'border-rose-200 bg-rose-50 text-rose-900', dot: 'bg-rose-500' };
+    }
+    if (draftReview?.findings?.length || draftReview?.questions?.length || metrics.longCount > 0 || outcome?.compliance?.level === 'yellow') {
+      return { level: 'yellow', label: '有提醒可微调', tone: 'border-amber-200 bg-amber-50 text-amber-900', dot: 'bg-amber-500' };
+    }
+    return { level: 'green', label: '合规通过', tone: 'border-emerald-200 bg-emerald-50 text-emerald-900', dot: 'bg-emerald-500' };
+  }, [draftReview, outcome?.compliance, metrics.longCount]);
+
   function editCandidate() {
-    setEditor({ ...draft, body: draft.paragraphs.join('\n\n') });
+    setEditor({ ...draft, body: (draft.paragraphs || []).join('\n\n') });
     setError('');
     goTo(5);
   }
 
   function changeCandidateItem(key, index, value) {
-    setEditor((current) => ({ ...current, [key]: current[key].map((text, i) => i === index ? value : text) }));
+    setEditor((current) => ({ ...current, [key]: current[key].map((text, i) => (i === index ? value : text)) }));
   }
 
   function reviewEdits(event) {
@@ -247,20 +503,305 @@ export default function BookRecreationPanel({
     run('draft_review', false, { ...fields, paragraphs: body.split(/\r?\n/).map((text) => text.trim()).filter(Boolean) });
   }
 
+  const renderResultWorkspace = () => (
+    <div className="space-y-5">
+      {/* 3-choice Hook cards */}
+      {Boolean(draft?.hooks?.length) && (
+        <fieldset className="space-y-2 rounded-xl border border-slate-200 p-4" disabled={off}>
+          <legend className="px-1 text-sm font-semibold text-slate-900">选一个开头（3 选 1）</legend>
+          <div className="grid gap-2.5 md:grid-cols-3">
+            {draft.hooks.map((hook, index) => {
+              const active = hookIndex === index;
+              const hookLabel = draft.hook_labels?.[index] || `开头 ${index + 1}`;
+              return (
+                <label
+                  key={index}
+                  className={`flex min-h-[44px] cursor-pointer flex-col justify-between gap-2 rounded-xl border p-3 transition ${
+                    active
+                      ? 'border-indigo-500 bg-indigo-50/70 shadow-sm'
+                      : 'border-slate-200 bg-white hover:border-slate-300'
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="rounded bg-indigo-100 px-2 py-0.5 text-xs font-semibold text-indigo-800">
+                      {hookLabel}
+                    </span>
+                    <input
+                      type="radio"
+                      name="book-recreation-hook"
+                      checked={active}
+                      onChange={() => setHookIndex(index)}
+                      className="h-4 w-4 accent-indigo-600"
+                    />
+                  </div>
+                  <p className="text-sm leading-relaxed text-slate-800">{hook}</p>
+                </label>
+              );
+            })}
+          </div>
+        </fieldset>
+      )}
+
+      {/* Fixed-height body text with shot labels, large text toggle, TTS */}
+      <ShotTextBox
+        text={candidateText}
+        largeText={largeText}
+        onToggleLarge={() => setLargeText((v) => !v)}
+        speaking={speaking}
+        onToggleSpeak={() => toggleSpeak(candidateText)}
+      />
+
+      {/* Quick-tune capsules + custom 1-line tune */}
+      {mode === 'recreate' && (
+        <div className="rounded-xl border border-slate-200 bg-slate-50/80 p-3 space-y-2.5">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="text-xs font-semibold text-slate-700">一键微调：</span>
+            {QUICK_TUNES.map((item) => (
+              <button
+                key={item.key}
+                type="button"
+                disabled={off}
+                onClick={() => run('auto', true, null, item.key)}
+                className="min-h-[38px] rounded-full border border-slate-300 bg-white px-3.5 py-1 text-xs font-medium text-slate-700 hover:border-indigo-400 hover:bg-indigo-50 hover:text-indigo-800 disabled:opacity-50"
+              >
+                {item.label}
+              </button>
+            ))}
+          </div>
+          <form
+            className="flex flex-wrap gap-2"
+            onSubmit={(e) => {
+              e.preventDefault();
+              if (!customTune.trim() || off) return;
+              run('auto', true, null, customTune.trim());
+            }}
+          >
+            <input
+              type="text"
+              className="wb-input min-h-[44px] flex-1 min-w-[200px] text-sm"
+              placeholder="输入一句微调要求，例如：结尾再温柔一点、去掉专业术语"
+              value={customTune}
+              maxLength={120}
+              disabled={off}
+              onChange={(e) => setCustomTune(e.target.value)}
+            />
+            <button type="submit" disabled={off || !customTune.trim()} className="wb-btn-secondary min-h-[44px] px-4 text-sm">
+              按要求微调
+            </button>
+          </form>
+        </div>
+      )}
+
+      {/* Cover Title + Subtitle radio cards + Visual cover preview */}
+      {Boolean(draft?.titles?.length) && (
+        <section aria-label="封面大字与小字" className="rounded-xl border border-slate-200 p-4 space-y-3">
+          <div className="flex items-center justify-between">
+            <h4 className="text-sm font-semibold text-slate-900">封面标题（选 1 组带入做视频）</h4>
+            <button
+              type="button"
+              className="wb-btn-secondary py-1 text-xs"
+              onClick={() => copyWorkbenchText(
+                [draft.titles[coverIndex], draft.cover_subtitles?.[coverIndex]].filter(Boolean).join('\n'),
+                notify,
+              )}
+            >
+              复制选中标题
+            </button>
+          </div>
+          <div className="grid gap-3 md:grid-cols-[200px_1fr]">
+            <div className="flex min-h-[160px] flex-col items-center justify-center rounded-xl bg-gradient-to-br from-slate-800 via-slate-900 to-indigo-950 p-4 text-center text-white shadow-inner">
+              <span className="mb-2 rounded-full bg-white/15 px-2 py-0.5 text-[11px] text-indigo-100">封面效果预览</span>
+              <p className="text-base font-bold leading-snug">{draft.titles[coverIndex]}</p>
+              {draft.cover_subtitles?.[coverIndex] && (
+                <p className="mt-1.5 text-xs text-amber-200">{draft.cover_subtitles[coverIndex]}</p>
+              )}
+            </div>
+            <div className="space-y-2">
+              {draft.titles.map((title, index) => {
+                const subtitle = draft.cover_subtitles?.[index] || '';
+                const active = coverIndex === index;
+                return (
+                  <label
+                    key={index}
+                    className={`flex min-h-[44px] cursor-pointer items-center justify-between gap-3 rounded-xl border px-3 py-2.5 transition ${
+                      active ? 'border-indigo-500 bg-indigo-50/70' : 'border-slate-200 hover:border-slate-300'
+                    }`}
+                  >
+                    <div className="flex items-center gap-3 min-w-0">
+                      <input
+                        type="radio"
+                        name="book-recreation-cover"
+                        checked={active}
+                        onChange={() => setCoverIndex(index)}
+                        className="h-4 w-4 shrink-0 accent-indigo-600"
+                      />
+                      <div className="min-w-0 break-words">
+                        <p className="text-sm font-bold text-slate-900">{title}</p>
+                        {subtitle && <p className="text-xs text-slate-600">{subtitle}</p>}
+                      </div>
+                    </div>
+                  </label>
+                );
+              })}
+            </div>
+          </div>
+        </section>
+      )}
+
+      {/* Traffic-light Compliance & Mechanical Metrics */}
+      <div className={`rounded-xl border p-4 space-y-2 ${trafficLight.tone}`}>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2 font-semibold">
+            <span className={`inline-block h-2.5 w-2.5 rounded-full ${trafficLight.dot}`} />
+            <span>合规与节奏体检 · {trafficLight.label}</span>
+          </div>
+          <div className="flex flex-wrap gap-3 text-xs">
+            <span>成稿 {metrics.chars} 字</span>
+            <span>约 {metrics.estSeconds} 秒口播</span>
+            <span>平均句长 {metrics.avgSentence} 字</span>
+            <span>{metrics.shotCount} 镜</span>
+            {metrics.longCount > 0 && <span className="font-semibold text-amber-800">{metrics.longCount} 段偏长(&gt;100字)</span>}
+          </div>
+        </div>
+        {draftReview && <ReviewDetails review={draftReview} />}
+        {Boolean(draft?.voice_notes?.length) && (
+          <p className="text-xs">配音易错读：{draft.voice_notes.join('、')}</p>
+        )}
+      </div>
+
+      {/* Dual-module Product Bridge */}
+      {outcome && !outcome.product_complete && (
+        <div className="rounded-xl border border-amber-200 bg-amber-50/70 p-4 space-y-3">
+          <div className="space-y-1">
+            <h4 className="text-sm font-semibold text-amber-950">当前已保留纯内容收尾（书名/卖点/购买入口未填全）</h4>
+            {outcome.product_placeholder && (
+              <p className="rounded-lg bg-white/80 px-3 py-2 text-xs text-slate-700">
+                建议承接模板：{outcome.product_placeholder}
+              </p>
+            )}
+          </div>
+          <div className="grid gap-2 sm:grid-cols-3">
+            <input
+              className="wb-input min-h-[44px] text-sm"
+              placeholder="书名"
+              value={project.book_name || ''}
+              onChange={(e) => editProject({ book_name: e.target.value })}
+            />
+            <input
+              className="wb-input min-h-[44px] text-sm"
+              placeholder="核心卖点"
+              value={brief.selling_points || ''}
+              onChange={(e) => updateBrief({ selling_points: e.target.value })}
+            />
+            <input
+              className="wb-input min-h-[44px] text-sm"
+              placeholder="购买入口（如：左下角小黄车）"
+              value={brief.purchase_entry || ''}
+              onChange={(e) => updateBrief({ purchase_entry: e.target.value })}
+            />
+          </div>
+          <div className="flex justify-end">
+            <button
+              type="button"
+              disabled={off}
+              onClick={() => run('auto', true)}
+              className="wb-btn-secondary min-h-[44px] text-sm"
+            >
+              保存资料并补齐带货收尾
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Action Footer */}
+      <div className="flex flex-wrap items-center gap-2 pt-1">
+        <span className="mr-auto text-xs text-slate-600">
+          原稿 {sourceLength} 字 · 成稿 {length} 字
+          {sourceLength > 0 && length !== sourceLength && `（${length > sourceLength ? '+' : '−'}${Math.round(Math.abs(length - sourceLength) * 100 / sourceLength)}%）`}
+        </span>
+        <button type="button" className="wb-btn-secondary min-h-[44px]" disabled={off} onClick={editCandidate}>
+          修改候选
+        </button>
+        <button type="button" className="wb-btn-secondary min-h-[44px]" onClick={() => copyWorkbenchText(candidateText, notify)}>
+          复制正文
+        </button>
+        {adoptedSelection ? (
+          <button type="button" className="wb-btn-secondary min-h-[44px]" disabled={off} onClick={onOpenVersions}>
+            查看稿件版本
+          </button>
+        ) : (
+          <button
+            type="button"
+            className={onReturnDraft ? 'wb-btn-secondary min-h-[44px]' : 'wb-btn-primary min-h-[44px]'}
+            disabled={off}
+            onClick={() => adopt(false)}
+          >
+            {applied && !project.rewrite_report?.adopted_signature ? '复查所选开头' : '采用到工作稿'}
+          </button>
+        )}
+        {onReturnDraft && (
+          <button type="button" className="wb-btn-primary min-h-[44px]" disabled={off} onClick={() => adopt(true)}>
+            带回项目
+          </button>
+        )}
+      </div>
+    </div>
+  );
+
   return (
-    <section className="wb-card overflow-hidden text-sm text-slate-700" aria-label="图书二创向导">
-      {(mode === 'recreate' || displayedVersion) && (
-        <nav className="border-b border-slate-200 bg-slate-50 p-3 sm:p-4" aria-label="图书二创步骤">
+    <section className="wb-card overflow-hidden text-sm text-slate-700" aria-label="图书二创工作区">
+      {/* Top Mode Bar */}
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 bg-slate-50 px-4 py-3">
+        <div className="flex items-center gap-2">
+          <h3 ref={heading} tabIndex={-1} className="text-base font-bold text-slate-900">
+            {displayedVersion
+              ? `版本详情 · V${displayedVersion.summary.number} ${displayedVersion.summary.name}`
+              : expertMode
+                ? `专家分步模式 · ${mode === 'check' ? '合规检查' : EXPERT_STEPS[view]}`
+                : '小白 3 步一键二创'}
+          </h3>
+        </div>
+        {!displayedVersion && (
+          <button
+            type="button"
+            aria-pressed={expertMode}
+            onClick={() => setExpertMode((v) => !v)}
+            className={`min-h-[40px] rounded-lg border px-3 py-1.5 text-xs font-semibold transition ${
+              expertMode
+                ? 'border-indigo-500 bg-indigo-50 text-indigo-800'
+                : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-100'
+            }`}
+          >
+            {expertMode ? '切回小白 3 步模式' : '专家分步模式'}
+          </button>
+        )}
+      </div>
+
+      {/* Expert 6-Step Nav */}
+      {expertMode && (mode === 'recreate' || displayedVersion) && (
+        <nav className="border-b border-slate-200 bg-slate-50/60 p-3 sm:p-4" aria-label="图书二创步骤">
           <ol className="flex flex-wrap gap-2 xl:grid xl:grid-cols-6">
-            {STEPS.map((step, index) => (
+            {EXPERT_STEPS.map((step, index) => (
               <li key={step} className="min-w-0">
-                <button type="button" aria-current={index === view ? 'step' : undefined}
+                <button
+                  type="button"
+                  aria-current={index === view ? 'step' : undefined}
                   onClick={() => goTo(index)}
-                  className={'flex min-h-11 w-full items-center gap-2 rounded-lg border px-3 py-2 text-left font-semibold focus-visible:outline focus-visible:outline-2 focus-visible:outline-indigo-600 ' +
-                    (index === view ? 'border-indigo-200 bg-indigo-50 text-indigo-900'
-                      : 'border-transparent text-slate-700 hover:border-slate-200 hover:bg-white')}>
-                  <span className={'flex h-6 w-6 shrink-0 items-center justify-center rounded-full text-xs ' +
-                    (index === view ? 'bg-indigo-700 text-white' : completed[index] ? 'bg-emerald-100 text-emerald-800' : 'bg-slate-200 text-slate-700')}>
+                  className={`flex min-h-[44px] w-full items-center gap-2 rounded-lg border px-3 py-2 text-left font-semibold focus-visible:outline focus-visible:outline-2 focus-visible:outline-indigo-600 ${
+                    index === view
+                      ? 'border-indigo-200 bg-indigo-50 text-indigo-900'
+                      : 'border-transparent text-slate-700 hover:border-slate-200 hover:bg-white'
+                  }`}
+                >
+                  <span
+                    className={`flex h-6 w-6 shrink-0 items-center justify-center rounded-full text-xs ${
+                      index === view
+                        ? 'bg-indigo-700 text-white'
+                        : completed[index]
+                          ? 'bg-emerald-100 text-emerald-800'
+                          : 'bg-slate-200 text-slate-700'
+                    }`}
+                  >
                     {completed[index] ? '✓' : index + 1}
                   </span>
                   <span>{step}{completed[index] && <span className="sr-only">，已完成</span>}</span>
@@ -271,281 +812,805 @@ export default function BookRecreationPanel({
         </nav>
       )}
 
-      <div className="mx-auto min-h-72 w-full max-w-4xl space-y-5 p-4 sm:p-7">
-        <h3 ref={heading} tabIndex={-1} className="text-xl font-semibold text-slate-900">
-          {mode === 'check' && !displayedVersion ? '合规检查' : STEPS[view]}
-        </h3>
-        {!displayedVersion && error && <p role="alert" className="rounded-lg bg-red-50 px-3 py-2 text-red-800">{error}</p>}
-        {!displayedVersion && busy && <p role="status" className="rounded-lg bg-indigo-50 px-3 py-2 text-indigo-900">{stage || '正在读取上次进度…'}</p>}
-
-        {displayedVersion && <>
-          <p className="text-sm text-slate-600">
-            已保存版本 · V{displayedVersion.summary.number} {displayedVersion.summary.name}
-            {displayedVersion.detail && ` · ${(displayedVersion.detail.working_text.match(/[\p{L}\p{N}]/gu) || []).length} 字`}
+      <div className="mx-auto w-full max-w-4xl space-y-5 p-4 sm:p-6">
+        {!displayedVersion && error && (
+          <p role="alert" className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-800">
+            {error}
           </p>
-          {displayedVersion.detail ? (
-            <div tabIndex={0} aria-label="改编文案全文"
-              className="whitespace-pre-wrap break-words rounded-lg bg-slate-50 p-4 text-base leading-relaxed">
-              {displayedVersion.detail.working_text}
-            </div>
-          ) : displayedVersion.error
-            ? <p role="alert" className="text-red-800">{displayedVersion.error}</p>
-            : <p role="status">正在读取所选版本…</p>}
-        </>}
-
-        {view === 0 && <>
-          <fieldset disabled={off} className="space-y-4">
-            <div className="grid gap-3 md:grid-cols-3">
-              <label className="space-y-1">
-                <span className="font-semibold">创作模式</span>
-                <select className="wb-select w-full" value={mode}
-                  onChange={(event) => changeConfig(setMode, event.target.value)}>
-                  <option value="recreate">同素材二创</option><option value="check">合规检查</option>
-                </select>
-              </label>
-              <label className="space-y-1">
-                <span className="font-semibold">使用哪份稿件</span>
-                <select className="wb-select w-full" value={sourceMode}
-                  onChange={(event) => changeConfig(setSourceMode, event.target.value)}>
-                  <option value="original">原始文案</option><option value="working">当前工作稿</option>
-                </select>
-              </label>
-              <label className="space-y-1">
-                <span className="font-semibold">文案模型</span>
-                <select className="wb-select w-full" value={project.llm_models?.copy || ''}
-                  onChange={(event) => editProject({ llm_models: { ...project.llm_models, copy: event.target.value } })}>
-                  <option value="">跟随工作台默认</option>
-                  {llmModels.map((model) => <option key={model.value} value={model.value}>{model.label}</option>)}
-                </select>
-              </label>
-            </div>
-            <label className="block space-y-1">
-              <span className="font-semibold">{sourceMode === 'original' ? '原始文案' : '当前工作稿'}</span>
-              <textarea className="wb-input min-h-40 w-full leading-relaxed" value={source || ''}
-                placeholder="粘贴要检查的文案" onChange={(event) => editProject({
-                  [sourceMode === 'original' ? 'source_text' : 'draft_text']: event.target.value,
-                })} />
-            </label>
-            <details className="rounded-lg border border-slate-200 p-3">
-              <summary className="cursor-pointer font-semibold">书目资料与篇幅</summary>
-              <div className="mt-3 grid max-w-[43rem] grid-cols-[repeat(auto-fit,minmax(min(100%,12rem),1fr))] gap-x-4 gap-y-3">
-                <label className="block min-w-0 space-y-1">
-                  <span>书名</span>
-                  <input className="wb-input w-full max-w-52" value={project.book_name || ''}
-                    onChange={(event) => editProject({ book_name: event.target.value })} />
-                </label>
-                <label className="block min-w-0 space-y-1">
-                  <span>视频形式</span>
-                  <select className="wb-select w-full max-w-52" value={brief.format || 'video'}
-                    onChange={(event) => changeConfig(setBrief, { ...brief, format: event.target.value })}>
-                    <option value="video">AI 配音视频</option><option value="short">原声短图文</option>
-                  </select>
-                </label>
-                {BRIEF_FIELDS.map(([key, label, limit]) => (
-                  <label key={key} className="block min-w-0 space-y-1">
-                    <span>{label}</span>
-                    <input className="wb-input w-full max-w-52" value={brief[key] || ''} maxLength={limit}
-                      onChange={(event) => changeConfig(setBrief, { ...brief, [key]: event.target.value })} />
-                  </label>
-                ))}
-              </div>
-              <div className="mt-3 grid max-w-[43rem] gap-3 sm:grid-cols-2">
-                {BRIEF_NOTES.map(([key, label, limit]) => (
-                  <label key={key} className="block min-w-0 space-y-1">
-                    <span>{label}</span>
-                    <textarea className="wb-input w-full resize-y" rows={2} value={brief[key] || ''} maxLength={limit}
-                      onChange={(event) => changeConfig(setBrief, { ...brief, [key]: event.target.value })} />
-                  </label>
-                ))}
-              </div>
-            </details>
-          </fieldset>
-          {sourceReview && <div className="space-y-3 rounded-lg bg-slate-50 p-4">
-            <h4 className="font-semibold text-slate-900">检查结果</h4>
-            <ReviewDetails review={sourceReview} />
-            {Boolean(sourceReview.facts?.length) && mode === 'recreate' && <>
-              <h4 className="font-semibold">可保留的内容</h4>
-              <ul className="list-disc space-y-1 pl-5">{sourceReview.facts.map((item, index) => <li key={index}>{item}</li>)}</ul>
-            </>}
-          </div>}
-          <div className="flex flex-wrap justify-end gap-2">
-            <button type="button" className={sourceReview && mode === 'recreate' ? 'wb-btn-secondary' : 'wb-btn-primary'}
-              disabled={off || !source?.trim()} onClick={() => run('source_review', Boolean(sourceReview))}>
-              {sourceReview ? '重新检查' : '开始检查'}
-            </button>
-            {sourceReview && mode === 'recreate' && <button type="button" className="wb-btn-primary" onClick={() => goTo(1)}>下一步：拆解原稿</button>}
-          </div>
-        </>}
-
-        {prerequisite !== null && <div className="space-y-3 rounded-lg bg-slate-50 p-4">
-          <p>{view === 5 && draftReview?.blocked ? '复查发现待处理的问题，修订并复查后将在这里显示全文。'
-            : '请先完成「' + STEPS[prerequisite] + '」。'}</p>
-          <button type="button" className="wb-btn-secondary" onClick={() => goTo(prerequisite)}>前往{STEPS[prerequisite]}</button>
-        </div>}
-
-        {view === 1 && <>
-          {analysis ? <>
-            <p>{analysis.summary}</p>
-            <dl className="divide-y divide-slate-200 rounded-lg bg-slate-50 px-4">
-              {ANALYSIS_FIELDS.map(([key, label]) => (
-                <div key={key} className="grid gap-1 py-3 sm:grid-cols-[9rem_1fr]">
-                  <dt className="font-semibold">{label}</dt>
-                  <dd>{Array.isArray(analysis[key]) ? analysis[key].join(key === 'beats' ? ' → ' : '；') || '无补充' : analysis[key]}</dd>
-                </div>
-              ))}
-            </dl>
-          </> : <p>分析选题、开头、段落推进和商品承接，生成一张可用于二创的交接卡。</p>}
-          {!source?.trim() && <p>先在「检查原稿」填入要拆解的文字。</p>}
-          <div className="flex flex-wrap justify-end gap-2">
-            <button type="button" className={analysis ? 'wb-btn-secondary' : 'wb-btn-primary'}
-              disabled={off || !source?.trim()} onClick={() => run('analyze', Boolean(analysis))}>{analysis ? '重新拆解' : '开始拆解'}</button>
-            {sourceReview && <button type="button" className={analysis ? 'wb-btn-primary' : 'wb-btn-secondary'}
-              onClick={() => goTo(2)}>{analysis ? '确认拆解，设计提纲' : '跳过拆解，设计提纲'}</button>}
-            {!sourceReview && analysis && <button type="button" className="wb-btn-primary" onClick={() => goTo(0)}>用于二创，先检查原稿</button>}
-          </div>
-        </>}
-
-        {view === 2 && prerequisite === null && <>
-          {outline ? <div className="space-y-4 rounded-lg bg-slate-50 p-4">
-            <div><h4 className="font-semibold">新切口</h4><p className="mt-1">{outline.angle}</p></div>
-            <div><h4 className="font-semibold">段落安排</h4>
-              <ol className="mt-1 list-decimal space-y-1 pl-5">{outline.beats.map((beat, index) => <li key={index}>{beat}</li>)}</ol>
-            </div>
-            <div><h4 className="font-semibold">收尾</h4><p className="mt-1">{outline.closing}</p></div>
-          </div> : <p>根据原稿检查结果，拟出新的切入点、段落安排和收尾。</p>}
-          <div className="flex flex-wrap justify-end gap-2">
-            <button type="button" className={outline ? 'wb-btn-secondary' : 'wb-btn-primary'}
-              disabled={off} onClick={() => run('outline', Boolean(outline))}>{outline ? '重新设计提纲' : '生成提纲'}</button>
-            {outline && <button type="button" className="wb-btn-primary" onClick={() => goTo(3)}>确认提纲，下一步</button>}
-          </div>
-        </>}
-
-        {view === 3 && prerequisite === null && <>
-          <p>{draft ? '候选已生成，可以进入复查。' : '按已确认的提纲生成正文、开头和封面标题。'}</p>
-          <p className="text-slate-600">对标原稿 {sourceLength} 字 · {brief.target
-            ? '指定篇幅 ' + brief.target
-            : '按对标原稿字数生成，目标偏差在 10% 以内'}</p>
-          <div className="flex flex-wrap justify-end gap-2">
-            {outline && <button type="button" className={draft ? 'wb-btn-secondary' : 'wb-btn-primary'}
-              disabled={off} onClick={() => run('write_draft', Boolean(draft || error))}>{draft ? '重新生成候选' : '生成候选稿'}</button>}
-            {draft && <button type="button" className="wb-btn-primary" onClick={() => goTo(4)}>下一步：复查成稿</button>}
-          </div>
-        </>}
-
-        {view === 4 && prerequisite === null && <>
-          {draftReview ? <div className="space-y-3 rounded-lg bg-slate-50 p-4">
-            <h4 className="font-semibold">{reviewed ? '复查已完成' : '待修订的问题'}</h4>
-            <ReviewDetails review={draftReview} />
-          </div> : <p>检查正文、备选开头和封面标题。</p>}
-          <div className="flex flex-wrap justify-end gap-2">
-            {draftReview?.blocked && <button type="button" className="wb-btn-secondary" disabled={off}
-              onClick={editCandidate}>修改候选</button>}
-            {reviewed ? <button type="button" className="wb-btn-primary" onClick={() => goTo(5)}>查看改编文案</button>
-              : draftReview?.blocked && outline ? <button type="button" className="wb-btn-primary" disabled={off}
-                onClick={() => run('write_draft', true)}>按复查意见修订</button>
-                : <button type="button" className="wb-btn-primary" disabled={off}
-                  onClick={() => run('draft_review', Boolean(draftReview))}>{draftReview ? '重新复查' : '开始复查'}</button>}
-          </div>
-        </>}
-
-        {view === 5 && !displayedVersion && editor && (
-          <form onSubmit={reviewEdits} className="space-y-4">
-            <fieldset disabled={off} className="space-y-4">
-              {editor.hooks.map((hook, index) => (
-                <label key={index} className="block space-y-1">
-                  <span className="font-semibold">开头候选 {index + 1}</span>
-                  <textarea className="wb-input w-full resize-y" rows={2} maxLength={220} required
-                    value={hook} onChange={(event) => changeCandidateItem('hooks', index, event.target.value)} />
-                </label>
-              ))}
-              <label className="block space-y-1">
-                <span className="font-semibold">候选正文（每个自然段另起一行）</span>
-                <textarea className="wb-input w-full resize-y" rows={12} required value={editor.body}
-                  onChange={(event) => setEditor((current) => ({ ...current, body: event.target.value }))} />
-              </label>
-              {editor.titles.map((title, index) => (
-                <div key={index} className="flex flex-wrap gap-3">
-                  <label className="block space-y-1">
-                    <span className="font-semibold">封面大字 {index + 1}</span>
-                    <input className="wb-input block w-52 max-w-full" maxLength={32} required value={title}
-                      onChange={(event) => changeCandidateItem('titles', index, event.target.value)} />
-                  </label>
-                  {editor.cover_subtitles?.length > 0 && (
-                    <label className="block space-y-1">
-                      <span className="font-semibold">封面小字 {index + 1}</span>
-                      <input className="wb-input block w-72 max-w-full" maxLength={40} required value={editor.cover_subtitles[index]}
-                        onChange={(event) => changeCandidateItem('cover_subtitles', index, event.target.value)} />
-                    </label>
-                  )}
-                </div>
-              ))}
-            </fieldset>
-            <div className="flex flex-wrap justify-end gap-2">
-              <button type="button" className="wb-btn-secondary" disabled={off} onClick={() => setEditor(null)}>取消修改</button>
-              <button type="submit" className="wb-btn-primary" disabled={off}>复查修改后的候选</button>
-            </div>
-          </form>
         )}
 
-        {view === 5 && !displayedVersion && reviewed && !editor && <>
-          {!brief.target && !outcome.length_target && sourceLength > 0 && Math.abs(length - sourceLength) * 10 > sourceLength && (
-            <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-amber-50 p-3 text-amber-900">
-              <p>这是历史候选，未按当前的对标篇幅规则生成。</p>
-              {outline && <button type="button" className="wb-btn-secondary" disabled={off}
-                onClick={() => { goTo(3); run('write_draft', true); }}>按原稿篇幅重新生成</button>}
-            </div>
-          )}
-          <fieldset className="space-y-2 rounded-lg border border-slate-200 px-4 pb-3" disabled={off}>
-            <legend className="px-1 font-semibold text-slate-900">选择开头</legend>
-            {draft.hooks.map((hook, index) => (
-              <label key={index} className="flex items-start gap-2 py-1">
-                <input type="radio" name="book-recreation-hook" checked={hookIndex === index}
-                  onChange={() => setHookIndex(index)} className="mt-1 accent-indigo-600" />
-                <span>{hook}{applied && project.rewrite_report?.hook_index === index &&
-                  <span className="ml-2 text-xs font-semibold text-emerald-800">已采用</span>}</span>
-              </label>
-            ))}
-          </fieldset>
-          <div className="whitespace-pre-wrap break-words rounded-lg bg-slate-50 p-4 text-base leading-relaxed"
-            tabIndex={0} aria-label="改编文案全文">{candidateText}</div>
-          <section aria-label="封面候选" className="space-y-2">
-            <h4 className="font-semibold text-slate-900">封面候选</h4>
-            {draft.titles.map((title, index) => {
-              const subtitle = draft.cover_subtitles?.[index];
-              return <div key={index} className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200 px-3 py-2">
-                <div className="min-w-0 break-words">
-                  <p><span className="mr-2 text-xs text-slate-600">大字</span><strong>{title}</strong></p>
-                  {subtitle && <p><span className="mr-2 text-xs text-slate-600">小字</span>{subtitle}</p>}
-                </div>
-                <button type="button" className="wb-btn-secondary py-1 text-xs"
-                  onClick={() => copyWorkbenchText([title, subtitle].filter(Boolean).join('\n'), notify)}>复制这组</button>
-              </div>;
-            })}
-          </section>
-          <details className="rounded-lg border border-slate-200 p-3">
-            <summary className="cursor-pointer font-semibold">配音与制作提醒</summary>
-            {Boolean(draft.voice_notes.length) && <p className="mt-2">配音易错读　{draft.voice_notes.join('、')}</p>}
-            {Boolean(draft.questions.length) && <p className="mt-2 text-amber-900">{draft.questions.join('；')}</p>}
-            {Boolean(outcome.long_paragraphs?.length) && <p className="mt-2 text-amber-900">第 {outcome.long_paragraphs.join('、')} 段超过 100 字。</p>}
-            {outcome.product_placeholder && <p className="mt-2"><strong>待填商品承接</strong>　{outcome.product_placeholder}</p>}
-          </details>
-          <div className="flex flex-wrap items-center gap-2">
-            <span className="mr-auto text-slate-600">原稿 {sourceLength} 字 · 候选 {length} 字
-              {sourceLength > 0 && length !== sourceLength && `（${length > sourceLength ? '+' : '−'}${Math.round(Math.abs(length - sourceLength) * 100 / sourceLength)}%）`}
-              · 预计 {Math.round(length / 280 * 60)} 秒配音
-            </span>
-            <button type="button" className="wb-btn-secondary" disabled={off} onClick={editCandidate}>修改候选</button>
-            <button type="button" className="wb-btn-secondary" onClick={() => copyWorkbenchText(candidateText, notify)}>复制正文</button>
-            {adoptedSelection ? <button type="button" className="wb-btn-secondary" disabled={off}
-              onClick={onOpenVersions}>查看稿件版本</button>
-              : <button type="button" className={onReturnDraft ? 'wb-btn-secondary' : 'wb-btn-primary'} disabled={off} onClick={() => adopt()}>
-                {applied && !project.rewrite_report?.adopted_signature ? '复查所选开头' : '采用到工作稿'}
-              </button>}
-            {onReturnDraft && <button type="button" className="wb-btn-primary" disabled={off} onClick={() => adopt(true)}>带回项目</button>}
+        {!displayedVersion && configStale && outcome && !busy && (
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-indigo-200 bg-indigo-50 px-4 py-2.5 text-sm text-indigo-900">
+            <span>资料已更新，点击重新生成成稿</span>
+            <button
+              type="button"
+              disabled={off}
+              onClick={() => run(expertMode ? 'source_review' : 'auto', true)}
+              className="wb-btn-primary min-h-[38px] text-xs"
+            >
+              重新生成成稿
+            </button>
           </div>
-        </>}
-        {view > 0 && !displayedVersion && (
-          <button type="button" className="wb-btn-secondary" onClick={() => goTo(view - 1)}>上一步</button>
+        )}
+
+        {/* 4-step plain-language progress during run */}
+        {!displayedVersion && busy && (
+          <div role="status" className="rounded-xl border border-emerald-200 bg-emerald-50/70 p-4 space-y-3">
+            <div className="flex items-center justify-between text-sm font-semibold text-emerald-950">
+              <span>{stage || '正在为你改写爆款文案…'}</span>
+              <span>{Math.round(taskProgress.percent || 0)}%</span>
+            </div>
+            <div className="grid grid-cols-4 gap-2">
+              {SIMPLE_PROGRESS_STEPS.map((label, idx) => {
+                const activeIdx = mapSimpleStepIndex(taskProgress.phase, taskProgress.percent);
+                const done = idx < activeIdx;
+                const current = idx === activeIdx;
+                return (
+                  <div
+                    key={label}
+                    className={`rounded-lg px-2 py-2 text-center text-xs font-semibold ${
+                      current
+                        ? 'bg-emerald-600 text-white'
+                        : done
+                          ? 'bg-emerald-100 text-emerald-800'
+                          : 'bg-white text-slate-500'
+                    }`}
+                  >
+                    {idx + 1}. {label}
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        )}
+
+        {/* Displayed Saved Version (view & in-place edit) */}
+        {displayedVersion && (
+          <div className="space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-sm text-slate-600">
+              <span>
+                已保存版本 · V{displayedVersion.summary.number} {displayedVersion.summary.name}
+                {displayedVersion.detail && ` · ${countChars(editingVersion ? versionDraft?.working_text : displayedVersion.detail.working_text)} 字`}
+              </span>
+            </div>
+
+            {displayedVersion.detail?.review_stale && (
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-200 bg-amber-50 px-4 py-2.5 text-sm text-amber-900">
+                <span>该版本正文已手动修改，建议重新做一次合规复查。</span>
+                <button
+                  type="button"
+                  disabled={busy || savingVersion}
+                  onClick={() => {
+                    onShowCandidate?.();
+                    run('source_review', true);
+                  }}
+                  className="wb-btn-secondary min-h-[38px] text-xs"
+                >
+                  快速复查
+                </button>
+              </div>
+            )}
+
+            {displayedVersion.detail ? (
+              editingVersion ? (
+                <div className="space-y-4">
+                  <div className="rounded-xl border border-indigo-200 bg-white p-3 space-y-2">
+                    <label className="block text-xs font-semibold text-slate-700">正文内容（可直接修改，覆盖当前版本）</label>
+                    <textarea
+                      className="wb-input h-[52vh] max-h-[540px] min-h-[280px] w-full overflow-y-auto text-base leading-relaxed"
+                      value={versionDraft?.working_text ?? ''}
+                      disabled={savingVersion}
+                      onChange={(e) => onVersionDraftChange?.({ ...versionDraft, working_text: e.target.value })}
+                    />
+                  </div>
+                  <div className="grid gap-3 sm:grid-cols-2">
+                    <label className="block space-y-1 text-xs font-semibold text-slate-700">
+                      <span>封面大字</span>
+                      <input
+                        className="wb-input min-h-[44px] w-full text-sm"
+                        maxLength={32}
+                        disabled={savingVersion}
+                        value={versionDraft?.cover_main_title ?? ''}
+                        onChange={(e) => onVersionDraftChange?.({ ...versionDraft, cover_main_title: e.target.value })}
+                      />
+                    </label>
+                    <label className="block space-y-1 text-xs font-semibold text-slate-700">
+                      <span>封面小字</span>
+                      <input
+                        className="wb-input min-h-[44px] w-full text-sm"
+                        maxLength={40}
+                        disabled={savingVersion}
+                        value={versionDraft?.cover_sub_title ?? ''}
+                        onChange={(e) => onVersionDraftChange?.({ ...versionDraft, cover_sub_title: e.target.value })}
+                      />
+                    </label>
+                  </div>
+                  <div className="flex flex-wrap justify-end gap-2">
+                    <button
+                      type="button"
+                      disabled={savingVersion}
+                      onClick={onCancelEditVersion}
+                      className="wb-btn-secondary min-h-[44px]"
+                    >
+                      取消
+                    </button>
+                    <button
+                      type="button"
+                      disabled={savingVersion || !versionDraft?.working_text?.trim()}
+                      onClick={onSaveEditVersion}
+                      className="wb-btn-primary min-h-[44px]"
+                    >
+                      {savingVersion ? '保存中…' : `覆盖保存 V${displayedVersion.summary.number}`}
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <div className="space-y-4">
+                  <ShotTextBox
+                    text={displayedVersion.detail.working_text}
+                    largeText={largeText}
+                    onToggleLarge={() => setLargeText((v) => !v)}
+                    speaking={speaking}
+                    onToggleSpeak={() => toggleSpeak(displayedVersion.detail.working_text)}
+                    extraRight={onStartEditVersion && (
+                      <button
+                        type="button"
+                        onClick={onStartEditVersion}
+                        className="min-h-[36px] rounded-lg border border-indigo-300 bg-indigo-50 px-3 py-1 text-xs font-semibold text-indigo-800 hover:bg-indigo-100"
+                      >
+                        编辑正文
+                      </button>
+                    )}
+                  />
+                  {(displayedVersion.detail.cover_main_title || displayedVersion.detail.cover_sub_title) && (
+                    <div className="rounded-xl border border-slate-200 bg-slate-50 px-4 py-3 text-sm">
+                      <span className="font-semibold text-slate-800">封面标题：</span>
+                      {displayedVersion.detail.cover_main_title && (
+                        <strong className="mr-3 text-slate-900">{displayedVersion.detail.cover_main_title}</strong>
+                      )}
+                      {displayedVersion.detail.cover_sub_title && (
+                        <span className="text-slate-600">{displayedVersion.detail.cover_sub_title}</span>
+                      )}
+                    </div>
+                  )}
+                  <div className="flex flex-wrap gap-3 rounded-xl border border-slate-200 bg-slate-50 px-4 py-2.5 text-xs text-slate-600">
+                    <span>共 {metrics.chars} 字</span>
+                    <span>约 {metrics.estSeconds} 秒口播</span>
+                    <span>平均句长 {metrics.avgSentence} 字</span>
+                    <span>{metrics.shotCount} 镜</span>
+                  </div>
+                </div>
+              )
+            ) : displayedVersion.error ? (
+              <p role="alert" className="text-rose-800">{displayedVersion.error}</p>
+            ) : (
+              <p role="status">正在读取所选版本…</p>
+            )}
+          </div>
+        )}
+
+        {/* SIMPLE 3-STEP MODE */}
+        {!displayedVersion && !expertMode && (
+          <div className="space-y-6">
+            {/* Step 1: 18px source text box + corrections + conflicts */}
+            <div className="space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <label htmlFor="simple-source-text" className="text-base font-bold text-slate-900">
+                  ① 粘贴参考原稿
+                </label>
+                {project.draft_text?.trim() && (
+                  <select
+                    aria-label="选择稿件来源"
+                    className="wb-select min-h-[40px] text-xs"
+                    value={sourceMode}
+                    disabled={off}
+                    onChange={(e) => {
+                      setSourceMode(e.target.value);
+                      markFieldChanged();
+                    }}
+                  >
+                    <option value="original">原始文案</option>
+                    <option value="working">当前工作稿</option>
+                  </select>
+                )}
+              </div>
+              <textarea
+                id="simple-source-text"
+                disabled={off}
+                value={source || ''}
+                onChange={(e) => editProject({ [sourceMode === 'original' ? 'source_text' : 'draft_text']: e.target.value })}
+                placeholder="把爆款参考文案或原稿粘贴到这里…"
+                className="wb-input min-h-[180px] w-full text-[18px] leading-relaxed"
+              />
+              {Boolean(corrections.length) && (
+                <div className="rounded-xl border border-emerald-200 bg-emerald-50/70 p-3 text-sm">
+                  <p className="font-semibold text-emerald-900">已自动发现并修正错别字/表达：</p>
+                  <ul className="mt-1.5 space-y-1">
+                    {corrections.map((item, idx) => (
+                      <li key={idx} className="text-slate-800">
+                        <span className="line-through text-rose-700">{item.wrong}</span>
+                        <span className="mx-2 text-slate-400">→</span>
+                        <span className="font-semibold text-emerald-800">{item.fixed}</span>
+                        {item.reason && <span className="ml-2 text-xs text-slate-500">({item.reason})</span>}
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+              {Boolean(conflicts.length) && (
+                <div className="rounded-xl border border-amber-200 bg-amber-50 p-3 text-sm text-amber-900">
+                  <p className="font-semibold">原稿与商品资料存在以下冲突，请留意：</p>
+                  <ul className="mt-1 list-disc space-y-1 pl-5">
+                    {conflicts.map((item, idx) => (
+                      <li key={idx}>{typeof item === 'string' ? item : item.message || JSON.stringify(item)}</li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+            </div>
+
+            {/* Step 2: Simple mode cards, book name, 4-track selector, optional details */}
+            <div className="space-y-3">
+              <span className="block text-base font-bold text-slate-900">② 选择怎么处理</span>
+              <div className="grid gap-3 sm:grid-cols-2">
+                <button
+                  type="button"
+                  disabled={off}
+                  onClick={() => { setMode('recreate'); markFieldChanged(); }}
+                  className={`min-h-[56px] rounded-xl border p-3.5 text-left transition ${
+                    mode === 'recreate'
+                      ? 'border-emerald-500 bg-emerald-50/70 ring-1 ring-emerald-500'
+                      : 'border-slate-200 bg-white hover:border-slate-300'
+                  }`}
+                >
+                  <div className="text-base font-bold text-slate-900">爆款改编</div>
+                  <div className="mt-0.5 text-xs text-slate-600">换新开头与口播节奏，保留真实图书事实</div>
+                </button>
+                <button
+                  type="button"
+                  disabled={off}
+                  onClick={() => { setMode('check'); markFieldChanged(); }}
+                  className={`min-h-[56px] rounded-xl border p-3.5 text-left transition ${
+                    mode === 'check'
+                      ? 'border-emerald-500 bg-emerald-50/70 ring-1 ring-emerald-500'
+                      : 'border-slate-200 bg-white hover:border-slate-300'
+                  }`}
+                >
+                  <div className="text-base font-bold text-slate-900">只查合规</div>
+                  <div className="mt-0.5 text-xs text-slate-600">仅排查违禁词、绝对化宣传和事实风险</div>
+                </button>
+              </div>
+
+              <div className="grid gap-3 sm:grid-cols-2">
+                <label className="block space-y-1">
+                  <span className="text-sm font-semibold text-slate-800">书名（选填）</span>
+                  <input
+                    className="wb-input min-h-[44px] w-full text-base"
+                    disabled={off}
+                    placeholder="例如：认知觉醒"
+                    value={project.book_name || ''}
+                    onChange={(e) => editProject({ book_name: e.target.value })}
+                  />
+                </label>
+                <label className="block space-y-1">
+                  <span className="text-sm font-semibold text-slate-800">内容赛道</span>
+                  <select
+                    className="wb-select min-h-[44px] w-full text-base"
+                    disabled={off}
+                    value={brief.track || 'auto'}
+                    onChange={(e) => updateBrief({ track: e.target.value })}
+                  >
+                    {TRACK_OPTIONS.map((opt) => (
+                      <option key={opt.value} value={opt.value}>{opt.label}</option>
+                    ))}
+                  </select>
+                </label>
+              </div>
+
+              <details className="rounded-xl border border-slate-200 p-3">
+                <summary className="min-h-[36px] cursor-pointer text-sm font-semibold text-slate-800 flex items-center">
+                  补充卖点与购买入口（选填）
+                </summary>
+                <div className="mt-3 space-y-3">
+                  <div className="grid gap-3 sm:grid-cols-2">
+                    <label className="block space-y-1">
+                      <span className="text-xs font-semibold">已核实的卖点</span>
+                      <textarea
+                        className="wb-input w-full text-sm"
+                        rows={2}
+                        maxLength={1200}
+                        disabled={off}
+                        value={brief.selling_points || ''}
+                        onChange={(e) => updateBrief({ selling_points: e.target.value })}
+                      />
+                    </label>
+                    <label className="block space-y-1">
+                      <span className="text-xs font-semibold">实际购买入口</span>
+                      <textarea
+                        className="wb-input w-full text-sm"
+                        rows={2}
+                        maxLength={500}
+                        disabled={off}
+                        placeholder="如：左下角小黄车 / 主页橱窗"
+                        value={brief.purchase_entry || ''}
+                        onChange={(e) => updateBrief({ purchase_entry: e.target.value })}
+                      />
+                    </label>
+                  </div>
+                  <div className="grid gap-3 sm:grid-cols-3">
+                    {BRIEF_EXTRA_FIELDS.map(([key, label, limit]) => (
+                      <label key={key} className="block space-y-1">
+                        <span className="text-xs">{label}</span>
+                        <input
+                          className="wb-input min-h-[40px] w-full text-sm"
+                          disabled={off}
+                          value={brief[key] || ''}
+                          maxLength={limit}
+                          onChange={(e) => updateBrief({ [key]: e.target.value })}
+                        />
+                      </label>
+                    ))}
+                    <label className="block space-y-1">
+                      <span className="text-xs">文案模型</span>
+                      <select
+                        className="wb-select min-h-[40px] w-full text-sm"
+                        disabled={off}
+                        value={project.llm_models?.copy || ''}
+                        onChange={(e) => editProject({ llm_models: { ...project.llm_models, copy: e.target.value } })}
+                      >
+                        <option value="">跟随工作台默认</option>
+                        {llmModels.map((m) => <option key={m.value} value={m.value}>{m.label}</option>)}
+                      </select>
+                    </label>
+                  </div>
+                </div>
+              </details>
+            </div>
+
+            {/* Step 3: Big emerald CTA */}
+            <div className="pt-1">
+              <button
+                type="button"
+                disabled={off || !source?.trim()}
+                onClick={() => run('auto', Boolean(outcome))}
+                className="flex min-h-[52px] w-full items-center justify-center rounded-xl bg-emerald-600 px-6 py-3 text-base font-bold text-white shadow-sm transition hover:bg-emerald-700 disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                {busy ? '正在生成中…' : mode === 'check' ? '一键帮我查合规' : '一键帮我改写成爆款'}
+              </button>
+            </div>
+
+            {/* Check-only result */}
+            {mode === 'check' && sourceReview && (
+              <div className="rounded-xl border border-slate-200 bg-slate-50 p-4 space-y-2">
+                <h4 className="text-base font-bold text-slate-900">合规检查结果</h4>
+                <ReviewDetails review={sourceReview} />
+              </div>
+            )}
+
+            {/* Recreate result in simple mode */}
+            {mode === 'recreate' && draft && !editor && renderResultWorkspace()}
+            {mode === 'recreate' && editor && (
+              <form onSubmit={reviewEdits} className="space-y-4">
+                <fieldset disabled={off} className="space-y-4">
+                  {editor.hooks.map((hook, index) => (
+                    <label key={index} className="block space-y-1">
+                      <span className="font-semibold">开头候选 {index + 1}</span>
+                      <textarea
+                        className="wb-input w-full resize-y"
+                        rows={2}
+                        maxLength={220}
+                        required
+                        value={hook}
+                        onChange={(e) => changeCandidateItem('hooks', index, e.target.value)}
+                      />
+                    </label>
+                  ))}
+                  <label className="block space-y-1">
+                    <span className="font-semibold">候选正文（每个自然段另起一行）</span>
+                    <textarea
+                      className="wb-input h-[52vh] max-h-[540px] min-h-[280px] w-full overflow-y-auto text-base leading-relaxed"
+                      required
+                      value={editor.body}
+                      onChange={(e) => setEditor((cur) => ({ ...cur, body: e.target.value }))}
+                    />
+                  </label>
+                </fieldset>
+                <div className="flex flex-wrap justify-end gap-2">
+                  <button type="button" className="wb-btn-secondary min-h-[44px]" disabled={off} onClick={() => setEditor(null)}>
+                    取消修改
+                  </button>
+                  <button type="submit" className="wb-btn-primary min-h-[44px]" disabled={off}>
+                    复查修改后的候选
+                  </button>
+                </div>
+              </form>
+            )}
+          </div>
+        )}
+
+        {/* EXPERT 6-STEP MODE */}
+        {!displayedVersion && expertMode && (
+          <>
+            {view === 0 && (
+              <>
+                <fieldset disabled={off} className="space-y-4">
+                  <div className="grid gap-3 md:grid-cols-3">
+                    <label className="space-y-1">
+                      <span className="font-semibold">创作模式</span>
+                      <select
+                        className="wb-select min-h-[44px] w-full"
+                        value={mode}
+                        onChange={(e) => { setMode(e.target.value); markFieldChanged(); }}
+                      >
+                        <option value="recreate">同素材二创</option>
+                        <option value="check">合规检查</option>
+                      </select>
+                    </label>
+                    <label className="space-y-1">
+                      <span className="font-semibold">使用哪份稿件</span>
+                      <select
+                        className="wb-select min-h-[44px] w-full"
+                        value={sourceMode}
+                        onChange={(e) => { setSourceMode(e.target.value); markFieldChanged(); }}
+                      >
+                        <option value="original">原始文案</option>
+                        <option value="working">当前工作稿</option>
+                      </select>
+                    </label>
+                    <label className="space-y-1">
+                      <span className="font-semibold">内容赛道</span>
+                      <select
+                        className="wb-select min-h-[44px] w-full"
+                        value={brief.track || 'auto'}
+                        onChange={(e) => updateBrief({ track: e.target.value })}
+                      >
+                        {TRACK_OPTIONS.map((opt) => (
+                          <option key={opt.value} value={opt.value}>{opt.label}</option>
+                        ))}
+                      </select>
+                    </label>
+                  </div>
+                  <label className="block space-y-1">
+                    <span className="font-semibold">{sourceMode === 'original' ? '原始文案' : '当前工作稿'}</span>
+                    <textarea
+                      className="wb-input min-h-40 w-full text-base leading-relaxed"
+                      value={source || ''}
+                      placeholder="粘贴要检查的文案"
+                      onChange={(e) => editProject({ [sourceMode === 'original' ? 'source_text' : 'draft_text']: e.target.value })}
+                    />
+                  </label>
+                  <details className="rounded-lg border border-slate-200 p-3">
+                    <summary className="cursor-pointer font-semibold">书目资料、模型与篇幅</summary>
+                    <div className="mt-3 grid grid-cols-[repeat(auto-fit,minmax(min(100%,12rem),1fr))] gap-3">
+                      <label className="block space-y-1">
+                        <span>书名</span>
+                        <input
+                          className="wb-input min-h-[40px] w-full"
+                          value={project.book_name || ''}
+                          onChange={(e) => editProject({ book_name: e.target.value })}
+                        />
+                      </label>
+                      <label className="block space-y-1">
+                        <span>文案模型</span>
+                        <select
+                          className="wb-select min-h-[40px] w-full"
+                          value={project.llm_models?.copy || ''}
+                          onChange={(e) => editProject({ llm_models: { ...project.llm_models, copy: e.target.value } })}
+                        >
+                          <option value="">跟随工作台默认</option>
+                          {llmModels.map((m) => <option key={m.value} value={m.value}>{m.label}</option>)}
+                        </select>
+                      </label>
+                      {BRIEF_EXTRA_FIELDS.map(([key, label, limit]) => (
+                        <label key={key} className="block space-y-1">
+                          <span>{label}</span>
+                          <input
+                            className="wb-input min-h-[40px] w-full"
+                            value={brief[key] || ''}
+                            maxLength={limit}
+                            onChange={(e) => updateBrief({ [key]: e.target.value })}
+                          />
+                        </label>
+                      ))}
+                      <label className="block space-y-1">
+                        <span>实际购买入口</span>
+                        <input
+                          className="wb-input min-h-[40px] w-full"
+                          value={brief.purchase_entry || ''}
+                          maxLength={500}
+                          onChange={(e) => updateBrief({ purchase_entry: e.target.value })}
+                        />
+                      </label>
+                    </div>
+                    <div className="mt-3 grid gap-3 sm:grid-cols-2">
+                      <label className="block space-y-1">
+                        <span>已核实的卖点</span>
+                        <textarea
+                          className="wb-input w-full"
+                          rows={2}
+                          maxLength={1200}
+                          value={brief.selling_points || ''}
+                          onChange={(e) => updateBrief({ selling_points: e.target.value })}
+                        />
+                      </label>
+                      <label className="block space-y-1">
+                        <span>出处或商品页依据</span>
+                        <textarea
+                          className="wb-input w-full"
+                          rows={2}
+                          maxLength={1500}
+                          value={brief.evidence || ''}
+                          onChange={(e) => updateBrief({ evidence: e.target.value })}
+                        />
+                      </label>
+                    </div>
+                  </details>
+                </fieldset>
+                {sourceReview && (
+                  <div className="space-y-3 rounded-lg bg-slate-50 p-4">
+                    <h4 className="font-semibold text-slate-900">检查结果</h4>
+                    <ReviewDetails review={sourceReview} />
+                    {Boolean(sourceReview.facts?.length) && mode === 'recreate' && (
+                      <>
+                        <h4 className="font-semibold">可保留的内容</h4>
+                        <ul className="list-disc space-y-1 pl-5">
+                          {sourceReview.facts.map((item, idx) => <li key={idx}>{item}</li>)}
+                        </ul>
+                      </>
+                    )}
+                  </div>
+                )}
+                <div className="flex flex-wrap justify-end gap-2">
+                  <button
+                    type="button"
+                    className={sourceReview && mode === 'recreate' ? 'wb-btn-secondary min-h-[44px]' : 'wb-btn-primary min-h-[44px]'}
+                    disabled={off || !source?.trim()}
+                    onClick={() => run('source_review', Boolean(sourceReview))}
+                  >
+                    {sourceReview ? '重新检查' : '开始检查'}
+                  </button>
+                  {sourceReview && mode === 'recreate' && (
+                    <button type="button" className="wb-btn-primary min-h-[44px]" onClick={() => goTo(1)}>
+                      下一步：拆解原稿
+                    </button>
+                  )}
+                </div>
+              </>
+            )}
+
+            {prerequisite !== null && (
+              <div className="space-y-3 rounded-lg bg-slate-50 p-4">
+                <p>
+                  {view === 5 && draftReview?.blocked
+                    ? '复查发现待处理的问题，修订并复查后将在这里显示全文。'
+                    : `请先完成「${EXPERT_STEPS[prerequisite]}」。`}
+                </p>
+                <button type="button" className="wb-btn-secondary min-h-[44px]" onClick={() => goTo(prerequisite)}>
+                  前往{EXPERT_STEPS[prerequisite]}
+                </button>
+              </div>
+            )}
+
+            {view === 1 && (
+              <>
+                {analysis ? (
+                  <>
+                    <p>{analysis.summary}</p>
+                    <dl className="divide-y divide-slate-200 rounded-lg bg-slate-50 px-4">
+                      {ANALYSIS_FIELDS.map(([key, label]) => (
+                        <div key={key} className="grid gap-1 py-3 sm:grid-cols-[9rem_1fr]">
+                          <dt className="font-semibold">{label}</dt>
+                          <dd>
+                            {Array.isArray(analysis[key])
+                              ? analysis[key].join(key === 'beats' ? ' → ' : '；') || '无补充'
+                              : analysis[key]}
+                          </dd>
+                        </div>
+                      ))}
+                    </dl>
+                  </>
+                ) : (
+                  <p>分析选题、开头、段落推进和商品承接，生成一张可用于二创的交接卡。</p>
+                )}
+                {!source?.trim() && <p>先在「检查原稿」填入要拆解的文字。</p>}
+                <div className="flex flex-wrap justify-end gap-2">
+                  <button
+                    type="button"
+                    className={analysis ? 'wb-btn-secondary min-h-[44px]' : 'wb-btn-primary min-h-[44px]'}
+                    disabled={off || !source?.trim()}
+                    onClick={() => run('analyze', Boolean(analysis))}
+                  >
+                    {analysis ? '重新拆解' : '开始拆解'}
+                  </button>
+                  {sourceReview && (
+                    <button
+                      type="button"
+                      className={analysis ? 'wb-btn-primary min-h-[44px]' : 'wb-btn-secondary min-h-[44px]'}
+                      onClick={() => goTo(2)}
+                    >
+                      {analysis ? '确认拆解，设计提纲' : '跳过拆解，设计提纲'}
+                    </button>
+                  )}
+                  {!sourceReview && analysis && (
+                    <button type="button" className="wb-btn-primary min-h-[44px]" onClick={() => goTo(0)}>
+                      用于二创，先检查原稿
+                    </button>
+                  )}
+                </div>
+              </>
+            )}
+
+            {view === 2 && prerequisite === null && (
+              <>
+                {outline ? (
+                  <div className="space-y-4 rounded-lg bg-slate-50 p-4">
+                    <div><h4 className="font-semibold">新切口</h4><p className="mt-1">{outline.angle}</p></div>
+                    <div>
+                      <h4 className="font-semibold">段落安排</h4>
+                      <ol className="mt-1 list-decimal space-y-1 pl-5">
+                        {outline.beats.map((beat, idx) => <li key={idx}>{beat}</li>)}
+                      </ol>
+                    </div>
+                    <div><h4 className="font-semibold">收尾</h4><p className="mt-1">{outline.closing}</p></div>
+                  </div>
+                ) : (
+                  <p>根据原稿检查结果，拟出新的切入点、段落安排和收尾。</p>
+                )}
+                <div className="flex flex-wrap justify-end gap-2">
+                  <button
+                    type="button"
+                    className={outline ? 'wb-btn-secondary min-h-[44px]' : 'wb-btn-primary min-h-[44px]'}
+                    disabled={off}
+                    onClick={() => run('outline', Boolean(outline))}
+                  >
+                    {outline ? '重新设计提纲' : '生成提纲'}
+                  </button>
+                  {outline && (
+                    <button type="button" className="wb-btn-primary min-h-[44px]" onClick={() => goTo(3)}>
+                      确认提纲，下一步
+                    </button>
+                  )}
+                </div>
+              </>
+            )}
+
+            {view === 3 && prerequisite === null && (
+              <>
+                <p>{draft ? '候选已生成，可以进入复查。' : '按已确认的提纲生成正文、开头和封面标题。'}</p>
+                <p className="text-slate-600">
+                  对标原稿 {sourceLength} 字 · {brief.target
+                    ? `指定篇幅 ${brief.target}`
+                    : '按对标原稿字数生成，目标偏差在 10% 以内'}
+                </p>
+                <div className="flex flex-wrap justify-end gap-2">
+                  {outline && (
+                    <button
+                      type="button"
+                      className={draft ? 'wb-btn-secondary min-h-[44px]' : 'wb-btn-primary min-h-[44px]'}
+                      disabled={off}
+                      onClick={() => run('write_draft', Boolean(draft || error))}
+                    >
+                      {draft ? '重新生成候选' : '生成候选稿'}
+                    </button>
+                  )}
+                  {draft && (
+                    <button type="button" className="wb-btn-primary min-h-[44px]" onClick={() => goTo(4)}>
+                      下一步：复查成稿
+                    </button>
+                  )}
+                </div>
+              </>
+            )}
+
+            {view === 4 && prerequisite === null && (
+              <>
+                {draftReview ? (
+                  <div className="space-y-3 rounded-lg bg-slate-50 p-4">
+                    <h4 className="font-semibold">{reviewed ? '复查已完成' : '待修订的问题'}</h4>
+                    <ReviewDetails review={draftReview} />
+                  </div>
+                ) : (
+                  <p>检查正文、备选开头和封面标题。</p>
+                )}
+                <div className="flex flex-wrap justify-end gap-2">
+                  {draftReview?.blocked && (
+                    <button type="button" className="wb-btn-secondary min-h-[44px]" disabled={off} onClick={editCandidate}>
+                      修改候选
+                    </button>
+                  )}
+                  {reviewed ? (
+                    <button type="button" className="wb-btn-primary min-h-[44px]" onClick={() => goTo(5)}>
+                      查看改编文案
+                    </button>
+                  ) : draftReview?.blocked && outline ? (
+                    <button type="button" className="wb-btn-primary min-h-[44px]" disabled={off} onClick={() => run('write_draft', true)}>
+                      按复查意见修订
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      className="wb-btn-primary min-h-[44px]"
+                      disabled={off}
+                      onClick={() => run('draft_review', Boolean(draftReview))}
+                    >
+                      {draftReview ? '重新复查' : '开始复查'}
+                    </button>
+                  )}
+                </div>
+              </>
+            )}
+
+            {view === 5 && editor && (
+              <form onSubmit={reviewEdits} className="space-y-4">
+                <fieldset disabled={off} className="space-y-4">
+                  {editor.hooks.map((hook, index) => (
+                    <label key={index} className="block space-y-1">
+                      <span className="font-semibold">开头候选 {index + 1}</span>
+                      <textarea
+                        className="wb-input w-full resize-y"
+                        rows={2}
+                        maxLength={220}
+                        required
+                        value={hook}
+                        onChange={(e) => changeCandidateItem('hooks', index, e.target.value)}
+                      />
+                    </label>
+                  ))}
+                  <label className="block space-y-1">
+                    <span className="font-semibold">候选正文（每个自然段另起一行）</span>
+                    <textarea
+                      className="wb-input h-[52vh] max-h-[540px] min-h-[280px] w-full overflow-y-auto text-base leading-relaxed"
+                      required
+                      value={editor.body}
+                      onChange={(e) => setEditor((cur) => ({ ...cur, body: e.target.value }))}
+                    />
+                  </label>
+                  {editor.titles.map((title, index) => (
+                    <div key={index} className="flex flex-wrap gap-3">
+                      <label className="block space-y-1">
+                        <span className="font-semibold">封面大字 {index + 1}</span>
+                        <input
+                          className="wb-input block w-52 max-w-full"
+                          maxLength={32}
+                          required
+                          value={title}
+                          onChange={(e) => changeCandidateItem('titles', index, e.target.value)}
+                        />
+                      </label>
+                      {editor.cover_subtitles?.length > 0 && (
+                        <label className="block space-y-1">
+                          <span className="font-semibold">封面小字 {index + 1}</span>
+                          <input
+                            className="wb-input block w-72 max-w-full"
+                            maxLength={40}
+                            required
+                            value={editor.cover_subtitles[index]}
+                            onChange={(e) => changeCandidateItem('cover_subtitles', index, e.target.value)}
+                          />
+                        </label>
+                      )}
+                    </div>
+                  ))}
+                </fieldset>
+                <div className="flex flex-wrap justify-end gap-2">
+                  <button type="button" className="wb-btn-secondary min-h-[44px]" disabled={off} onClick={() => setEditor(null)}>
+                    取消修改
+                  </button>
+                  <button type="submit" className="wb-btn-primary min-h-[44px]" disabled={off}>
+                    复查修改后的候选
+                  </button>
+                </div>
+              </form>
+            )}
+
+            {view === 5 && reviewed && !editor && renderResultWorkspace()}
+
+            {view > 0 && (
+              <button type="button" className="wb-btn-secondary min-h-[40px]" onClick={() => goTo(view - 1)}>
+                上一步
+              </button>
+            )}
+          </>
         )}
       </div>
     </section>
