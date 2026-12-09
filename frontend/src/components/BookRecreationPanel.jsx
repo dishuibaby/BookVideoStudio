@@ -791,31 +791,56 @@ export default function BookRecreationPanel({
 
   return (
     <section className="wb-card overflow-hidden text-sm text-slate-700" aria-label="图书二创工作区">
-      {/* Top Mode Bar */}
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 bg-slate-50 px-4 py-3">
-        <div className="flex items-center gap-2">
+      {/* Top Mode Bar — Always visible even when viewing a saved version */}
+      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 bg-slate-50 px-4 py-3 sm:px-6">
+        <div className="min-w-0 space-y-0.5">
           <h3 ref={heading} tabIndex={-1} className="text-base font-bold text-slate-900">
             {displayedVersion
               ? `版本详情 · V${displayedVersion.summary.number} ${displayedVersion.summary.name}`
               : expertMode
-                ? `专家分步模式 · ${mode === 'check' ? '合规检查' : EXPERT_STEPS[view]}`
-                : '小白 3 步一键二创'}
+                ? `专业分步版 · ${mode === 'check' ? '合规检查' : EXPERT_STEPS[view]}`
+                : '小白一键版 · 3 步出稿'}
           </h3>
+          {displayedVersion && (
+            <p className="text-xs text-slate-500">
+              当前正在查看已保存版本；点击右侧「专业分步版」或「小白一键版」可返回二创工作区继续创作。
+            </p>
+          )}
         </div>
-        {!displayedVersion && (
+        <div className="inline-flex rounded-xl border border-slate-300 bg-white p-1 shadow-xs" role="tablist" aria-label="工作模式切换">
           <button
             type="button"
-            aria-pressed={expertMode}
-            onClick={() => setExpertMode((v) => !v)}
-            className={`min-h-[40px] rounded-lg border px-3 py-1.5 text-xs font-semibold transition ${
-              expertMode
-                ? 'border-indigo-500 bg-indigo-50 text-indigo-800'
-                : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-100'
+            role="tab"
+            aria-selected={!displayedVersion && !expertMode}
+            onClick={() => {
+              if (displayedVersion) onShowCandidate?.();
+              setExpertMode(false);
+            }}
+            className={`min-h-[38px] rounded-lg px-3.5 py-1.5 text-xs font-semibold transition ${
+              !displayedVersion && !expertMode
+                ? 'bg-emerald-600 text-white shadow-xs'
+                : 'text-slate-700 hover:bg-slate-100'
             }`}
           >
-            {expertMode ? '切回小白 3 步模式' : '专家分步模式'}
+            小白一键版
           </button>
-        )}
+          <button
+            type="button"
+            role="tab"
+            aria-selected={!displayedVersion && expertMode}
+            onClick={() => {
+              if (displayedVersion) onShowCandidate?.();
+              setExpertMode(true);
+            }}
+            className={`min-h-[38px] rounded-lg px-3.5 py-1.5 text-xs font-semibold transition ${
+              !displayedVersion && expertMode
+                ? 'bg-indigo-600 text-white shadow-xs'
+                : 'text-slate-700 hover:bg-slate-100'
+            }`}
+          >
+            专业分步版（1→6步）
+          </button>
+        </div>
       </div>
 
       {/* Expert 6-Step Nav */}
@@ -853,7 +878,7 @@ export default function BookRecreationPanel({
         </nav>
       )}
 
-      <div className="mx-auto w-full max-w-4xl space-y-5 p-4 sm:p-6">
+      <div className="w-full space-y-5 p-4 sm:p-6">
         {!displayedVersion && error && (
           <p role="alert" className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-800">
             {error}
@@ -934,8 +959,8 @@ export default function BookRecreationPanel({
 
             {displayedVersion.detail ? (
               editingVersion ? (
-                <div className="space-y-4">
-                  <div className="rounded-xl border border-indigo-200 bg-white p-3 space-y-2">
+                <div className="grid gap-5 xl:grid-cols-12 items-start">
+                  <div className="xl:col-span-8 rounded-xl border border-indigo-200 bg-white p-3 space-y-2">
                     <label className="block text-xs font-semibold text-slate-700">正文内容（可直接修改，覆盖当前版本）</label>
                     <textarea
                       className="wb-input h-[52vh] max-h-[540px] min-h-[280px] w-full overflow-y-auto text-base leading-relaxed"
@@ -944,7 +969,8 @@ export default function BookRecreationPanel({
                       onChange={(e) => onVersionDraftChange?.({ ...versionDraft, working_text: e.target.value })}
                     />
                   </div>
-                  <div className="grid gap-3 sm:grid-cols-2">
+                  <div className="xl:col-span-4 space-y-4 rounded-xl border border-slate-200 bg-slate-50/70 p-4">
+                    <h4 className="text-sm font-bold text-slate-900">封面与保存</h4>
                     <label className="block space-y-1 text-xs font-semibold text-slate-700">
                       <span>封面大字</span>
                       <input
@@ -965,60 +991,79 @@ export default function BookRecreationPanel({
                         onChange={(e) => onVersionDraftChange?.({ ...versionDraft, cover_sub_title: e.target.value })}
                       />
                     </label>
-                  </div>
-                  <div className="flex flex-wrap justify-end gap-2">
-                    <button
-                      type="button"
-                      disabled={savingVersion}
-                      onClick={onCancelEditVersion}
-                      className="wb-btn-secondary min-h-[44px]"
-                    >
-                      取消
-                    </button>
-                    <button
-                      type="button"
-                      disabled={savingVersion || !versionDraft?.working_text?.trim()}
-                      onClick={onSaveEditVersion}
-                      className="wb-btn-primary min-h-[44px]"
-                    >
-                      {savingVersion ? '保存中…' : `覆盖保存 V${displayedVersion.summary.number}`}
-                    </button>
+                    <div className="flex flex-wrap justify-end gap-2 pt-2">
+                      <button
+                        type="button"
+                        disabled={savingVersion}
+                        onClick={onCancelEditVersion}
+                        className="wb-btn-secondary min-h-[44px]"
+                      >
+                        取消
+                      </button>
+                      <button
+                        type="button"
+                        disabled={savingVersion || !versionDraft?.working_text?.trim()}
+                        onClick={onSaveEditVersion}
+                        className="wb-btn-primary min-h-[44px]"
+                      >
+                        {savingVersion ? '保存中…' : `覆盖保存 V${displayedVersion.summary.number}`}
+                      </button>
+                    </div>
                   </div>
                 </div>
               ) : (
-                <div className="space-y-4">
-                  <ShotTextBox
-                    text={displayedVersion.detail.working_text}
-                    largeText={largeText}
-                    onToggleLarge={() => setLargeText((v) => !v)}
-                    speaking={speaking}
-                    onToggleSpeak={() => toggleSpeak(displayedVersion.detail.working_text)}
-                    extraRight={onStartEditVersion && (
-                      <button
-                        type="button"
-                        onClick={onStartEditVersion}
-                        className="min-h-[36px] rounded-lg border border-indigo-300 bg-indigo-50 px-3 py-1 text-xs font-semibold text-indigo-800 hover:bg-indigo-100"
-                      >
-                        编辑正文
-                      </button>
-                    )}
-                  />
-                  {(displayedVersion.detail.cover_main_title || displayedVersion.detail.cover_sub_title) && (
-                    <div className="rounded-xl border border-slate-200 bg-slate-50 px-4 py-3 text-sm">
-                      <span className="font-semibold text-slate-800">封面标题：</span>
-                      {displayedVersion.detail.cover_main_title && (
-                        <strong className="mr-3 text-slate-900">{displayedVersion.detail.cover_main_title}</strong>
+                <div className="grid gap-5 xl:grid-cols-12 items-start">
+                  <div className="xl:col-span-8">
+                    <ShotTextBox
+                      text={displayedVersion.detail.working_text}
+                      largeText={largeText}
+                      onToggleLarge={() => setLargeText((v) => !v)}
+                      speaking={speaking}
+                      onToggleSpeak={() => toggleSpeak(displayedVersion.detail.working_text)}
+                      extraRight={onStartEditVersion && (
+                        <button
+                          type="button"
+                          onClick={onStartEditVersion}
+                          className="min-h-[36px] rounded-lg border border-indigo-300 bg-indigo-50 px-3 py-1 text-xs font-semibold text-indigo-800 hover:bg-indigo-100"
+                        >
+                          编辑正文
+                        </button>
                       )}
-                      {displayedVersion.detail.cover_sub_title && (
-                        <span className="text-slate-600">{displayedVersion.detail.cover_sub_title}</span>
-                      )}
+                    />
+                  </div>
+                  <div className="xl:col-span-4 space-y-3">
+                    <div className="rounded-xl border border-slate-200 bg-slate-50 p-4 space-y-2 text-xs text-slate-700">
+                      <div className="text-sm font-bold text-slate-900">版本体检摘要</div>
+                      <div className="grid grid-cols-2 gap-2 pt-1">
+                        <div className="rounded-lg bg-white p-2.5 border border-slate-200">
+                          <div className="text-slate-500">有效字数</div>
+                          <div className="mt-0.5 text-base font-bold text-slate-900">{metrics.chars} 字</div>
+                        </div>
+                        <div className="rounded-lg bg-white p-2.5 border border-slate-200">
+                          <div className="text-slate-500">预计配音</div>
+                          <div className="mt-0.5 text-base font-bold text-slate-900">{metrics.estSeconds} 秒</div>
+                        </div>
+                        <div className="rounded-lg bg-white p-2.5 border border-slate-200">
+                          <div className="text-slate-500">平均句长</div>
+                          <div className="mt-0.5 text-base font-bold text-slate-900">{metrics.avgSentence} 字</div>
+                        </div>
+                        <div className="rounded-lg bg-white p-2.5 border border-slate-200">
+                          <div className="text-slate-500">分镜数</div>
+                          <div className="mt-0.5 text-base font-bold text-slate-900">{metrics.shotCount} 镜</div>
+                        </div>
+                      </div>
                     </div>
-                  )}
-                  <div className="flex flex-wrap gap-3 rounded-xl border border-slate-200 bg-slate-50 px-4 py-2.5 text-xs text-slate-600">
-                    <span>共 {metrics.chars} 字</span>
-                    <span>约 {metrics.estSeconds} 秒口播</span>
-                    <span>平均句长 {metrics.avgSentence} 字</span>
-                    <span>{metrics.shotCount} 镜</span>
+                    {(displayedVersion.detail.cover_main_title || displayedVersion.detail.cover_sub_title) && (
+                      <div className="rounded-xl border border-slate-200 bg-slate-50 p-4 text-sm space-y-1">
+                        <div className="text-xs font-semibold text-slate-500">配套封面标题</div>
+                        {displayedVersion.detail.cover_main_title && (
+                          <div className="font-bold text-slate-900">{displayedVersion.detail.cover_main_title}</div>
+                        )}
+                        {displayedVersion.detail.cover_sub_title && (
+                          <div className="text-xs text-slate-600">{displayedVersion.detail.cover_sub_title}</div>
+                        )}
+                      </div>
+                    )}
                   </div>
                 </div>
               )
@@ -1030,65 +1075,155 @@ export default function BookRecreationPanel({
           </div>
         )}
 
-        {/* SIMPLE 3-STEP MODE */}
+        {/* SIMPLE 3-STEP MODE (Widescreen Left-Right Split) */}
         {!displayedVersion && !expertMode && (
-          <div className="space-y-6">
-            {/* Step 1: 18px source text box + corrections + conflicts */}
-            <div className="space-y-2">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <label htmlFor="simple-source-text" className="text-base font-bold text-slate-900">
-                  ① 粘贴参考原稿
-                </label>
-                {project.draft_text?.trim() && (
-                  <select
-                    aria-label="选择稿件来源"
-                    className="wb-select min-h-[40px] text-xs"
-                    value={sourceMode}
-                    disabled={off}
-                    onChange={(e) => {
-                      setSourceMode(e.target.value);
-                      markFieldChanged();
-                    }}
-                  >
-                    <option value="original">原始文案</option>
-                    <option value="working">当前工作稿</option>
-                  </select>
+          <div className="grid gap-6 xl:grid-cols-12 items-start">
+            {/* Left Column: Step 1 Source + Book/Track + Optional Details */}
+            <div className="space-y-4 xl:col-span-5">
+              <div className="space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <label htmlFor="simple-source-text" className="text-base font-bold text-slate-900">
+                    ① 粘贴参考原稿
+                  </label>
+                  {project.draft_text?.trim() && (
+                    <select
+                      aria-label="选择稿件来源"
+                      className="wb-select min-h-[40px] text-xs"
+                      value={sourceMode}
+                      disabled={off}
+                      onChange={(e) => {
+                        setSourceMode(e.target.value);
+                        markFieldChanged();
+                      }}
+                    >
+                      <option value="original">原始文案</option>
+                      <option value="working">当前工作稿</option>
+                    </select>
+                  )}
+                </div>
+                <textarea
+                  id="simple-source-text"
+                  disabled={off}
+                  value={source || ''}
+                  onChange={(e) => editProject({ [sourceMode === 'original' ? 'source_text' : 'draft_text']: e.target.value })}
+                  placeholder="把爆款参考文案或原稿粘贴到这里…"
+                  className="wb-input min-h-[260px] w-full text-[17px] leading-relaxed"
+                />
+                {Boolean(corrections.length) && (
+                  <div className="rounded-xl border border-emerald-200 bg-emerald-50/70 p-3 text-sm">
+                    <p className="font-semibold text-emerald-900">已自动发现并修正错别字/表达：</p>
+                    <ul className="mt-1.5 space-y-1">
+                      {corrections.map((item, idx) => (
+                        <li key={idx} className="text-slate-800">
+                          <span className="line-through text-rose-700">{item.wrong}</span>
+                          <span className="mx-2 text-slate-400">→</span>
+                          <span className="font-semibold text-emerald-800">{item.fixed}</span>
+                          {item.reason && <span className="ml-2 text-xs text-slate-500">({item.reason})</span>}
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+                {Boolean(conflicts.length) && (
+                  <div className="rounded-xl border border-amber-200 bg-amber-50 p-3 text-sm text-amber-900">
+                    <p className="font-semibold">原稿与商品资料存在以下冲突，请留意：</p>
+                    <ul className="mt-1 list-disc space-y-1 pl-5">
+                      {conflicts.map((item, idx) => (
+                        <li key={idx}>{typeof item === 'string' ? item : item.message || JSON.stringify(item)}</li>
+                      ))}
+                    </ul>
+                  </div>
                 )}
               </div>
-              <textarea
-                id="simple-source-text"
-                disabled={off}
-                value={source || ''}
-                onChange={(e) => editProject({ [sourceMode === 'original' ? 'source_text' : 'draft_text']: e.target.value })}
-                placeholder="把爆款参考文案或原稿粘贴到这里…"
-                className="wb-input min-h-[180px] w-full text-[18px] leading-relaxed"
-              />
-              {Boolean(corrections.length) && (
-                <div className="rounded-xl border border-emerald-200 bg-emerald-50/70 p-3 text-sm">
-                  <p className="font-semibold text-emerald-900">已自动发现并修正错别字/表达：</p>
-                  <ul className="mt-1.5 space-y-1">
-                    {corrections.map((item, idx) => (
-                      <li key={idx} className="text-slate-800">
-                        <span className="line-through text-rose-700">{item.wrong}</span>
-                        <span className="mx-2 text-slate-400">→</span>
-                        <span className="font-semibold text-emerald-800">{item.fixed}</span>
-                        {item.reason && <span className="ml-2 text-xs text-slate-500">({item.reason})</span>}
-                      </li>
+
+              <div className="grid gap-3 sm:grid-cols-2">
+                <label className="block space-y-1">
+                  <span className="text-sm font-semibold text-slate-800">书名（选填）</span>
+                  <input
+                    className="wb-input min-h-[44px] w-full text-base"
+                    disabled={off}
+                    placeholder="例如：认知觉醒"
+                    value={project.book_name || ''}
+                    onChange={(e) => editProject({ book_name: e.target.value })}
+                  />
+                </label>
+                <label className="block space-y-1">
+                  <span className="text-sm font-semibold text-slate-800">内容赛道</span>
+                  <select
+                    className="wb-select min-h-[44px] w-full text-base"
+                    disabled={off}
+                    value={brief.track || 'auto'}
+                    onChange={(e) => updateBrief({ track: e.target.value })}
+                  >
+                    {TRACK_OPTIONS.map((opt) => (
+                      <option key={opt.value} value={opt.value}>{opt.label}</option>
                     ))}
-                  </ul>
-                </div>
-              )}
-              {Boolean(conflicts.length) && (
-                <div className="rounded-xl border border-amber-200 bg-amber-50 p-3 text-sm text-amber-900">
-                  <p className="font-semibold">原稿与商品资料存在以下冲突，请留意：</p>
-                  <ul className="mt-1 list-disc space-y-1 pl-5">
-                    {conflicts.map((item, idx) => (
-                      <li key={idx}>{typeof item === 'string' ? item : item.message || JSON.stringify(item)}</li>
+                  </select>
+                </label>
+              </div>
+
+              <details className="rounded-xl border border-slate-200 p-3">
+                <summary className="min-h-[36px] cursor-pointer text-sm font-semibold text-slate-800 flex items-center">
+                  补充卖点与购买入口（选填）
+                </summary>
+                <div className="mt-3 space-y-3">
+                  <div className="grid gap-3 sm:grid-cols-2">
+                    <label className="block space-y-1">
+                      <span className="text-xs font-semibold">已核实的卖点</span>
+                      <textarea
+                        className="wb-input w-full text-sm"
+                        rows={2}
+                        maxLength={1200}
+                        disabled={off}
+                        value={brief.selling_points || ''}
+                        onChange={(e) => updateBrief({ selling_points: e.target.value })}
+                      />
+                    </label>
+                    <label className="block space-y-1">
+                      <span className="text-xs font-semibold">实际购买入口</span>
+                      <textarea
+                        className="wb-input w-full text-sm"
+                        rows={2}
+                        maxLength={500}
+                        disabled={off}
+                        placeholder="如：左下角小黄车 / 主页橱窗"
+                        value={brief.purchase_entry || ''}
+                        onChange={(e) => updateBrief({ purchase_entry: e.target.value })}
+                      />
+                    </label>
+                  </div>
+                  <div className="grid gap-3 sm:grid-cols-2">
+                    {BRIEF_EXTRA_FIELDS.map(([key, label, limit]) => (
+                      <label key={key} className="block space-y-1">
+                        <span className="text-xs">{label}</span>
+                        <input
+                          className="wb-input min-h-[40px] w-full text-sm"
+                          disabled={off}
+                          value={brief[key] || ''}
+                          maxLength={limit}
+                          onChange={(e) => updateBrief({ [key]: e.target.value })}
+                        />
+                      </label>
                     ))}
-                  </ul>
+                    <label className="block space-y-1 sm:col-span-2">
+                      <span className="text-xs">文案模型</span>
+                      <select
+                        className="wb-select min-h-[40px] w-full text-sm"
+                        disabled={off}
+                        value={project.llm_models?.copy || ''}
+                        onChange={(e) => editProject({ llm_models: { ...project.llm_models, copy: e.target.value } })}
+                      >
+                        <option value="">跟随工作台默认</option>
+                        {llmModels.map((m) => <option key={m.value} value={m.value}>{m.label}</option>)}
+                      </select>
+                    </label>
+                  </div>
                 </div>
-              )}
+              </details>
             </div>
+
+            {/* Right Column: Step 2 Mode + Step 3 CTA + Results */}
+            <div className="space-y-5 xl:col-span-7">
 
             {/* Step 2: 4+4 mode cards, mode-specific inputs, book name, 4-track selector */}
             <div className="space-y-3">
@@ -1219,90 +1354,6 @@ export default function BookRecreationPanel({
                 </div>
               )}
 
-              <div className="grid gap-3 sm:grid-cols-2">
-                <label className="block space-y-1">
-                  <span className="text-sm font-semibold text-slate-800">书名（选填）</span>
-                  <input
-                    className="wb-input min-h-[44px] w-full text-base"
-                    disabled={off}
-                    placeholder="例如：认知觉醒"
-                    value={project.book_name || ''}
-                    onChange={(e) => editProject({ book_name: e.target.value })}
-                  />
-                </label>
-                <label className="block space-y-1">
-                  <span className="text-sm font-semibold text-slate-800">内容赛道</span>
-                  <select
-                    className="wb-select min-h-[44px] w-full text-base"
-                    disabled={off}
-                    value={brief.track || 'auto'}
-                    onChange={(e) => updateBrief({ track: e.target.value })}
-                  >
-                    {TRACK_OPTIONS.map((opt) => (
-                      <option key={opt.value} value={opt.value}>{opt.label}</option>
-                    ))}
-                  </select>
-                </label>
-              </div>
-
-              <details className="rounded-xl border border-slate-200 p-3">
-                <summary className="min-h-[36px] cursor-pointer text-sm font-semibold text-slate-800 flex items-center">
-                  补充卖点与购买入口（选填）
-                </summary>
-                <div className="mt-3 space-y-3">
-                  <div className="grid gap-3 sm:grid-cols-2">
-                    <label className="block space-y-1">
-                      <span className="text-xs font-semibold">已核实的卖点</span>
-                      <textarea
-                        className="wb-input w-full text-sm"
-                        rows={2}
-                        maxLength={1200}
-                        disabled={off}
-                        value={brief.selling_points || ''}
-                        onChange={(e) => updateBrief({ selling_points: e.target.value })}
-                      />
-                    </label>
-                    <label className="block space-y-1">
-                      <span className="text-xs font-semibold">实际购买入口</span>
-                      <textarea
-                        className="wb-input w-full text-sm"
-                        rows={2}
-                        maxLength={500}
-                        disabled={off}
-                        placeholder="如：左下角小黄车 / 主页橱窗"
-                        value={brief.purchase_entry || ''}
-                        onChange={(e) => updateBrief({ purchase_entry: e.target.value })}
-                      />
-                    </label>
-                  </div>
-                  <div className="grid gap-3 sm:grid-cols-3">
-                    {BRIEF_EXTRA_FIELDS.map(([key, label, limit]) => (
-                      <label key={key} className="block space-y-1">
-                        <span className="text-xs">{label}</span>
-                        <input
-                          className="wb-input min-h-[40px] w-full text-sm"
-                          disabled={off}
-                          value={brief[key] || ''}
-                          maxLength={limit}
-                          onChange={(e) => updateBrief({ [key]: e.target.value })}
-                        />
-                      </label>
-                    ))}
-                    <label className="block space-y-1">
-                      <span className="text-xs">文案模型</span>
-                      <select
-                        className="wb-select min-h-[40px] w-full text-sm"
-                        disabled={off}
-                        value={project.llm_models?.copy || ''}
-                        onChange={(e) => editProject({ llm_models: { ...project.llm_models, copy: e.target.value } })}
-                      >
-                        <option value="">跟随工作台默认</option>
-                        {llmModels.map((m) => <option key={m.value} value={m.value}>{m.label}</option>)}
-                      </select>
-                    </label>
-                  </div>
-                </div>
-              </details>
             </div>
 
             {/* Step 3: Big emerald CTA */}
@@ -1477,6 +1528,7 @@ export default function BookRecreationPanel({
                 </div>
               </form>
             )}
+            </div>
           </div>
         )}
 
@@ -1484,7 +1536,8 @@ export default function BookRecreationPanel({
         {!displayedVersion && expertMode && (
           <>
             {view === 0 && (
-              <>
+              <div className="grid gap-6 xl:grid-cols-12 items-start">
+                <div className="xl:col-span-7 space-y-4">
                 <fieldset disabled={off} className="space-y-4">
                   <div className="grid gap-3 md:grid-cols-3">
                     <label className="space-y-1">
@@ -1598,20 +1651,6 @@ export default function BookRecreationPanel({
                     </div>
                   </details>
                 </fieldset>
-                {sourceReview && (
-                  <div className="space-y-3 rounded-lg bg-slate-50 p-4">
-                    <h4 className="font-semibold text-slate-900">检查结果</h4>
-                    <ReviewDetails review={sourceReview} />
-                    {Boolean(sourceReview.facts?.length) && mode === 'recreate' && (
-                      <>
-                        <h4 className="font-semibold">可保留的内容</h4>
-                        <ul className="list-disc space-y-1 pl-5">
-                          {sourceReview.facts.map((item, idx) => <li key={idx}>{item}</li>)}
-                        </ul>
-                      </>
-                    )}
-                  </div>
-                )}
                 <div className="flex flex-wrap justify-end gap-2">
                   <button
                     type="button"
@@ -1627,7 +1666,28 @@ export default function BookRecreationPanel({
                     </button>
                   )}
                 </div>
-              </>
+                </div>
+                <div className="xl:col-span-5">
+                {sourceReview ? (
+                  <div className="space-y-3 rounded-xl border border-slate-200 bg-slate-50 p-4">
+                    <h4 className="font-semibold text-slate-900">检查结果</h4>
+                    <ReviewDetails review={sourceReview} />
+                    {Boolean(sourceReview.facts?.length) && mode === 'recreate' && (
+                      <>
+                        <h4 className="font-semibold">可保留的内容</h4>
+                        <ul className="list-disc space-y-1 pl-5">
+                          {sourceReview.facts.map((item, idx) => <li key={idx}>{item}</li>)}
+                        </ul>
+                      </>
+                    )}
+                  </div>
+                ) : (
+                  <div className="rounded-xl border border-dashed border-slate-200 bg-slate-50/50 p-6 text-sm text-slate-500">
+                    点击左侧「开始检查」后，原稿风险、错别字纠错与可保留事实将显示在这里，方便左右对照。
+                  </div>
+                )}
+                </div>
+              </div>
             )}
 
             {prerequisite !== null && (

@@ -27,6 +27,7 @@ _env_site = os.environ.get("BINGVBOX_RUNTIME_SITE_PACKAGES")
 VENV_SITE_PACKAGES = Path(_env_site) if _env_site else _DEFAULT_FALLBACK_VENV
 from studio_storage import startup_data_directory, storage_lease
 from studio_queue import QueueStore, submission
+from studio_copy_store import CopyLibraryStore
 from app.codex_image import find_codex_executable
 
 DEFAULT_DATA_DIR = Path.home() / "Documents" / "BingVBox Studio" / "data"
@@ -162,6 +163,7 @@ class StudioStore(Store):
         self._mirror_locks_guard = threading.Lock()
         self._mirror_locks = WeakValueDictionary()
         self._pending_mirrors: set[str] = set()
+        self.copy_store = CopyLibraryStore(self.connect)
 
     @property
     def _candidate_dir(self) -> Path:
@@ -550,6 +552,22 @@ class StudioStore(Store):
         project._stored_snapshot = data
         project._pending_studio_settings = {}
         if document:
+            meta = settings.get("studio_copy_meta") if isinstance(settings.get("studio_copy_meta"), dict) else None
+            prog = settings.get("studio_copy_progress") if isinstance(settings.get("studio_copy_progress"), dict) else None
+            self.copy_store.upsert_document(
+                project.id,
+                str(project.title or "未命名文案"),
+                str(project.book_name or ""),
+                stamp,
+                origin_project_id=str(meta.get("origin_project_id") or "") if meta else None,
+                origin_project_title=str(meta.get("origin_project_title") or "") if meta else None,
+                progress=prog,
+                meta=meta,
+            )
+            if isinstance(settings.get("studio_copy_versions"), list):
+                for entry in settings["studio_copy_versions"]:
+                    if isinstance(entry, dict) and entry.get("id"):
+                        self.copy_store.overwrite_version(project.id, entry)
             return
         self._publish_project_mirror(project.id)
         archive_changed = "studio_archive_root" in settings
@@ -990,6 +1008,46 @@ ACTIVE_TASK_STATUSES = EXECUTING_TASK_STATUSES | {"queued"}
 RECOVERABLE_TASK_STATUSES = ACTIVE_TASK_STATUSES | {"pending"}
 
 
+class TaskEventBus:
+    """In-process pub/sub bus for streaming task updates over SSE."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._subscribers: list[tuple[asyncio.AbstractEventLoop, asyncio.Queue[dict[str, Any]]]] = []
+
+    def subscribe(self) -> asyncio.Queue[dict[str, Any]]:
+        loop = asyncio.get_running_loop()
+        q: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=256)
+        with self._lock:
+            self._subscribers.append((loop, q))
+        return q
+
+    def unsubscribe(self, q: asyncio.Queue[dict[str, Any]]) -> None:
+        with self._lock:
+            self._subscribers = [(lp, sq) for lp, sq in self._subscribers if sq is not q]
+
+    def publish(self, event: dict[str, Any]) -> None:
+        with self._lock:
+            subs = list(self._subscribers)
+        for loop, q in subs:
+            if loop.is_closed():
+                continue
+            def _put(queue=q, item=event):
+                if queue.full():
+                    try:
+                        queue.get_nowait()
+                    except asyncio.QueueEmpty:
+                        pass
+                try:
+                    queue.put_nowait(item)
+                except asyncio.QueueFull:
+                    pass
+            try:
+                loop.call_soon_threadsafe(_put)
+            except RuntimeError:
+                continue
+
+
 class TaskManager:
     """Run tasks in this process and retain their records across restarts."""
 
@@ -1001,6 +1059,7 @@ class TaskManager:
         self._tokens: dict[str, CancelToken] = {}
         self._durable_checks: dict[str, Callable[[], bool]] = {}
         self.on_plan_change: Callable[[], None] | None = None
+        self.events = TaskEventBus()
         self._suspended = False
         self._lock = threading.RLock()
         self._journal_summary_lock = threading.Lock()
@@ -1086,6 +1145,18 @@ class TaskManager:
             logger.exception("Could not write task record %s", record["id"])
         if self.on_plan_change and record.get("plan_owner") and record["status"] not in ACTIVE_TASK_STATUSES:
             self.on_plan_change()
+        self.events.publish({
+            "id": record.get("id", ""),
+            "type": record.get("type", ""),
+            "project_id": record.get("project_id", ""),
+            "status": record.get("status", ""),
+            "phase": record.get("phase", ""),
+            "percent": record.get("percent", 0),
+            "progress": record.get("progress", 0),
+            "message": record.get("message", ""),
+            "error": record.get("error", ""),
+            "updated": record.get("updated", ""),
+        })
 
     def recover(self) -> None:
         for path in self._journal_dir.glob("*.json"):

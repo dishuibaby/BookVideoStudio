@@ -391,7 +391,7 @@ export default function CopyLibraryPage({
   };
 
   return (
-    <div className="mx-auto max-w-[1680px] space-y-3">
+    <div className="mx-auto w-full max-w-[1920px] space-y-3">
       <header className="wb-card flex flex-wrap items-center justify-between gap-3 p-4">
         <div>
           <h1 className="text-lg font-bold text-slate-800">图书二创</h1>
@@ -451,7 +451,7 @@ export default function CopyLibraryPage({
         </p>
       )}
 
-      <div className="grid items-start gap-3 lg:grid-cols-[minmax(175px,215px)_minmax(0,1fr)]">
+      <div className="grid items-start gap-4 lg:grid-cols-[220px_minmax(0,1fr)]">
         <aside className="wb-card overflow-hidden" aria-label="文案库">
           <h2 className="border-b border-slate-200 px-3 py-2 text-sm font-bold text-slate-800">文案库</h2>
           <div className="max-h-[70vh] overflow-y-auto divide-y divide-slate-200">
