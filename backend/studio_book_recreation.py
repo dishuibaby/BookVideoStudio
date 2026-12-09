@@ -337,6 +337,15 @@ def build_write_prompt(brief: dict, quick_tune: str = "", *, episode_position: s
     if raw_track and raw_track not in tracks:
         parts.append(f"\n- 自定义赛道补充要求：{raw_track}")
 
+    entry = (brief or {}).get("purchase_entry", "").strip()
+    if entry:
+        parts.append(
+            f"\n【购买入口与卖点承接】实际购买入口为「{entry}」（注意：“橱窗”等仅是入口类型，不要干巴巴只说入口名称）。"
+            f"带货收束时，先结合已提供的卖点或从原稿中提炼出的真实主题价值、情感共鸣与阅读收获，"
+            f"用自然诚恳的口播话术讲清这本书值得放进床头或送老友的理由，再顺势引导去「{entry}」查看；"
+            "严禁虚构原稿和资料里未提及的价格、优惠、库存或功效承诺。"
+        )
+
     if episode_position == "part2":
         parts.append(
             "\n【下集前情承接规则】当前稿件属于连载「下集」："
@@ -396,8 +405,8 @@ def parse_draft_review(data, draft, brief):
     for pattern, risk in (
         (_PLACEHOLDER, "候选正文、开头或标题含有占位或省略提示。"),
         (_LIKE_REQUEST, "候选仍含固定互动口令。"),
-        (_UNVERIFIED_OFFER if not (brief["selling_points"] and brief["purchase_entry"]) else None,
-         "商品资料不齐，候选仍含商品承诺或购买入口。"),
+        (_UNVERIFIED_OFFER if not brief["purchase_entry"] else None,
+         "尚未选择购买入口，候选仍含商品承诺或购买入口。"),
     ):
         match = pattern.search(text) if pattern else None
         if match:

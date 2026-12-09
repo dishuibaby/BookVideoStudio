@@ -6,8 +6,9 @@ const BRIEF_EXTRA_FIELDS = [
   ['author', '作者', 80],
   ['edition', '商品版本', 120],
   ['audience', '受众', 120],
-  ['target', '目标篇幅或时长', 120],
 ];
+
+const PURCHASE_ENTRY_PRESETS = ['橱窗', '左下角购买链接'];
 
 const TRACK_OPTIONS = [
   { value: 'auto', label: '自动识别' },
@@ -819,12 +820,32 @@ export default function BookRecreationPanel({
                   value={brief.selling_points || ''}
                   onChange={(e) => updateBrief({ selling_points: e.target.value })}
                 />
-                <input
-                  className="wb-input min-h-[36px] text-xs"
-                  placeholder="购买入口（如：左下角小黄车）"
-                  value={brief.purchase_entry || ''}
-                  onChange={(e) => updateBrief({ purchase_entry: e.target.value })}
-                />
+                <div className="space-y-1.5">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="text-[11px] font-semibold text-slate-700">购买入口：</span>
+                    {PURCHASE_ENTRY_PRESETS.map((preset) => (
+                      <button
+                        key={preset}
+                        type="button"
+                        disabled={off}
+                        onClick={() => updateBrief({ purchase_entry: preset })}
+                        className={`rounded-md border px-2 py-0.5 text-[11px] font-semibold transition ${
+                          brief.purchase_entry === preset
+                            ? 'border-indigo-500 bg-indigo-50 text-indigo-800'
+                            : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-50'
+                        }`}
+                      >
+                        {preset}
+                      </button>
+                    ))}
+                  </div>
+                  <input
+                    className="wb-input min-h-[34px] text-xs"
+                    placeholder="或自定义入口（如：橱窗 / 左下角购买链接）"
+                    value={brief.purchase_entry || ''}
+                    onChange={(e) => updateBrief({ purchase_entry: e.target.value })}
+                  />
+                </div>
               </div>
               <div className="flex justify-end">
                 <button
@@ -888,21 +909,62 @@ export default function BookRecreationPanel({
 
   return (
     <section className="wb-card overflow-hidden text-sm text-slate-700" aria-label="图书二创工作区">
-      {/* Compact Top Mode Bar */}
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 bg-slate-50 px-4 py-2">
+      {/* Compact Top Mode Bar with inline Book / Track / Target / Model */}
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 bg-slate-50 px-3.5 py-2">
         <div className="flex flex-wrap items-center gap-2 min-w-0">
-          <h3 ref={heading} tabIndex={-1} className="text-sm font-bold text-slate-900">
+          <h3 ref={heading} tabIndex={-1} className="text-sm font-bold text-slate-900 shrink-0">
             {displayedVersion
               ? `版本详情 · V${displayedVersion.summary.number} ${displayedVersion.summary.name}`
               : expertMode
                 ? `专业分步版 · ${mode === 'check' ? '合规检查' : EXPERT_STEPS[view]}`
-                : '小白一键版 · 3 步出稿'}
+                : '小白一键版'}
           </h3>
           {displayedVersion && displayedVersion.detail && (
-            <span className="text-xs text-slate-500">
+            <span className="text-xs text-slate-500 shrink-0">
               · {countChars(editingVersion ? versionDraft?.working_text : displayedVersion.detail.working_text)} 字
             </span>
           )}
+          <div className="flex flex-wrap items-center gap-1.5 text-xs">
+            <input
+              aria-label="书名"
+              className="wb-input h-[30px] w-28 sm:w-32 py-0.5 px-2 text-xs"
+              disabled={off}
+              placeholder="书名（选填）"
+              value={project.book_name || ''}
+              onChange={(e) => editProject({ book_name: e.target.value })}
+            />
+            <select
+              aria-label="内容赛道"
+              className="wb-select h-[30px] w-28 sm:w-32 py-0.5 px-2 text-xs"
+              disabled={off}
+              value={brief.track || 'auto'}
+              onChange={(e) => updateBrief({ track: e.target.value })}
+            >
+              {TRACK_OPTIONS.map((opt) => (
+                <option key={opt.value} value={opt.value}>{opt.label}</option>
+              ))}
+            </select>
+            <input
+              aria-label="目标篇幅"
+              className="wb-input h-[30px] w-20 sm:w-24 py-0.5 px-2 text-xs"
+              disabled={off}
+              maxLength={120}
+              placeholder="篇幅/时长"
+              title="目标篇幅或时长，例如：10分钟、1500字"
+              value={brief.target || ''}
+              onChange={(e) => updateBrief({ target: e.target.value })}
+            />
+            <select
+              aria-label="文案模型"
+              className="wb-select h-[30px] w-36 sm:w-44 py-0.5 px-2 text-xs"
+              disabled={off}
+              value={project.llm_models?.copy || ''}
+              onChange={(e) => editProject({ llm_models: { ...project.llm_models, copy: e.target.value } })}
+            >
+              <option value="">模型：跟随默认</option>
+              {llmModels.map((m) => <option key={m.value} value={m.value}>{m.label}</option>)}
+            </select>
+          </div>
         </div>
         <div className="inline-flex rounded-lg border border-slate-300 bg-white p-0.5 shadow-xs" role="tablist" aria-label="工作模式切换">
           {hasSavedVersions && onOpenVersions && (
@@ -1230,32 +1292,6 @@ export default function BookRecreationPanel({
                 )}
               </div>
 
-              <div className="grid gap-3 sm:grid-cols-2">
-                <label className="block space-y-1">
-                  <span className="text-sm font-semibold text-slate-800">书名（选填）</span>
-                  <input
-                    className="wb-input min-h-[44px] w-full text-base"
-                    disabled={off}
-                    placeholder="例如：认知觉醒"
-                    value={project.book_name || ''}
-                    onChange={(e) => editProject({ book_name: e.target.value })}
-                  />
-                </label>
-                <label className="block space-y-1">
-                  <span className="text-sm font-semibold text-slate-800">内容赛道</span>
-                  <select
-                    className="wb-select min-h-[44px] w-full text-base"
-                    disabled={off}
-                    value={brief.track || 'auto'}
-                    onChange={(e) => updateBrief({ track: e.target.value })}
-                  >
-                    {TRACK_OPTIONS.map((opt) => (
-                      <option key={opt.value} value={opt.value}>{opt.label}</option>
-                    ))}
-                  </select>
-                </label>
-              </div>
-
               <details className="rounded-xl border border-slate-200 p-3">
                 <summary className="min-h-[36px] cursor-pointer text-sm font-semibold text-slate-800 flex items-center">
                   补充卖点与购买入口（选填）
@@ -1263,30 +1299,50 @@ export default function BookRecreationPanel({
                 <div className="mt-3 space-y-3">
                   <div className="grid gap-3 sm:grid-cols-2">
                     <label className="block space-y-1">
-                      <span className="text-xs font-semibold">已核实的卖点</span>
+                      <span className="text-xs font-semibold">已核实的卖点（留空将从原文提炼）</span>
                       <textarea
                         className="wb-input w-full text-sm"
                         rows={2}
                         maxLength={1200}
                         disabled={off}
+                        placeholder="留空时，AI 会自动从原稿提炼真实主题价值与卖点"
                         value={brief.selling_points || ''}
                         onChange={(e) => updateBrief({ selling_points: e.target.value })}
                       />
                     </label>
-                    <label className="block space-y-1">
-                      <span className="text-xs font-semibold">实际购买入口</span>
-                      <textarea
-                        className="wb-input w-full text-sm"
-                        rows={2}
+                    <div className="space-y-1.5">
+                      <span className="block text-xs font-semibold">实际购买入口</span>
+                      <div className="flex flex-wrap gap-1.5">
+                        {PURCHASE_ENTRY_PRESETS.map((preset) => (
+                          <button
+                            key={preset}
+                            type="button"
+                            disabled={off}
+                            onClick={() => updateBrief({ purchase_entry: preset })}
+                            className={`rounded-lg border px-2.5 py-1 text-xs font-semibold transition ${
+                              brief.purchase_entry === preset
+                                ? 'border-indigo-500 bg-indigo-50 text-indigo-800'
+                                : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-50'
+                            }`}
+                          >
+                            {preset}
+                          </button>
+                        ))}
+                      </div>
+                      <input
+                        className="wb-input min-h-[36px] w-full text-sm"
                         maxLength={500}
                         disabled={off}
-                        placeholder="如：左下角小黄车 / 主页橱窗"
+                        placeholder="选择上方入口或自定义（如：橱窗 / 左下角购买链接）"
                         value={brief.purchase_entry || ''}
                         onChange={(e) => updateBrief({ purchase_entry: e.target.value })}
                       />
-                    </label>
+                      <p className="text-[11px] text-slate-500">
+                        提示：选「橱窗」时，AI 会自动结合原文提炼的卖点用自然口播话术引导，不会干巴巴只说“去橱窗”。
+                      </p>
+                    </div>
                   </div>
-                  <div className="grid gap-3 sm:grid-cols-2">
+                  <div className="grid gap-3 sm:grid-cols-3">
                     {BRIEF_EXTRA_FIELDS.map(([key, label, limit]) => (
                       <label key={key} className="block space-y-1">
                         <span className="text-xs">{label}</span>
@@ -1299,18 +1355,6 @@ export default function BookRecreationPanel({
                         />
                       </label>
                     ))}
-                    <label className="block space-y-1 sm:col-span-2">
-                      <span className="text-xs">文案模型</span>
-                      <select
-                        className="wb-select min-h-[40px] w-full text-sm"
-                        disabled={off}
-                        value={project.llm_models?.copy || ''}
-                        onChange={(e) => editProject({ llm_models: { ...project.llm_models, copy: e.target.value } })}
-                      >
-                        <option value="">跟随工作台默认</option>
-                        {llmModels.map((m) => <option key={m.value} value={m.value}>{m.label}</option>)}
-                      </select>
-                    </label>
                   </div>
                 </div>
               </details>
