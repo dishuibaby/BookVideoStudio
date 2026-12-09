@@ -16,7 +16,7 @@ os.environ["BINGVBOX_STUDIO_DATA_DIR"] = str(root / "data")
 sys.path.insert(0, str(workspace / "backend"))
 
 import server
-from app.codex_image import CODEX_PROFILE_ID, generate_codex_image
+from app.codex_image import CODEX_PROFILE_ID, _extract_codex_error, generate_codex_image
 from app.jobs import CancelToken, Cancelled
 
 
@@ -42,6 +42,9 @@ if "{target_mode}" == "sleep":
     sys.exit(0)
 
 if "{target_mode}" == "direct":
+    if "-c" not in args or "approval_policy=never" not in args:
+        sys.stderr.write("missing -c approval_policy=never\\n")
+        sys.exit(2)
     img = Image.new("RGB", (64, 64), (40, 120, 200))
     img.save(job_dir / "output.png")
     out_json.write_text(json.dumps({{"image_path": "output.png", "note": "done"}}), encoding="utf-8")
@@ -54,7 +57,7 @@ elif "{target_mode}" == "fallback":
         encoding="utf-8",
     )
     wrapper = root / f"fake_codex_{target_mode}.cmd"
-    wrapper.write_text(f'@"{sys.executable}" "{script}" %*\r\n', encoding="utf-8")
+    wrapper.write_text(f'@echo off\r\nchcp 65001 >nul\r\n"{sys.executable}" "{script}" %*\r\n', encoding="utf-8")
     return wrapper
 
 
@@ -118,3 +121,13 @@ def test_generate_codex_image_cancel():
     except Cancelled:
         pass
     assert not any(p.name.startswith(".codex-job-") for p in work_dir.iterdir())
+
+
+def test_extract_codex_error_prefers_json_error_over_mcp_warn():
+    stdout = "\n".join([
+        '{"type":"item.completed","item":{"id":"item_0","type":"error","message":"deprecated feature"}}',
+        '{"type":"error","message":"You\'ve hit your usage limit"}',
+        '{"type":"turn.failed","error":{"message":"You\'ve hit your usage limit"}}',
+    ]).encode("utf-8")
+    stderr = b'2026-12-09T03:44:28Z WARN codex_mcp_startup: MCP server unavailable server_name="scys-mcp"'
+    assert _extract_codex_error(stdout, stderr) == "You've hit your usage limit"

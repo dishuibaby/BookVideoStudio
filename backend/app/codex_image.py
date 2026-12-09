@@ -15,6 +15,7 @@ from PIL import Image
 from .core import uid
 
 CODEX_PROFILE_ID = "image-codex-cli"
+_NO_WINDOW_FLAGS = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
 CODEX_BASE_URL = "http://127.0.0.1/codex-cli"
 CODEX_MODEL = "codex-image"
 CODEX_PROFILE = {
@@ -72,6 +73,7 @@ def check_codex_available(executable_override: str | None = None) -> str:
         timeout=10,
         encoding="utf-8",
         errors="replace",
+        creationflags=_NO_WINDOW_FLAGS,
     )
     if proc.returncode != 0:
         err = (proc.stderr or proc.stdout or "").strip()
@@ -138,6 +140,7 @@ async def _terminate_process_tree(proc: asyncio.subprocess.Process) -> None:
                 ["taskkill", "/T", "/F", "/PID", str(proc.pid)],
                 capture_output=True,
                 timeout=5,
+                creationflags=_NO_WINDOW_FLAGS,
             )
             return
         except Exception:
@@ -146,6 +149,47 @@ async def _terminate_process_tree(proc: asyncio.subprocess.Process) -> None:
         proc.kill()
     except ProcessLookupError:
         pass
+
+
+def _extract_codex_error(stdout_bytes: bytes, stderr_bytes: bytes) -> str:
+    """Extract the most actionable error message from Codex CLI JSONL/stderr output."""
+    stdout_text = stdout_bytes.decode("utf-8", errors="replace")
+    turn_failed_msg = ""
+    top_error_msg = ""
+    for raw_line in stdout_text.splitlines():
+        line = raw_line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(event, dict):
+            continue
+        etype = event.get("type")
+        if etype == "turn.failed":
+            err = event.get("error")
+            if isinstance(err, dict) and err.get("message"):
+                turn_failed_msg = str(err["message"])
+        elif etype == "error" and event.get("message"):
+            top_error_msg = str(event["message"])
+
+    if turn_failed_msg or top_error_msg:
+        return str(turn_failed_msg or top_error_msg).strip()[:600]
+
+    raw_text = (stderr_bytes or stdout_bytes).decode("utf-8", errors="replace")
+    lines = [ln.strip() for ln in raw_text.splitlines() if ln.strip()]
+    if not lines:
+        return ""
+    error_lines = [ln for ln in lines if ln.lower().startswith("error:")]
+    if error_lines:
+        return "\n".join(error_lines)[-600:]
+    filtered = [
+        ln for ln in lines
+        if not ln.lower().startswith("warning:") and "WARN codex_mcp_startup" not in ln
+    ]
+    chosen = filtered if filtered else lines
+    return "\n".join(chosen)[-600:]
 
 
 def _resolve_generated_file(
@@ -219,6 +263,8 @@ async def generate_codex_image(
             "--skip-git-repo-check",
             "--sandbox",
             "workspace-write",
+            "-c",
+            "approval_policy=never",
             "-C",
             str(job_dir),
             "--json",
@@ -239,6 +285,7 @@ async def generate_codex_image(
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
+                creationflags=_NO_WINDOW_FLAGS,
             )
             if proc.stdin:
                 proc.stdin.write(full_prompt.encode("utf-8"))
@@ -263,7 +310,7 @@ async def generate_codex_image(
             stdout_bytes = await proc.stdout.read() if proc.stdout else b""
             stderr_bytes = await proc.stderr.read() if proc.stderr else b""
             if proc.returncode != 0:
-                err_msg = (stderr_bytes or stdout_bytes).decode("utf-8", errors="replace").strip()[-400:]
+                err_msg = _extract_codex_error(stdout_bytes, stderr_bytes)
                 raise ValueError(f"Codex CLI 生图失败（exit {proc.returncode}）：{err_msg or '请检查 codex 登录态或配额'}")
 
         found = _resolve_generated_file(job_dir, expected_out, result_path, generated_dir, before_generated)
