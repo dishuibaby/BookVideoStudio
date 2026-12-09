@@ -111,7 +111,7 @@ async def run_deep_rewrite(project, store, prompts, llm_config, token, progress,
             token.check()
         round_system = (
             system
-            + f"\n\n这是候选改写第 {round_no}/3 轮。请在内部从开头吸引力、口语自然度、"
+            + f"\n\n这是候选改写第 {round_no}/3 轮。严禁使用无意义的、装饰性的状语和补语（如“缓缓地”“轻轻地”“深深地”“不由自主地”等空洞修饰），用干净准确的动词和事实表达；请在内部从开头吸引力、口语自然度、"
               "信息完整度和字数约束四项自评并修正；最终仍只输出正文，不输出评分。"
         )
         raw = await api.llm(
