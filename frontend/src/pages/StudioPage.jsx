@@ -3069,7 +3069,7 @@ export default function StudioPage({
                 onChange={(v) => updateField({ category: v, track: v })}
                 size="xs"
               />
-              <span className="text-[11px] text-slate-400">（用于匹配分镜画面提示词与画风）</span>
+              <span className="text-[11px] text-slate-400">（用于匹配分镜拆镜与画面描述提示词；画风在「1 创建」中设置）</span>
             </div>
 
             {/* Pronunciation Map: TTS homophone vs Subtitle correct text */}

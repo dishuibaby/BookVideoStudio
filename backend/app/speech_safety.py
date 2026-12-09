@@ -114,7 +114,22 @@ def extract_pronunciation_map(
         if k in body and k not in out:
             out[k] = v
     for note in voice_notes or []:
-        clean = re.sub(r"[（(][^）)]*[）)]", "", str(note or "")).strip()
+        raw_note = str(note or "").strip()
+        if not raw_note:
+            continue
+        pair = re.match(r"^([^\s→\->：:（(]{1,12})\s*(?:→|->|=>|：|:)\s*([^\s（()）]{1,12})", raw_note)
+        if pair:
+            src, dst = pair.group(1).strip(), pair.group(2).strip()
+            if src and dst and src != dst and src not in out:
+                out[src] = dst
+            continue
+        read_hint = re.match(r"^([^\s（(]{1,12})[（(]\s*(?:读|念|音|谐音)?\s*([^\s）)a-zA-Z]{1,12})\s*[）)]", raw_note)
+        if read_hint:
+            src, dst = read_hint.group(1).strip(), read_hint.group(2).strip()
+            if src and dst and src != dst and src not in out:
+                out[src] = dst
+            continue
+        clean = re.sub(r"[（(][^）)]*[）)]", "", raw_note).strip()
         if not clean:
             continue
         for k, v in BUILTIN_HOMOPHONE_HINTS.items():

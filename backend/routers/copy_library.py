@@ -291,7 +291,13 @@ def create_copy_library_router(d: SimpleNamespace) -> APIRouter:
                 **(getattr(project, "pronunciation_map", None) or {}),
                 **(getattr(document, "pronunciation_map", None) or {}),
             }
-            project.pronunciation_map = extract_pronunciation_map([], working, merged_pmap)
+            persisted_report = store.setting(f"{copy_library.LATEST_REPORT}:{document.id}", None)
+            voice_notes = (
+                (persisted_report.get("draft") or {}).get("voice_notes")
+                if isinstance(persisted_report, dict)
+                else None
+            )
+            project.pronunciation_map = extract_pronunciation_map(voice_notes, working, merged_pmap)
             project._pending_studio_settings["studio_copy_review"] = {}
             project.rewrite_report = {"mode": "book_recreation" if revision["natural"] else "copy_library",
                                       "document_id": document.id, "version_id": revision["id"]}
