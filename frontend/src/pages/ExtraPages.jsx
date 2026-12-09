@@ -33,6 +33,12 @@ export function ImageLabPage({ imageModels = [], artStyles = [], notify }) {
   const [model, setModel] = useState(imageModels[0]?.value || '');
   const [style, setStyle] = useState(artStyles[0]?.id || 'realistic');
   const [generating, setGenerating] = useState(false);
+
+  useEffect(() => {
+    if (!model && imageModels.length > 0) {
+      setModel(imageModels[0].value);
+    }
+  }, [model, imageModels]);
   const [results, setResults] = useState([]);
   const [historyLoading, setHistoryLoading] = useState(false);
   const [historyError, setHistoryError] = useState('');

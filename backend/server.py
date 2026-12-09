@@ -70,6 +70,10 @@ import recreation_metrics
 import studio_book_recreation as book_recreation
 import studio_copy_library as copy_library
 import studio_wenpp
+from types import SimpleNamespace
+from routers.events import create_events_router
+from routers.copy_library import create_copy_library_router
+from routers.tools import create_tools_router
 
 from fastapi import Body, FastAPI, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
@@ -1548,313 +1552,6 @@ def _production_project_or_404(project_id):
 
 def _copy_versions(document_id):
     return store.setting(f"{copy_library.VERSIONS}:{document_id}", [])
-
-
-def _copy_relation(project_id):
-    return copy_library.linked_state(store.setting(f"{copy_library.LINKS}:{project_id}", {}))
-
-
-def _copy_version_or_404(document_id, version_id):
-    for entry in _copy_versions(document_id):
-        if entry["id"] == version_id:
-            return entry
-    raise HTTPException(status_code=404, detail="文案版本不存在")
-
-
-def _require_copy_update(project, payload):
-    if payload.get("updated") != project.updated:
-        raise bridge.ProjectConflict()
-
-
-def _copy_revision(document, versions, name, *, review_project=None, cover_main_title="", cover_sub_title=""):
-    working = document.working_text
-    if not working.strip():
-        raise HTTPException(status_code=400, detail="请先填写要保存的工作稿")
-    reference = review_project or document
-    checked = _wenpp_state_for_project(reference)
-    evidence = {key: value for key, value in checked.items() if key not in {"stale", "evidence_url"}} if (
-        checked.get("status") == "completed" and checked.get("stale") is False
-    ) else {}
-    created_at = now()
-    cm = str(cover_main_title or "").strip()[:40]
-    cs = str(cover_sub_title or "").strip()[:60]
-    metrics = recreation_metrics.analyze_recreation(document.original_text, working) if document.original_text.strip() else None
-    entry = {
-        "id": uid(), "number": len(versions) + 1, "name": name, "created": created_at, "updated": created_at,
-        "original_text": document.original_text, "working_text": working,
-        "cover_main_title": cm, "cover_sub_title": cs,
-        "revision_hash": copy_library.compute_revision_hash(document.original_text, working, cm, cs),
-        "wenpp": evidence, "has_wenpp": bool(evidence),
-        "wenpp_stale": False, "review_stale": False,
-        "natural": document.rewrite_report.get("mode") == "book_recreation"
-        or reference.storyboard_mode == NATURAL_PARAGRAPH_MODE,
-    }
-    if metrics is not None:
-        entry["metrics"] = metrics
-    return entry
-
-
-@app.get("/api/copy-library")
-def api_copy_library(project_id: str = ""):
-    relation = None
-    if project_id:
-        project = _production_project_or_404(project_id)
-        relation = _copy_relation(project.id)
-        if relation["active"]:
-            relation["modified"] = relation["active"].get("snapshot_hash") != digest(
-                [project.original_text, project.working_text],
-            )
-    documents = store.copy_documents()
-    keys_to_read = []
-    for item in documents:
-        doc_id = item["id"]
-        keys_to_read.append(f"{copy_library.VERSIONS}:{doc_id}")
-        keys_to_read.append(f"{copy_library.PROGRESS}:{doc_id}")
-        keys_to_read.append(f"{copy_library.META}:{doc_id}")
-    settings_map = store.read_settings(*keys_to_read) if keys_to_read else {}
-
-    origin_ids = set()
-    for item in documents:
-        meta = settings_map.get(f"{copy_library.META}:{item['id']}", {})
-        if isinstance(meta, dict) and meta.get("origin_project_id"):
-            origin_ids.add(meta["origin_project_id"])
-    origin_titles = store.project_titles(origin_ids) if origin_ids else {}
-
-    result = []
-    for item in documents:
-        doc_id = item["id"]
-        revisions = settings_map.get(f"{copy_library.VERSIONS}:{doc_id}", [])
-        progress = settings_map.get(f"{copy_library.PROGRESS}:{doc_id}") or copy_library.default_progress()
-        meta = settings_map.get(f"{copy_library.META}:{doc_id}", {})
-        origin_pid = meta.get("origin_project_id", "") if isinstance(meta, dict) else ""
-        origin_title = origin_titles.get(origin_pid) or (meta.get("origin_project_title", "") if isinstance(meta, dict) else "")
-        result.append({
-            "id": doc_id, "title": item["title"], "book_name": item["book_name"],
-            "updated": item["updated"], "version_count": len(revisions),
-            "latest": copy_library.revision_summary(revisions[-1]) if revisions else None,
-            "origin_project_id": origin_pid,
-            "origin_project_title": origin_title,
-            "progress": progress,
-        })
-    return {"documents": result, "groups": copy_library.group_documents(result), "relation": relation}
-
-
-@app.get("/api/copy-library/targets")
-def api_copy_library_targets():
-    return {"projects": store.projects()}
-
-
-@app.post("/api/copy-library")
-def api_create_copy_document(payload: dict[str, Any] = Body(...)):
-    title = payload.get("title")
-    if not isinstance(title, str) or not 1 <= len(title.strip()) <= 80:
-        raise HTTPException(status_code=400, detail="请填写 1～80 字的文案名称")
-    project = Project(id="copy-" + uid(), title=title.strip())
-    _apply_project_updates(project, {key: payload[key] for key in ("book_name", "original_text") if key in payload})
-    project._pending_studio_settings = {copy_library.PROGRESS: copy_library.default_progress()}
-    store.save(project, preserve_conflict=False)
-    return {"document_id": project.id}
-
-
-@app.get("/api/copy-library/{document_id}")
-def api_copy_document(document_id: str):
-    document = _copy_document_or_404(document_id)
-    progress = store.setting(f"{copy_library.PROGRESS}:{document_id}", None) or copy_library.default_progress()
-    latest_report = None
-    if progress.get("task_id"):
-        rec = tasks.get(str(progress["task_id"]))
-        if rec and rec.get("project_id") == document_id and rec.get("status") == "succeeded":
-            latest_report = (rec.get("result") or {}).get("book_recreation")
-    return {
-        "project": _project_payload(document),
-        "versions": [copy_library.revision_summary(entry) for entry in reversed(_copy_versions(document_id))],
-        "projects": store.projects_linked_to_copy(document_id),
-        "progress": progress,
-        "latest_report": latest_report,
-    }
-
-
-@app.get("/api/copy-library/{document_id}/versions/{version_id}")
-def api_copy_document_version(document_id: str, version_id: str):
-    document = _copy_document_or_404(document_id)
-    entry = _copy_version_or_404(document.id, version_id)
-    out = {key: value for key, value in entry.items() if key != "wenpp"}
-    out["revision_hash"] = copy_library.revision_hash_for(entry)
-    return out
-
-
-@app.post("/api/copy-library/{document_id}/versions")
-def api_save_copy_version(document_id: str, payload: dict[str, Any] = Body(...)):
-    document = _copy_document_or_404(document_id)
-    _require_copy_update(document, payload)
-    name = payload.get("name")
-    if not isinstance(name, str) or not 1 <= len(name.strip()) <= 40:
-        raise HTTPException(status_code=400, detail="请填写 1～40 字的版本名称")
-    versions = _copy_versions(document_id)
-    entry = _copy_revision(
-        document, versions, name.strip(),
-        cover_main_title=payload.get("cover_main_title", ""),
-        cover_sub_title=payload.get("cover_sub_title", ""),
-    )
-    if payload.get("reuse_latest") is True and versions and all(
-        versions[-1].get(key) == entry[key] for key in ("original_text", "working_text", "wenpp", "natural")
-    ) and versions[-1].get("cover_main_title", "") == entry["cover_main_title"] and versions[-1].get("cover_sub_title", "") == entry["cover_sub_title"]:
-        return {"version": copy_library.revision_summary(versions[-1]), "project": _project_payload(document)}
-    document._pending_studio_settings = {copy_library.VERSIONS: [*versions, entry]}
-    store.save(document, preserve_conflict=False)
-    return {"version": copy_library.revision_summary(entry), "project": _project_payload(document)}
-
-
-@app.put("/api/copy-library/{document_id}/versions/{version_id}")
-def api_overwrite_copy_version(document_id: str, version_id: str, payload: dict[str, Any] = Body(...)):
-    document = _copy_document_or_404(document_id)
-    versions = _copy_versions(document_id)
-    target_idx = next((idx for idx, item in enumerate(versions) if item["id"] == version_id), None)
-    if target_idx is None:
-        raise HTTPException(status_code=404, detail="文案版本不存在")
-    entry = dict(versions[target_idx])
-    expected_hash = payload.get("revision_hash")
-    current_hash = copy_library.revision_hash_for(entry)
-    if expected_hash is not None and expected_hash != current_hash:
-        raise HTTPException(status_code=409, detail="该版本已被其他窗口修改，请刷新后再保存")
-    working = payload.get("working_text")
-    if not isinstance(working, str) or not working.strip():
-        raise HTTPException(status_code=400, detail="正文不能为空")
-    cm = str(payload.get("cover_main_title", entry.get("cover_main_title", "")) or "").strip()[:40]
-    cs = str(payload.get("cover_sub_title", entry.get("cover_sub_title", "")) or "").strip()[:60]
-    text_changed = working != entry.get("working_text", "")
-    entry["working_text"] = working
-    entry["cover_main_title"] = cm
-    entry["cover_sub_title"] = cs
-    entry["updated"] = now()
-    entry["revision_hash"] = copy_library.compute_revision_hash(entry.get("original_text", ""), working, cm, cs)
-    if text_changed:
-        entry["wenpp_stale"] = True
-        entry["review_stale"] = True
-    src_for_metrics = entry.get("original_text", "") or document.original_text
-    if src_for_metrics.strip():
-        entry["metrics"] = recreation_metrics.analyze_recreation(src_for_metrics, working)
-    new_versions = list(versions)
-    new_versions[target_idx] = entry
-    document._pending_studio_settings = {copy_library.VERSIONS: new_versions}
-    store.save(document, preserve_conflict=False)
-    out = {key: value for key, value in entry.items() if key != "wenpp"}
-    return {"version": out, "summary": copy_library.revision_summary(entry), "project": _project_payload(document)}
-
-
-def _set_copy_relation(project, relation, document_id):
-    if document_id not in relation["documents"]:
-        relation["documents"].append(document_id)
-    project._pending_studio_settings = {copy_library.LINKS: relation}
-
-
-@app.post("/api/projects/{pid}/copy-library/send")
-def api_send_copy_to_library(pid: str, payload: dict[str, Any] = Body(...)):
-    project = _production_project_or_404(pid)
-    _require_copy_update(project, payload)
-    relation = _copy_relation(pid)
-    documents = relation["documents"]
-    new_document = payload.get("new_document") is True
-    carry_current = payload.get("carry_current") is True and not new_document
-    if documents and not new_document:
-        active = relation["active"] or {}
-        if not carry_current:
-            document_id = active.get("document_id") or documents[-1]
-            _copy_document_or_404(document_id)
-            return {"document_id": document_id}
-        for document_id in dict.fromkeys((documents[-1], active.get("document_id") or documents[-1])):
-            associated = _copy_document_or_404(document_id)
-            if (associated.original_text, associated.working_text) == (project.original_text, project.working_text):
-                return {"document_id": document_id}
-        new_document = True
-    snapshot = [pid, project.original_text, project.working_text]
-    if carry_current and documents:
-        snapshot.append(documents[-1])
-    suffix = digest(snapshot)[:32] if new_document else pid
-    document_id = "copy-" + suffix
-    try:
-        store.load(document_id)
-    except ValueError:
-        document = Project(
-            id=document_id, title=project.title, book_name=project.book_name, person_name=project.person_name,
-            category=project.category, original_text=project.original_text, working_text=project.working_text,
-            rewrite_report=copy.deepcopy(project.rewrite_report),
-        )
-        document._pending_llm_model = store.project_llm_spec(pid)
-        source_settings = store.read_settings(*(key + ":" + pid for key in ("studio_book_recreation", "studio_llm_models")))
-        document._pending_studio_settings = {key.split(":", 1)[0]: value for key, value in source_settings.items()}
-        document._pending_studio_settings[copy_library.META] = {
-            "origin_project_id": pid,
-            "origin_project_title": project.title,
-        }
-        document._pending_studio_settings[copy_library.PROGRESS] = copy_library.default_progress()
-        if document.working_text.strip():
-            archived = _copy_revision(document, [], "项目送审稿", review_project=project)
-            document._pending_studio_settings[copy_library.VERSIONS] = [archived]
-            if archived["wenpp"]:
-                document._pending_studio_settings["studio_wenpp_check"] = archived["wenpp"]
-        store.save(document, preserve_conflict=False)
-    _set_copy_relation(project, relation, document_id)
-    store.save(project, preserve_conflict=False)
-    return {"document_id": document_id, "project": _project_payload(project)}
-
-
-@app.post("/api/projects/{pid}/copy-library/link")
-def api_link_copy_document(pid: str, payload: dict[str, Any] = Body(...)):
-    project = _production_project_or_404(pid)
-    _require_copy_update(project, payload)
-    document = _copy_document_or_404(payload.get("document_id"))
-    relation = _copy_relation(pid)
-    if document.id not in relation["documents"]:
-        _set_copy_relation(project, relation, document.id)
-        store.save(project, preserve_conflict=False)
-    return {"project": _project_payload(project), "relation": relation}
-
-
-@app.post("/api/projects/{pid}/copy-library/adopt")
-def api_adopt_copy_version(pid: str, payload: dict[str, Any] = Body(...)):
-    project = _production_project_or_404(pid)
-    _require_copy_update(project, payload)
-    document = _copy_document_or_404(payload.get("document_id"))
-    revision = _copy_version_or_404(document.id, payload.get("version_id"))
-    expected_rev_hash = payload.get("revision_hash")
-    if expected_rev_hash is not None and expected_rev_hash != copy_library.revision_hash_for(revision):
-        raise HTTPException(status_code=409, detail="该版本已被覆盖更新，请刷新对比最新内容后再采用")
-    relation = _copy_relation(pid)
-    source = revision["original_text"] if payload.get("include_original") is True else project.original_text
-    if payload.get("include_original") is True and not source.strip():
-        raise HTTPException(status_code=400, detail="选中的版本没有原稿")
-    working = revision["working_text"]
-    changed = (source, working) != (project.original_text, project.working_text)
-    # The saved version is the only input to adoption; never use the live library working draft.
-    relation["active"] = {"document_id": document.id, "version_id": revision["id"],
-                          "snapshot_hash": digest([source, working]), **copy_library.revision_summary(revision)}
-    _set_copy_relation(project, relation, document.id)
-    if changed:
-        project.original_text = source
-        project.working_text = working
-        project._pending_studio_settings["studio_copy_review"] = {}
-        project.rewrite_report = {"mode": "book_recreation" if revision["natural"] else "copy_library",
-                                  "document_id": document.id, "version_id": revision["id"]}
-        project.rewrite_input_hash = digest(source)
-        project.rewrite_output_hash = digest(working)
-    apply_cover = payload.get("apply_cover_titles", True) is True
-    if apply_cover:
-        cm = str(revision.get("cover_main_title") or "").strip()
-        cs = str(revision.get("cover_sub_title") or "").strip()
-        if cm or cs:
-            info = dict(project.intake_info) if isinstance(project.intake_info, dict) else {}
-            if cm:
-                info["cover_main_title"] = cm
-            if cs:
-                info["cover_sub_title"] = cs
-            project.intake_info = info
-    evidence = revision["wenpp"]
-    matching = evidence and _wenpp_state_for_project(project, evidence).get("stale") is False
-    if matching or changed:
-        project._pending_studio_settings["studio_wenpp_check"] = evidence if matching else {}
-    store.save(project, preserve_conflict=False)
-    return {"project": _project_payload(project), "relation": relation}
 
 
 @app.post("/api/projects/import-copy")
@@ -6500,76 +6197,6 @@ def api_prompt_versions(pid: str, kind: str = Query("prompt")):
 # ─────────────────────────────────────────────────────────────────────────────
 
 
-@app.post("/api/lab/image")
-@queue_dispatch.operation("lab_image", "model prompt ratio resolution style_id")
-async def api_lab_image(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
-    prompt_text = str(payload.get("prompt") or "").strip()
-    if not prompt_text:
-        raise HTTPException(status_code=400, detail="请先输入绘图提示词")
-    ratio = str(payload.get("ratio") or "9:16").strip()
-    resolution = str(payload.get("resolution") or "2K").strip()
-    style_id = str(payload.get("style_id") or "none").strip()
-
-    async def work(token, update):
-        cfg = bridge.resolve_model("image", str(payload.get("model") or ""))
-        style = prompts.style(style_id, store.setting("custom_styles", []))
-        composed = prompts.compose(prompt_text, style)
-        neg = style.get("negativePrompt", "")
-        update("正在实验室生图…", stage=0, percent=30)
-        api = API(store, cfg, token, lambda msg: update(msg, stage=0, percent=60))
-        info = await _limited(
-            "image", api.image,
-            composed,
-            neg,
-            ratio,
-            resolution,
-            store.root / "lab" / "images",
-            "lab/image/" + uid()[:8],
-            force=True,
-        )
-        store.lab_add("image", info["path"], {**info, "source": {
-            "prompt": prompt_text, "ratio": ratio, "resolution": resolution, "style": style_id, "model": cfg["model"],
-        }})
-        update("实验室生图完成", stage=1, percent=100)
-        return info
-
-    rec = tasks.submit("lab_image", work, initial_message="正在生成测试图片…")
-    return _task_submission(rec)
-
-
-@app.post("/api/lab/tts")
-@queue_dispatch.operation("lab_tts", "model speed text voice_id")
-async def api_lab_tts(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
-    text = str(payload.get("text") or "").strip()
-    if not text:
-        raise HTTPException(status_code=400, detail="请先输入配音文案")
-    voice_id = str(payload.get("voice_id") or "male-qn-qingse").strip()
-    speed = float(payload.get("speed") or 1.0)
-
-    async def work(token, update):
-        cfg = bridge.resolve_model("tts", str(payload.get("model") or ""))
-        update("正在等待配音模型返回音频", stage=0, percent=30, phase="tts_render")
-        api = API(store, cfg, token, lambda msg: update(msg, stage=0, percent=60))
-        info = await _limited(
-            "tts", api.synthesize,
-            text,
-            voice_id,
-            speed,
-            store.root / "lab" / "audio",
-            "lab/tts/" + uid()[:8],
-            force=True,
-        )
-        update("正在写入配音结果", phase="write")
-        store.lab_add("tts", info["path"], {**info, "source": {
-            "text": text, "voice": voice_id, "speed": speed, "model": cfg["model"],
-        }})
-        update("实验室配音完成", stage=1, percent=100)
-        return info
-
-    rec = tasks.submit("lab_tts", work, phase="prepare", initial_message="正在合成测试配音…")
-    return _task_submission(rec)
-
-
 @app.get("/api/lab/history/{kind}")
 def api_lab_history(kind: str):
     if kind not in {"image", "tts", "subtitle"}:
@@ -7477,107 +7104,6 @@ async def api_project_audio_apply_alignment(
     return await _submit_alignment(mapped, norm_plan, preview_input)
 
 
-# ── Standalone Tools Aliases ─────────────────────────────────────────────────
-
-
-@app.post("/api/tools/image/generate")
-async def api_tools_image_generate(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
-    mapped = dict(payload)
-    if "aspect_ratio" in payload and "ratio" not in payload:
-        mapped["ratio"] = payload["aspect_ratio"]
-    if "style" in payload and "style_id" not in payload:
-        mapped["style_id"] = payload["style"]
-    return await api_lab_image(mapped)
-
-
-@app.post("/api/tools/audio/generate")
-async def api_tools_audio_generate(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
-    mapped = dict(payload)
-    if "voice" in payload and "voice_id" not in payload:
-        mapped["voice_id"] = payload["voice"]
-    return await api_lab_tts(mapped)
-
-
-@app.post("/api/tools/subtitle/transcribe")
-async def api_tools_subtitle_transcribe(
-    file: UploadFile = File(...),
-    model: str = Form(""),
-    language: str = Form("zh"),
-    max_chars: int = Form(9),
-    single_line: bool = Form(True),
-    strip_punct: bool | None = Form(None),
-    remove_punctuation: bool | None = Form(None),
-    cal_mode: str = Form(""),
-    calibration_mode: str = Form(""),
-    calibrate_mode: str = Form(""),
-    ref_text: str = Form(""),
-    reference_text: str = Form(""),
-    llm_profile_id: str = Form(""),
-    llm_model: str = Form(""),
-    project_id: str = Form(""),
-    merge_short_sec: float = Form(0),
-) -> dict[str, Any]:
-    eff_strip = strip_punct if strip_punct is not None else (remove_punctuation if remove_punctuation is not None else True)
-    eff_cal = (calibration_mode or calibrate_mode or cal_mode or "none").strip()
-    eff_ref = (reference_text or ref_text or "").strip()
-    return await api_whisper_transcribe(
-        file=file,
-        model=model,
-        language=language,
-        max_chars=max_chars,
-        single_line=single_line,
-        strip_punct=bool(eff_strip),
-        cal_mode=eff_cal,
-        ref_text=eff_ref,
-        llm_profile_id=llm_profile_id,
-        llm_model=llm_model,
-        project_id=project_id,
-        merge_short_sec=merge_short_sec,
-    )
-
-
-@app.post("/api/tools/subtitle/calibrate")
-async def api_tools_subtitle_calibrate(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
-    mapped = dict(payload)
-    if "reference_text" in payload and "ref_text" not in payload:
-        mapped["ref_text"] = payload["reference_text"]
-    if "remove_punctuation" in payload and "strip_punct" not in payload:
-        mapped["strip_punct"] = payload["remove_punctuation"]
-    return await api_whisper_calibrate(mapped)
-
-
-@app.post("/api/tools/subtitle/resegment")
-def api_subtitle_resegment(payload: dict[str, Any] = Body(...)):
-    rows = payload.get("cues")
-    if not isinstance(rows, list) or not rows:
-        raise HTTPException(status_code=400, detail="没有可重新断句的字幕")
-    try:
-        limit = min(24, max(4, int(payload.get("max_chars", 18))))
-        short = round(max(0.0, min(3.0, float(payload.get("merge_short_sec", 0)))) * 1_000_000)
-    except (TypeError, ValueError, OverflowError) as exc:
-        raise HTTPException(status_code=400, detail="断句参数无效") from exc
-    groups = []
-    cursor = 0
-    for index, row in enumerate(rows):
-        a, b, text = (row.get(k) for k in ("start_us", "end_us", "text")) if isinstance(row, dict) else (None, None, None)
-        if type(a) is not int or type(b) is not int or not cursor <= a < b or not isinstance(text, str) or not text.strip():
-            raise HTTPException(status_code=400, detail=f"第 {index + 1} 条字幕时间或文字无效")
-        cursor = b
-        text = text.strip()
-        if payload.get("strip_punct"):
-            text = text.rstrip("，。；、,!?！？") or text
-        if groups and a - groups[-1][1] <= 200_000 and min(b - a, groups[-1][1] - groups[-1][0]) < short:
-            combined = groups[-1][2] + " " + text
-            if len(combined) <= limit:
-                groups[-1] = (groups[-1][0], b, combined)
-                continue
-        groups.append((a, b, text))
-    cues = []
-    for start_us, end_us, text in groups:
-        cues.extend(_split_timed_cues(text, start_us, end_us, limit, "resegmented"))
-    return {"cues": cues}
-
-
 def _target_shots_for_subtitles(proj: Project, payload: dict[str, Any]) -> list[Shot]:
     shot_ref = str(payload.get("shot_id") or payload.get("shot_ref") or "").strip()
     if shot_ref:
@@ -7906,6 +7432,29 @@ async def api_tools_subtitle_match_project(
         return _task_submission(rec)
     return await work(bridge.CancelToken(), lambda *_args, **_kwargs: None)
 
+
+_router_deps = SimpleNamespace(
+    store=store,
+    tasks=tasks,
+    prompts=prompts,
+    queue_dispatch=queue_dispatch,
+    limited=_limited,
+    managed_file=_managed_file,
+    task_submission=_task_submission,
+    copy_versions=_copy_versions,
+    copy_document_or_404=_copy_document_or_404,
+    production_project_or_404=_production_project_or_404,
+    apply_project_updates=_apply_project_updates,
+    project_payload=_project_payload,
+    wenpp_state_for_project=_wenpp_state_for_project,
+    natural_paragraph_mode=NATURAL_PARAGRAPH_MODE,
+    api_whisper_transcribe=api_whisper_transcribe,
+    api_whisper_calibrate=api_whisper_calibrate,
+    split_timed_cues=_split_timed_cues,
+)
+app.include_router(create_events_router(tasks))
+app.include_router(create_copy_library_router(_router_deps))
+app.include_router(create_tools_router(_router_deps))
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Production static frontend serving (if ../frontend/dist exists)

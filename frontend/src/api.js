@@ -140,8 +140,55 @@ export const api = {
   raw: (url, opts) => request(url, { ...opts, raw: true }),
 };
 
+let sharedEventSource = null;
+const taskEventListeners = new Map();
+
+function ensureTaskEventStream() {
+  if (typeof window === 'undefined' || typeof EventSource === 'undefined') return null;
+  if (sharedEventSource && sharedEventSource.readyState !== EventSource.CLOSED) {
+    return sharedEventSource;
+  }
+  try {
+    const es = new EventSource('/api/events');
+    es.addEventListener('task', (event) => {
+      try {
+        const data = JSON.parse(event.data || '{}');
+        if (!data?.id) return;
+        const listeners = taskEventListeners.get(data.id);
+        if (listeners) {
+          listeners.forEach((cb) => cb(data));
+        }
+      } catch {
+        // Ignore malformed SSE payload
+      }
+    });
+    sharedEventSource = es;
+    return es;
+  } catch {
+    return null;
+  }
+}
+
+export function subscribeTaskEvents(taskId, onUpdate) {
+  if (!taskId || typeof onUpdate !== 'function') return () => {};
+  ensureTaskEventStream();
+  let set = taskEventListeners.get(taskId);
+  if (!set) {
+    set = new Set();
+    taskEventListeners.set(taskId, set);
+  }
+  set.add(onUpdate);
+  return () => {
+    const cur = taskEventListeners.get(taskId);
+    if (!cur) return;
+    cur.delete(onUpdate);
+    if (cur.size === 0) taskEventListeners.delete(taskId);
+  };
+}
+
 /**
  * Poll a background task until it completes, fails, or is cancelled.
+ * Uses SSE push updates for instant progress and relaxes fallback polling.
  * @param {string} taskId
  * @param {(task: object) => void} onProgress
  * @param {{ intervalMs?: number, signal?: AbortSignal, timeoutMs?: number }} options
@@ -150,38 +197,66 @@ export async function pollTask(taskId, onProgress, options = {}) {
   const { intervalMs = 1000, signal, timeoutMs = 15 * 60 * 1000, onConnection } = options;
   if (!taskId) return null;
 
+  let wakeResolver = null;
+  const wake = () => {
+    if (wakeResolver) {
+      const fn = wakeResolver;
+      wakeResolver = null;
+      fn();
+    }
+  };
+  const unsubscribe = subscribeTaskEvents(taskId, (evt) => {
+    if (onProgress) onProgress(evt);
+    const outcome = getTaskOutcome(evt?.status);
+    if (outcome && outcome !== 'active') wake();
+  });
+
+  const fallbackMs = Math.max(intervalMs, 4000);
   const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    if (signal?.aborted) {
-      throw new Error('已取消轮询');
-    }
-    let task;
-    try {
-      task = await api.get(`/api/tasks/${encodeURIComponent(taskId)}`, { signal });
-    } catch (error) {
-      if (signal?.aborted || !onConnection || (error.status && error.status < 500)) throw error;
-      onConnection(false);
-      await new Promise((resolve) => setTimeout(resolve, intervalMs));
-      continue;
-    }
-    onConnection?.(true);
-    if (onProgress) onProgress(task);
+  try {
+    while (Date.now() < deadline) {
+      if (signal?.aborted) {
+        throw new Error('已取消轮询');
+      }
+      let task;
+      try {
+        task = await api.get(`/api/tasks/${encodeURIComponent(taskId)}`, { signal });
+      } catch (error) {
+        if (signal?.aborted || !onConnection || (error.status && error.status < 500)) throw error;
+        onConnection(false);
+        await new Promise((resolve) => setTimeout(resolve, intervalMs));
+        continue;
+      }
+      onConnection?.(true);
+      if (onProgress) onProgress(task);
 
-    const outcome = getTaskOutcome(task?.status);
-    if (outcome === 'succeeded') {
-      return task;
-    }
-    if (outcome === 'failed') {
-      throw Object.assign(new Error(task?.error || task?.message || '任务执行失败'), { task });
-    }
-    if (outcome === 'cancelled') {
-      throw Object.assign(new Error(task?.message || '任务已取消'), { task });
-    }
-    if (outcome === 'interrupted') throw Object.assign(new Error(task?.message || '工作台已重启，任务中断'), { task });
+      const outcome = getTaskOutcome(task?.status);
+      if (outcome === 'succeeded') {
+        return task;
+      }
+      if (outcome === 'failed') {
+        throw Object.assign(new Error(task?.error || task?.message || '任务执行失败'), { task });
+      }
+      if (outcome === 'cancelled') {
+        throw Object.assign(new Error(task?.message || '任务已取消'), { task });
+      }
+      if (outcome === 'interrupted') throw Object.assign(new Error(task?.message || '工作台已重启，任务中断'), { task });
 
-    await new Promise((resolve) => setTimeout(resolve, intervalMs));
+      await new Promise((resolve) => {
+        const timer = setTimeout(() => {
+          wakeResolver = null;
+          resolve();
+        }, fallbackMs);
+        wakeResolver = () => {
+          clearTimeout(timer);
+          resolve();
+        };
+      });
+    }
+    throw new Error('等待时间已到，可在记录页查看任务状态');
+  } finally {
+    unsubscribe();
   }
-  throw new Error('等待时间已到，可在记录页查看任务状态');
 }
 
 export function formatDuration(seconds) {
