@@ -1206,25 +1206,28 @@ export default function BookRecreationPanel({
           {Boolean(draft?.titles?.length) && (
             <section aria-label="封面大字与小字" className="rounded-xl border border-slate-200 p-3.5 space-y-2.5">
               <div className="flex items-center justify-between gap-2">
-                <h4 className="text-xs font-semibold text-slate-900">封面标题（选 1 组带入做视频）</h4>
-                <div className="flex items-center gap-1.5">
+                <h4 className="text-xs font-semibold text-slate-900 whitespace-nowrap">
+                  封面标题<span className="ml-1 font-normal text-slate-500">选 1 组</span>
+                </h4>
+                <div className="flex items-center gap-1.5 shrink-0">
                   <button
                     type="button"
                     disabled={regeneratingTitles || busy}
-                    className="wb-btn-secondary py-1 px-2.5 text-[11px] disabled:opacity-50"
+                    className="rounded-lg bg-indigo-600 px-2.5 py-1 text-[11px] font-medium text-white transition hover:bg-indigo-700 disabled:opacity-50 whitespace-nowrap shrink-0"
                     onClick={regenerateCoverTitles}
                   >
-                    {regeneratingTitles ? '生成中…' : '重新生成标题'}
+                    {regeneratingTitles ? '生成中…' : '换一批'}
                   </button>
                   <button
                     type="button"
-                    className="wb-btn-secondary py-1 px-2.5 text-[11px]"
+                    title="复制选中标题"
+                    className="wb-btn-secondary py-1 px-2.5 text-[11px] whitespace-nowrap shrink-0"
                     onClick={() => copyWorkbenchText(
                       [draft.titles[coverIndex], draft.cover_subtitles?.[coverIndex]].filter(Boolean).join('\n'),
                       notify,
                     )}
                   >
-                    复制选中标题
+                    复制
                   </button>
                 </div>
               </div>

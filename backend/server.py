@@ -2677,7 +2677,7 @@ async def api_project_copy_clean(pid: str, payload: dict[str, Any] = Body(defaul
         if not source_text:
             raise ValueError("请先填写原始文案")
         _, system, signature = _copy_request(proj, "clean", "original", "")
-        cfg = _get_project_llm_profile(proj)
+        cfg = _recreation_stage_profile(proj, "recreation_review", _get_project_llm_profile(proj))
         update("正在按主题逻辑整理对标稿（分段、纠错、去引流）…", stage=0, percent=35)
         api = API(store, cfg, token, lambda msg: update(msg, stage=0, percent=65))
         raw = await _limited("text", api.llm, system, source_text, proj.id + "/copy-clean")
@@ -2740,7 +2740,7 @@ async def api_project_rewrite(pid: str, payload: dict[str, Any] = Body(default_f
         source_text, system, signature = _copy_request(proj, role, source_mode, prompt_id)
         if not source_text:
             raise ValueError("请先填写原始文案")
-        cfg = _get_project_llm_profile(proj)
+        cfg = _recreation_stage_profile(proj, "recreation_review", _get_project_llm_profile(proj))
         update(
             "正在使用 AI 改写二创文案…" if role == "rewrite" else "正在使用 AI 检查润色文案…",
             stage=0,
@@ -3056,7 +3056,7 @@ async def api_project_copy_preflight(pid: str, payload: dict[str, Any] = Body(de
         source_text, system, signature = _copy_request(proj, "preflight")
         if not source_text:
             raise ValueError("请先填写口播文案")
-        cfg = _get_project_llm_profile(proj)
+        cfg = _recreation_stage_profile(proj, "recreation_review", _get_project_llm_profile(proj))
         update("正在进行保守合规预审（保留原文结构与数字）…", stage=0, percent=30)
         api = API(store, cfg, token, lambda msg: update(msg, stage=0, percent=60))
         raw = await _limited("text", api.llm, system, source_text, proj.id + "/copy-preflight")
@@ -4590,7 +4590,7 @@ async def api_cover_extract(pid: str, payload: dict[str, Any] = Body(default_fac
         full_copy = (proj.working_text or proj.original_text or "").strip()
         if not full_copy:
             raise ValueError("当前项目没有文案内容，请先填写或识别文案")
-        cfg = _get_project_llm_profile(proj)
+        cfg = _recreation_stage_profile(proj, "recreation_review", _get_project_llm_profile(proj))
         fixed_title = main_title or proj.cover_title or proj.title
         visual_style = "黑白高反差纪实摄影"
         if style.key != "monochrome_gold":
