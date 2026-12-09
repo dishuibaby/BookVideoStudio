@@ -434,182 +434,215 @@ export default function SettingsPage({
     }
   };
 
-  return (
-    <div className="mx-auto max-w-6xl space-y-4">
-      {/* Header + 4 Tabs */}
-      <div className="wb-card flex flex-wrap items-center justify-between gap-3 px-5 py-4">
+  const renderModelCard = (row, emptyProviderLabel = '跟随通用设置', emptyModelLabel = '请选择模型') => {
+    const matchedProviders = providersByKind(row.kind);
+    const models = getModelsForProvider(modelForm[row.pKey], row.kind);
+    return (
+      <div key={row.pKey} className="rounded-xl border border-[#E5E9F2] bg-[#F8FAFC] p-3 space-y-2 flex flex-col justify-between">
         <div>
-          <h1 className="text-lg font-bold text-slate-800">系统设置</h1>
-          <p className="text-xs text-slate-500">统一管理模型供应商、默认模型、评论区引导模板与本地路径</p>
+          <div className="text-xs font-bold text-slate-800 truncate" title={row.title}>{row.title}</div>
+          <div className="mt-0.5 text-[11px] text-slate-500 line-clamp-1" title={row.desc}>{row.desc}</div>
+        </div>
+        <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+          <div>
+            <label htmlFor={row.pKey} className="mb-0.5 block text-[11px] font-semibold text-slate-600">供应商</label>
+            <select
+              id={row.pKey}
+              value={modelForm[row.pKey]}
+              onChange={(e) => {
+                const nextPid = e.target.value;
+                const nextModels = getModelsForProvider(nextPid, row.kind);
+                setModelForm((prev) => ({
+                  ...prev,
+                  [row.pKey]: nextPid,
+                  [row.mKey]: nextModels[0] || '',
+                }));
+              }}
+              className="wb-select w-full py-1.5 text-xs"
+            >
+              <option value="">{emptyProviderLabel}</option>
+              {matchedProviders.map((p) => (
+                <option key={p.id} value={p.id}>
+                  {p.name}
+                </option>
+              ))}
+            </select>
+          </div>
+          <div>
+            <label htmlFor={row.mKey} className="mb-0.5 block text-[11px] font-semibold text-slate-600">启用模型</label>
+            <select
+              id={row.mKey}
+              value={modelForm[row.mKey]}
+              onChange={(e) => setModelForm((prev) => ({ ...prev, [row.mKey]: e.target.value }))}
+              className="wb-select w-full py-1.5 text-xs"
+            >
+              <option value="">{emptyModelLabel}</option>
+              {models.map((m) => (
+                <option key={m} value={m}>
+                  {m}
+                </option>
+              ))}
+            </select>
+          </div>
+        </div>
+      </div>
+    );
+  };
+
+  const copyRow = LLM_ROWS.find((r) => r.pKey === 'copy_llm_provider_id');
+  const recReviewRow = LLM_ROWS.find((r) => r.pKey === 'recreation_review_llm_provider_id');
+  const recWriteRow = LLM_ROWS.find((r) => r.pKey === 'recreation_write_llm_provider_id');
+  const storyboardRow = LLM_ROWS.find((r) => r.pKey === 'storyboard_llm_provider_id');
+  const calibrationRow = LLM_ROWS.find((r) => r.pKey === 'calibration_llm_provider_id');
+  const generalRow = { kind: 'llm', title: '通用兜底 LLM', desc: '文案、分镜或校准未单独选择时使用', pKey: 'llm_provider_id', mKey: 'llm_model' };
+  const imageRow = { kind: 'image', title: '生图模型 (Image)', desc: '用于分镜插画、封面图与独立生图实验室', pKey: 'image_provider_id', mKey: 'image_model' };
+  const audioRow = { kind: 'audio', title: '配音模型 (Audio / TTS)', desc: '用于分镜批量 AI 配音与独立配音实验室', pKey: 'audio_provider_id', mKey: 'audio_model' };
+
+  return (
+    <div className="mx-auto w-full max-w-[1680px] space-y-3">
+      {/* Header + Tabs */}
+      <div className="wb-card flex flex-wrap items-center justify-between gap-3 px-4 py-3">
+        <div>
+          <h1 className="text-base font-bold text-slate-800">系统设置</h1>
+          <p className="text-[11px] text-slate-500">统一管理模型供应商、默认模型、评论区引导模板与本地路径</p>
         </div>
         <SegGroup options={TABS} value={tab} onChange={setTab} size="md" />
       </div>
 
       {/* TAB 1: 模型设置 */}
       {tab === 'models' ? (
-        <div className="wb-card p-5 space-y-5">
-          {[
-            ...LLM_ROWS,
-            { kind: 'llm', title: '通用 LLM', desc: '文案、分镜或校准未单独选择时使用', pKey: 'llm_provider_id', mKey: 'llm_model' },
-            { kind: 'image', title: '生图模型 (Image)', desc: '用于分镜插画、封面图与独立生图实验室', pKey: 'image_provider_id', mKey: 'image_model' },
-            { kind: 'audio', title: '配音模型 (Audio / TTS)', desc: '用于分镜批量 AI 配音与独立配音实验室', pKey: 'audio_provider_id', mKey: 'audio_model' },
-          ].map((row) => {
-            const matchedProviders = providersByKind(row.kind);
-            const models = getModelsForProvider(modelForm[row.pKey], row.kind);
-            return (
-              <div key={row.pKey} className="grid grid-cols-1 gap-4 rounded-xl border border-[#E5E9F2] bg-[#F8FAFC] p-4 md:grid-cols-12">
-                <div className="md:col-span-4">
-                  <div className="text-sm font-bold text-slate-800">{row.title}</div>
-                  <div className="mt-1 text-xs text-slate-500">{row.desc}</div>
-                </div>
-                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 md:col-span-8">
-                  <div>
-                    <label htmlFor={row.pKey} className="mb-1 block text-xs font-semibold text-slate-600">供应商</label>
-                    <select id={row.pKey}
-                      value={modelForm[row.pKey]}
-                      onChange={(e) => {
-                        const nextPid = e.target.value;
-                        const nextModels = getModelsForProvider(nextPid, row.kind);
-                        setModelForm((prev) => ({
-                          ...prev,
-                          [row.pKey]: nextPid,
-                          [row.mKey]: nextModels[0] || '',
-                        }));
-                      }}
-                      className="wb-select w-full"
-                    >
-                      <option value="">{LLM_ROWS.includes(row) ? '跟随通用设置' : '请选择供应商'}</option>
-                      {matchedProviders.map((p) => (
-                        <option key={p.id} value={p.id}>
-                          {p.name}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-                  <div>
-                    <label htmlFor={row.mKey} className="mb-1 block text-xs font-semibold text-slate-600">默认启用模型</label>
-                    <select id={row.mKey}
-                      value={modelForm[row.mKey]}
-                      onChange={(e) => setModelForm((prev) => ({ ...prev, [row.mKey]: e.target.value }))}
-                      className="wb-select w-full"
-                    >
-                      <option value="">请选择模型</option>
-                      {models.map((m) => (
-                        <option key={m} value={m}>
-                          {m}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-                </div>
-              </div>
-            );
-          })}
-
-          <fieldset className="space-y-3 rounded-xl border border-[#DCE2EE] bg-white p-4">
-            <legend className="px-1.5 text-sm font-bold text-slate-800">文案改写多轮默认模型（3~4 轮跨模型接力）</legend>
-            <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg bg-[#F8FAFC] px-3 py-2 text-xs">
-              <div className="flex flex-wrap items-center gap-3">
-                <label className="inline-flex items-center gap-2 font-semibold text-slate-700">
-                  <span>默认改写轮数</span>
-                  <select
-                    aria-label="默认改写轮数"
-                    value={modelForm.copy_rewrite_rounds}
-                    onChange={(e) => setModelForm((prev) => ({ ...prev, copy_rewrite_rounds: Number(e.target.value) === 4 ? 4 : 3 }))}
-                    className="wb-select w-auto py-1 text-xs"
-                  >
-                    <option value={3}>3 轮（推荐）</option>
-                    <option value={4}>4 轮（含终审收口）</option>
-                  </select>
-                </label>
-                <label className="inline-flex items-center gap-1.5 font-medium text-slate-700 cursor-pointer">
+        <div className="wb-card p-4 space-y-4">
+          {/* Top Action Bar with Concurrency + Save */}
+          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#E5E9F2] pb-3">
+            <div>
+              <h2 className="text-sm font-bold text-slate-800">默认模型与并发设置</h2>
+              <p className="text-[11px] text-slate-500">按业务阶段分组配置，修改后点击右侧保存立即生效</p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2.5">
+              {[['image_concurrency', '生图并发'], ['tts_concurrency', '配音并发']].map(([key, label]) => (
+                <label key={key} className="inline-flex items-center gap-1.5 rounded-lg border border-[#DCE2EE] bg-[#F8FAFC] px-2.5 py-1 text-xs font-semibold text-slate-700">
+                  <span>{label}</span>
                   <input
-                    type="checkbox"
-                    checked={Boolean(modelForm.copy_strict_wenpp_gate)}
-                    onChange={(e) => setModelForm((prev) => ({ ...prev, copy_strict_wenpp_gate: e.target.checked }))}
-                    className="rounded border-slate-300 text-[#0D9488] focus:ring-[#0D9488]"
+                    type="number"
+                    min={1}
+                    max={8}
+                    step={1}
+                    value={modelForm[key]}
+                    onChange={(event) => setModelForm((previous) => ({ ...previous, [key]: event.target.value }))}
+                    className="wb-input w-14 py-0.5 px-1.5 text-center text-xs"
                   />
-                  <span>开启文PP &lt;10% 强门禁（未达标不允许确认/拆镜）</span>
                 </label>
-              </div>
-              <span className="text-[11px] text-slate-500">留空轮次将自动沿用上方「文案 LLM」</span>
+              ))}
+              <button
+                type="button"
+                disabled={saving}
+                onClick={() => handleSaveSettings(modelForm)}
+                className="wb-btn-primary py-1.5 px-3.5 text-xs"
+              >
+                {saving ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Save className="h-3.5 w-3.5" />}
+                保存模型和并发设置
+              </button>
             </div>
-            <div className="space-y-3">
-              {COPY_REWRITE_ROUND_ROWS.map((row) => {
-                const matchedProviders = providersByKind(row.kind);
-                const models = getModelsForProvider(modelForm[row.pKey], row.kind);
-                return (
-                  <div key={row.pKey} className="grid grid-cols-1 gap-3 rounded-xl border border-[#E5E9F2] bg-[#F8FAFC] p-3 md:grid-cols-12">
-                    <div className="md:col-span-4">
-                      <div className="text-xs font-bold text-slate-800">{row.title}</div>
-                      <div className="mt-0.5 text-[11px] text-slate-500">{row.desc}</div>
-                    </div>
-                    <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 md:col-span-8">
-                      <div>
-                        <label htmlFor={row.pKey} className="mb-1 block text-[11px] font-semibold text-slate-600">供应商</label>
-                        <select
-                          id={row.pKey}
-                          value={modelForm[row.pKey]}
-                          onChange={(e) => {
-                            const nextPid = e.target.value;
-                            const nextModels = getModelsForProvider(nextPid, row.kind);
-                            setModelForm((prev) => ({
-                              ...prev,
-                              [row.pKey]: nextPid,
-                              [row.mKey]: nextModels[0] || '',
-                            }));
-                          }}
-                          className="wb-select w-full py-1.5 text-xs"
-                        >
-                          <option value="">沿用文案 LLM</option>
-                          {matchedProviders.map((p) => (
-                            <option key={p.id} value={p.id}>{p.name}</option>
-                          ))}
-                        </select>
-                      </div>
-                      <div>
-                        <label htmlFor={row.mKey} className="mb-1 block text-[11px] font-semibold text-slate-600">启用模型</label>
-                        <select
-                          id={row.mKey}
-                          value={modelForm[row.mKey]}
-                          onChange={(e) => setModelForm((prev) => ({ ...prev, [row.mKey]: e.target.value }))}
-                          className="wb-select w-full py-1.5 text-xs"
-                        >
-                          <option value="">沿用文案 LLM</option>
-                          {models.map((m) => (
-                            <option key={m} value={m}>{m}</option>
-                          ))}
-                        </select>
-                      </div>
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-          </fieldset>
-
-          <fieldset className="grid gap-3 rounded-xl border border-[#E5E9F2] p-4 sm:grid-cols-2">
-            <legend className="px-1 text-sm font-bold text-slate-800">生成并发</legend>
-            {[['image_concurrency', '分镜生图并发数'], ['tts_concurrency', 'AI 配音并发数']].map(([key, label]) => (
-              <label key={key} className="space-y-1 text-xs font-semibold text-slate-600">
-                <span>{label}</span>
-                <input type="number" min={1} max={8} step={1} value={modelForm[key]}
-                  onChange={(event) => setModelForm((previous) => ({ ...previous, [key]: event.target.value }))}
-                  className="wb-input" />
-              </label>
-            ))}
-          </fieldset>
-          <div className="flex justify-end">
-            <button
-              type="button"
-              disabled={saving}
-              onClick={() => handleSaveSettings(modelForm)}
-              className="wb-btn-primary"
-            >
-              {saving ? <Loader2 className="h-4 w-4 animate-spin" /> : <Save className="h-4 w-4" />}
-              保存模型和并发设置
-            </button>
           </div>
+
+          {/* Group 1: 图书二创与文案模型 */}
+          <div className="space-y-2">
+            <div className="text-xs font-bold text-slate-700">一、图书二创与文案模型</div>
+            <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
+              {[recReviewRow, recWriteRow, copyRow].filter(Boolean).map((row) => renderModelCard(row, '跟随通用设置'))}
+            </div>
+          </div>
+
+          {/* Group 2: 视频制作与媒体模型 */}
+          <div className="space-y-2">
+            <div className="text-xs font-bold text-slate-700">二、视频制作与媒体模型</div>
+            <div className="grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-4">
+              {renderModelCard(storyboardRow, '跟随通用设置')}
+              {renderModelCard(calibrationRow, '跟随通用设置')}
+              {renderModelCard(imageRow, '请选择供应商')}
+              {renderModelCard(audioRow, '请选择供应商')}
+            </div>
+          </div>
+
+          {/* Group 3: 通用兜底 LLM (Single compact row) */}
+          <div className="grid grid-cols-1 items-center gap-3 rounded-xl border border-[#E5E9F2] bg-[#F8FAFC] px-3.5 py-2.5 md:grid-cols-12">
+            <div className="md:col-span-4">
+              <span className="text-xs font-bold text-slate-800">{generalRow.title}</span>
+              <span className="ml-2 text-[11px] text-slate-500">{generalRow.desc}</span>
+            </div>
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 md:col-span-8">
+              <select
+                id={generalRow.pKey}
+                aria-label="通用兜底供应商"
+                value={modelForm[generalRow.pKey]}
+                onChange={(e) => {
+                  const nextPid = e.target.value;
+                  const nextModels = getModelsForProvider(nextPid, generalRow.kind);
+                  setModelForm((prev) => ({
+                    ...prev,
+                    [generalRow.pKey]: nextPid,
+                    [generalRow.mKey]: nextModels[0] || '',
+                  }));
+                }}
+                className="wb-select w-full py-1.5 text-xs"
+              >
+                <option value="">请选择供应商</option>
+                {providersByKind('llm').map((p) => (
+                  <option key={p.id} value={p.id}>{p.name}</option>
+                ))}
+              </select>
+              <select
+                id={generalRow.mKey}
+                aria-label="通用兜底启用模型"
+                value={modelForm[generalRow.mKey]}
+                onChange={(e) => setModelForm((prev) => ({ ...prev, [generalRow.mKey]: e.target.value }))}
+                className="wb-select w-full py-1.5 text-xs"
+              >
+                <option value="">请选择模型</option>
+                {getModelsForProvider(modelForm[generalRow.pKey], 'llm').map((m) => (
+                  <option key={m} value={m}>{m}</option>
+                ))}
+              </select>
+            </div>
+          </div>
+
+          {/* Group 4: Legacy multi-round copy rewrite (Collapsed by default) */}
+          <details className="rounded-xl border border-[#DCE2EE] bg-white p-3">
+            <summary className="cursor-pointer text-xs font-bold text-slate-700 select-none">
+              三、旧版多轮跨模型改写（3~4 轮接力）与文PP门禁设置（按需展开）
+            </summary>
+            <div className="mt-3 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg bg-[#F8FAFC] px-3 py-2 text-xs">
+                <div className="flex flex-wrap items-center gap-3">
+                  <label className="inline-flex items-center gap-2 font-semibold text-slate-700">
+                    <span>默认改写轮数</span>
+                    <select
+                      aria-label="默认改写轮数"
+                      value={modelForm.copy_rewrite_rounds}
+                      onChange={(e) => setModelForm((prev) => ({ ...prev, copy_rewrite_rounds: Number(e.target.value) === 4 ? 4 : 3 }))}
+                      className="wb-select w-auto py-1 text-xs"
+                    >
+                      <option value={3}>3 轮（推荐）</option>
+                      <option value={4}>4 轮（含终审收口）</option>
+                    </select>
+                  </label>
+                  <label className="inline-flex items-center gap-1.5 font-medium text-slate-700 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={Boolean(modelForm.copy_strict_wenpp_gate)}
+                      onChange={(e) => setModelForm((prev) => ({ ...prev, copy_strict_wenpp_gate: e.target.checked }))}
+                      className="rounded border-slate-300 text-[#0D9488] focus:ring-[#0D9488]"
+                    />
+                    <span>开启文PP &lt;10% 强门禁（未达标不允许确认/拆镜）</span>
+                  </label>
+                </div>
+                <span className="text-[11px] text-slate-500">留空轮次将自动沿用上方「文案 LLM」</span>
+              </div>
+              <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+                {COPY_REWRITE_ROUND_ROWS.map((row) => renderModelCard(row, '沿用文案 LLM', '沿用文案 LLM'))}
+              </div>
+            </div>
+          </details>
         </div>
       ) : null}
 
