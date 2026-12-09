@@ -125,7 +125,10 @@ def materialize_progress(
                 steps["6"] = "done"
                 overall = "ready"
         elif has_draft or has_outline or has_source_review or has_analysis:
-            overall = "running" if status in ("queued", "running") else "idle"
+            if report.get("mode") in ("diagnose", "iterate") and (report.get("analysis") or report.get("iteration_diagnosis")):
+                overall = "ready"
+            else:
+                overall = "running" if status in ("queued", "running") else "idle"
 
     if adopted and steps["6"] == "done":
         overall = "ready"

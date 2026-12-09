@@ -3315,12 +3315,12 @@ def _copy_review_flags(before, after, *known_terms):
 
 
 @app.post("/api/projects/{pid}/copy/recreate")
-@queue_dispatch.operation("book_recreation", "mode source_mode regenerate stage previous_task_id edited_draft quick_tune")
+@queue_dispatch.operation("book_recreation", "mode source_mode regenerate stage previous_task_id edited_draft quick_tune publish_data")
 async def api_project_book_recreation(pid: str, payload: dict[str, Any] = Body(default_factory=dict)):
     mode = payload.get("mode", "recreate")
     source_mode = payload.get("source_mode", "original")
-    if mode not in ("recreate", "check"):
-        raise HTTPException(status_code=400, detail="请选择同素材二创或合规检查")
+    if mode not in book_recreation.VALID_MODES:
+        raise HTTPException(status_code=400, detail="请选择有效的二创模式")
     stage = payload.get("stage", "all")
     if stage not in ("all", "auto", "source_review", "analyze", "outline", "write_draft", "draft_review") or (
         mode == "check" and stage not in ("all", "auto", "source_review")
@@ -3329,6 +3329,10 @@ async def api_project_book_recreation(pid: str, payload: dict[str, Any] = Body(d
     quick_tune = str(payload.get("quick_tune") or "").strip()
     if len(quick_tune) > 200:
         raise HTTPException(status_code=400, detail="追改指令最多 200 字")
+    try:
+        publish_data = book_recreation.normalize_publish_data(payload.get("publish_data"))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     regenerate = payload.get("regenerate") is True
     edited_draft = payload.get("edited_draft")
     if edited_draft is not None:
@@ -3342,8 +3346,13 @@ async def api_project_book_recreation(pid: str, payload: dict[str, Any] = Body(d
     try:
         source = book_recreation.source_text(project, source_mode)
         brief = book_recreation.normalize_brief(store.setting("studio_book_recreation:" + pid, {}))
-        if not source or len(source) > book_recreation.MAX_SOURCE_CHARS:
+        if mode == "iterate":
+            if not source and not publish_data:
+                raise ValueError("发后复盘请至少填写发布数据或参考文案")
+        elif not source or len(source) > book_recreation.MAX_SOURCE_CHARS:
             raise ValueError(f"请选择有内容的稿件，最多支持 {book_recreation.MAX_SOURCE_CHARS} 字符")
+        if mode == "transfer" and not brief.get("transfer_target"):
+            raise ValueError("机制迁移请填写要换成的书名、人物或新案例")
         cfg = _get_project_llm_profile(project, role="copy")
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -3420,7 +3429,18 @@ async def api_project_book_recreation(pid: str, payload: dict[str, Any] = Body(d
             result["reference_text"] = source
         if previous and previous.get("analysis"):
             result["analysis"] = previous["analysis"]
-        if stage == "analyze":
+        if mode == "iterate":
+            diag = await step(
+                "iterate", 40, "正在定位播放与转化漏斗瓶颈…", book_recreation.ITERATE_DIAGNOSE,
+                {"publish_data": publish_data, "source": source or ""},
+                book_recreation.parse_iteration_diagnosis, reuse=not regenerate,
+            )
+            result["iteration_diagnosis"] = diag
+            update("发后复盘诊断已完成", phase="iterate", percent=100)
+            _save_progress(result)
+            return {"book_recreation": result}
+
+        if stage == "analyze" or mode == "diagnose":
             if previous and previous.get("source_review"):
                 result["source_review"] = previous["source_review"]
             result["analysis"] = await step("analyze", 20, "正在拆解开头、情绪和商品承接…",
@@ -3469,6 +3489,79 @@ async def api_project_book_recreation(pid: str, payload: dict[str, Any] = Body(d
             update("重构提纲已生成，等待确认", phase="outline", percent=100)
             _save_progress(result)
             return {"book_recreation": result}
+
+        if mode == "variants" and stage in ("all", "auto"):
+            raw_variants = await step(
+                "write_variants", 45, "正在生成 3 个不同切口与结构的赛马版本…",
+                book_recreation.WRITE_VARIANTS, draft_input,
+                book_recreation.parse_variants, reuse=not regenerate,
+            )
+            checked_variants = []
+            for idx, v in enumerate(raw_variants):
+                v_draft = v["draft"]
+                v_text = "\n\n".join([v_draft["hooks"][0], *v_draft["paragraphs"]])
+                v_metrics = recreation_metrics.analyze_recreation(
+                    source, v_text, polyphone_watchlist=book_recreation.POLYPHONE_WATCHLIST,
+                )
+                v_review = await step(
+                    f"draft_review_v{idx + 1}", 65 + idx * 10, f"正在独立复查 {v['label']}…",
+                    book_recreation.REVIEW_DRAFT,
+                    {"source": source, "source_review": source_review, "draft": v_draft, "mechanical_metrics": v_metrics},
+                    lambda data, d=v_draft: book_recreation.parse_draft_review(data, d, brief),
+                    reuse=not regenerate,
+                )
+                checked_variants.append({**v, "metrics": v_metrics, "draft_review": v_review})
+            result["variants"] = checked_variants
+            first_ok = next((v for v in checked_variants if not v["draft_review"]["blocked"]), checked_variants[0])
+            result["draft"] = first_ok["draft"]
+            result["metrics"] = first_ok["metrics"]
+            result["draft_review"] = first_ok["draft_review"]
+            result["product_complete"] = draft_input["product_complete"]
+            update("多版本赛马已复查完成", phase="draft_review", percent=100)
+            _save_progress(result)
+            resp = {"book_recreation": result}
+            if any(not v["draft_review"]["blocked"] for v in checked_variants):
+                resp["copy_candidate"] = {"role": "book_recreation", "source_mode": source_mode, "input_signature": signature}
+            return resp
+
+        if mode == "series" and stage in ("all", "auto"):
+            raw_episodes = await step(
+                "write_series", 45, "正在生成独立成立的上下集系列稿…",
+                book_recreation.WRITE_SERIES, {**draft_input, "episodes_count": brief.get("series_episodes") or "2"},
+                book_recreation.parse_series, reuse=not regenerate,
+            )
+            checked_episodes = []
+            for idx, ep in enumerate(raw_episodes):
+                ep_draft = ep["draft"]
+                ep_text = "\n\n".join([ep_draft["hooks"][0], *ep_draft["paragraphs"]])
+                ep_metrics = recreation_metrics.analyze_recreation(
+                    source, ep_text, polyphone_watchlist=book_recreation.POLYPHONE_WATCHLIST,
+                )
+                ep_review = await step(
+                    f"draft_review_ep{idx + 1}", 65 + idx * 10, f"正在复查 {ep['title']}…",
+                    book_recreation.REVIEW_DRAFT,
+                    {"source": source, "source_review": source_review, "draft": ep_draft, "mechanical_metrics": ep_metrics},
+                    lambda data, d=ep_draft: book_recreation.parse_draft_review(data, d, brief),
+                    reuse=not regenerate,
+                )
+                checked_episodes.append({**ep, "metrics": ep_metrics, "draft_review": ep_review})
+            result["episodes"] = checked_episodes
+            first_ok = next((ep for ep in checked_episodes if not ep["draft_review"]["blocked"]), checked_episodes[0])
+            result["draft"] = first_ok["draft"]
+            result["metrics"] = first_ok["metrics"]
+            result["draft_review"] = first_ok["draft_review"]
+            result["product_complete"] = draft_input["product_complete"]
+            update("上下集系列稿已复查完成", phase="draft_review", percent=100)
+            _save_progress(result)
+            resp = {"book_recreation": result}
+            if any(not ep["draft_review"]["blocked"] for ep in checked_episodes):
+                resp["copy_candidate"] = {"role": "book_recreation", "source_mode": source_mode, "input_signature": signature}
+            return resp
+
+        if mode == "self_retest":
+            draft_input["retest_strategy"] = brief.get("retest_strategy") or "same_product_new_angle"
+        elif mode == "transfer":
+            draft_input["transfer_target"] = brief.get("transfer_target") or ""
 
         if previous and previous.get("outline") and (not quick_tune or previous.get("input_signature") == signature):
             result["outline"] = draft_input["outline"] = previous["outline"]
@@ -3569,6 +3662,19 @@ def api_apply_copy_candidate(pid: str, payload: dict[str, Any] = Body(...)):
     if candidate and candidate.get("role") == "book_recreation":
         report = record["result"]["book_recreation"]
         draft = report["draft"]
+        active_review = report["draft_review"]
+        if isinstance(payload.get("variant_index"), int) and report.get("variants"):
+            v_idx = payload["variant_index"]
+            if not 0 <= v_idx < len(report["variants"]):
+                raise HTTPException(status_code=400, detail="请选择有效的赛马版本")
+            draft = report["variants"][v_idx]["draft"]
+            active_review = report["variants"][v_idx]["draft_review"]
+        elif isinstance(payload.get("episode_index"), int) and report.get("episodes"):
+            e_idx = payload["episode_index"]
+            if not 0 <= e_idx < len(report["episodes"]):
+                raise HTTPException(status_code=400, detail="请选择有效的分集")
+            draft = report["episodes"][e_idx]["draft"]
+            active_review = report["episodes"][e_idx]["draft_review"]
         hook_index = payload.get("hook_index", 0)
         if type(hook_index) is not int or not 0 <= hook_index < len(draft["hooks"]):
             raise HTTPException(status_code=400, detail="请选择已复查的开头")
@@ -3579,7 +3685,7 @@ def api_apply_copy_candidate(pid: str, payload: dict[str, Any] = Body(...)):
             raise HTTPException(status_code=409, detail="文案模型已变更，请重新生成候选") from exc
         signature = book_recreation.input_signature(project, candidate["source_mode"], brief, model)
         source = report.get("reference_text", book_recreation.source_text(project, candidate["source_mode"]))
-        if report["draft_review"]["blocked"] or (
+        if active_review["blocked"] or (
             candidate["input_signature"] != signature and not book_recreation.can_resume_adopted(project, record, report, source, signature)
         ):
             raise HTTPException(status_code=409, detail="稿件、商品资料或模型已变更，请重新生成候选")

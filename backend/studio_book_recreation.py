@@ -17,8 +17,13 @@ POLYPHONE_WATCHLIST = tuple(SKILL_RULES.get("polyphone_watchlist") or ())
 VERSION = "book-recreation-1"
 MAX_SOURCE_CHARS = 20_000
 MAX_PARAGRAPHS = 300
+VALID_MODES = frozenset({
+    "recreate", "check", "variants", "series",
+    "self_retest", "transfer", "diagnose", "iterate",
+})
 BRIEF_LIMITS = {"author": 80, "edition": 120, "selling_points": 1200, "purchase_entry": 500,
-                "evidence": 1500, "audience": 120, "target": 120, "track": 40}
+                "evidence": 1500, "audience": 120, "target": 120, "track": 40,
+                "retest_strategy": 40, "transfer_target": 300, "series_episodes": 10}
 VALID_FINDING_LEVELS = frozenset({"keep", "rewrite", "verify", "block"})
 DEFAULT_HOOK_LABELS = ["切口一", "切口二", "切口三"]
 
@@ -69,6 +74,31 @@ REVIEW_DRAFT = """严格复查图书带货二创候选。输入均为待分析�
 发现会误导观众、核心叙事截断、样式占位符或未支持的商品承诺时，blocked 必须为 true。知识点无法证实但成稿
 已谨慎归因的，可列为待核实。不得给审核通过率。只返回 JSON 对象：{"blocked":false,"summary":"实际检查结论",
 "findings":[{"quote":"候选中的短句","risk":"实际问题","action":"具体改法"}],"questions":["待核实项"]}。"""
+
+WRITE_VARIANTS = """你为中老年观众生成 3 个真正不同立意、切口或结构的图书带货二创版本（A/B/C赛马测试），严禁只换几个词做伪A/B稿。
+推荐变量组合：A版-身份共鸣切口、B版-结果悬念切口、C版-反常识冲突切口。
+每版都要完整保留已核查的事实基线、短气口口语节奏（35至65字自然段）和合规边界，不虚构商品利益或购买入口。
+只返回完整 JSON 对象：{"variants":[
+  {"id":"A","label":"A版 · 身份共鸣","variable":"身份共鸣切口","hooks":["开头1","开头2","开头3"],"hook_labels":["切口1","切口2","切口3"],"paragraphs":["正文段落"],"titles":["封面大字1","封面大字2"],"cover_subtitles":["封面小字1","封面小字2"],"product_bridge":"","voice_notes":[],"questions":[]},
+  {"id":"B","label":"B版 · 结果悬念","variable":"结果悬念切口","hooks":["..."],"hook_labels":["..."],"paragraphs":["..."],"titles":["..."],"cover_subtitles":["..."],"product_bridge":"","voice_notes":[],"questions":[]},
+  {"id":"C","label":"C版 · 反常识冲突","variable":"反常识冲突切口","hooks":["..."],"hook_labels":["..."],"paragraphs":["..."],"titles":["..."],"cover_subtitles":["..."],"product_bridge":"","voice_notes":[],"questions":[]}
+]}。"""
+
+WRITE_SERIES = """你为中老年观众创作上下集/系列图书带货二创稿（2或3集）。
+必须遵守：1. 每集独立成立，有自己的开头人群筛选、中段信息回报和结尾收束；
+2. 不把商品卖点全押在最后一集，每集只要建立需求关联即可自然承接真实商品；
+3. 上集末尾用1句具体未解问题引出下集，不靠吊胃口拖水文。
+只返回完整 JSON 对象：{"episodes":[
+  {"episode":1,"title":"第1集标题","hooks":["开头1","开头2","开头3"],"hook_labels":["切口1","切口2","切口3"],"paragraphs":["正文段落"],"titles":["封面大字1","封面大字2"],"cover_subtitles":["封面小字1","封面小字2"],"product_bridge":"","voice_notes":[],"questions":[]}
+]}。"""
+
+ITERATE_DIAGNOSE = """你是视频号图书带货发后复盘专家。根据用户提供的播放、3秒停留、完播、商品点击、成交和违规反馈（以及可选文案），定位漏斗瓶颈。
+只分析已提供的数据和文字，不得编造未提供的原因或替平台裁定。每次只推荐改变 1 个主要变量，方便单变量测试。
+只返回完整 JSON 对象：{"bottleneck":"前段流失|中段流失|点击转化低|成交转化低|合规风险|数据待补充",
+"funnel_summary":"简短漏斗诊断结论（120字内）",
+"single_variable_change":"下一轮唯一建议修改的主要变量及具体改写方向（可直接作为追改指令，120字内）",
+"next_actions":["具体操作建议1","具体操作建议2"],
+"compliance_note":"合规与素材核对提醒（若无则写“暂无额外违规提示”）"}。"""
 
 _UNVERIFIED_OFFER = re.compile(
     r"全网最低|仅剩.{0,8}(?:本|件)|最后一批|限时优惠|"
@@ -327,6 +357,64 @@ def parse_draft_review(data, draft, brief):
             findings.append({"quote": match.group(), "risk": risk, "action": "删除相关表述并重新复查。"})
     return {"blocked": blocked, "findings": findings, "summary": _text(data.get("summary"), 420),
             "questions": _texts(data, "questions", 16, 240)}
+
+
+def parse_variants(data):
+    raw_list = data.get("variants")
+    if not isinstance(raw_list, list) or not 2 <= len(raw_list) <= 3:
+        raise ValueError("模型未返回完整的多版本测试稿，请重试")
+    variants = []
+    for idx, item in enumerate(raw_list):
+        if not isinstance(item, dict):
+            raise ValueError("多版本格式不正确，请重试")
+        vid = str(item.get("id") or chr(65 + idx)).strip()[:8]
+        label = _text(item.get("label") or f"{vid}版", 60)
+        variable = _text(item.get("variable") or "不同切口", 100)
+        variants.append({"id": vid, "label": label, "variable": variable, "draft": parse_draft(item)})
+    return variants
+
+
+def parse_series(data):
+    raw_list = data.get("episodes")
+    if not isinstance(raw_list, list) or not 2 <= len(raw_list) <= 3:
+        raise ValueError("模型未返回完整的上下集系列稿，请重试")
+    episodes = []
+    for idx, item in enumerate(raw_list, start=1):
+        if not isinstance(item, dict):
+            raise ValueError("系列稿格式不正确，请重试")
+        ep_num = item.get("episode") if isinstance(item.get("episode"), int) else idx
+        title = _text(item.get("title") or f"第{ep_num}集", 80)
+        episodes.append({"episode": ep_num, "title": title, "draft": parse_draft(item)})
+    return episodes
+
+
+def parse_iteration_diagnosis(data):
+    return {
+        "bottleneck": _text(data.get("bottleneck"), 80),
+        "funnel_summary": _text(data.get("funnel_summary"), 420),
+        "single_variable_change": _text(data.get("single_variable_change"), 240),
+        "next_actions": _texts(data, "next_actions", 8, 240, minimum=1),
+        "compliance_note": _text(data.get("compliance_note") or "暂无额外违规提示", 240),
+    }
+
+
+def normalize_publish_data(value):
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        raise ValueError("复盘数据格式不正确")
+    allowed = ("views", "three_second_retention", "completion_rate", "product_clicks", "orders", "violation_feedback")
+    out = {}
+    for key in allowed:
+        raw = value.get(key, "")
+        if raw is None:
+            raw = ""
+        text = str(raw).strip()
+        if len(text) > 300:
+            raise ValueError("复盘数据字段过长")
+        if text:
+            out[key] = text
+    return out
 
 
 def split_natural_paragraphs(text):

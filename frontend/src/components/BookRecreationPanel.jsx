@@ -34,6 +34,31 @@ const QUICK_TUNES = [
   { key: 'delay_product', label: '卖书往后挪' },
 ];
 
+const PRIMARY_MODES = [
+  { value: 'recreate', title: '爆款改编', desc: '换新开头与口播节奏，保留真实图书事实' },
+  { value: 'variants', title: '多版本赛马', desc: '一次出 A/B/C 三版不同切口，测哪个更爆' },
+  { value: 'series', title: '上下集续写', desc: '拆成独立成立的 2–3 集系列，每集都能带货' },
+  { value: 'check', title: '发前体检', desc: '仅排查违禁词、绝对化宣传和事实风险' },
+];
+
+const MORE_MODES = [
+  { value: 'self_retest', title: '老爆款翻新', desc: '同品换切口或换案例，避免同号重复限流' },
+  { value: 'transfer', title: '借壳换品', desc: '保留原爆款结构，换成另一本书或新案例' },
+  { value: 'diagnose', title: '爆款拆解', desc: '只拆解钩子、情绪和转化链，不生成正文' },
+  { value: 'iterate', title: '发后数据医生', desc: '输入播放/点击/成交数据，定位下轮只改哪 1 处' },
+];
+
+const MODE_CTA_LABEL = {
+  recreate: '一键帮我改写成爆款',
+  variants: '一键生成 A/B/C 三版赛马稿',
+  series: '一键生成上下集系列稿',
+  check: '一键帮我查合规',
+  self_retest: '一键翻新老爆款',
+  transfer: '一键借壳改写成新稿',
+  diagnose: '一键拆解爆款结构',
+  iterate: '一键诊断漏斗瓶颈',
+};
+
 const WAIT_OPTIONS = { timeoutMs: 55 * 60 * 1000 };
 
 function countChars(text) {
@@ -200,6 +225,13 @@ export default function BookRecreationPanel({
   const [largeText, setLargeText] = useState(false);
   const [speaking, setSpeaking] = useState(false);
   const [customTune, setCustomTune] = useState('');
+  const [variantIndex, setVariantIndex] = useState(0);
+  const [episodeIndex, setEpisodeIndex] = useState(0);
+  const [showMoreModes, setShowMoreModes] = useState(false);
+  const [publishData, setPublishData] = useState({
+    views: '', three_second_retention: '', completion_rate: '',
+    product_clicks: '', orders: '', violation_feedback: '',
+  });
   const view = displayedVersion ? 5 : candidateView;
   const controller = useRef(null);
   const heading = useRef(null);
@@ -284,7 +316,13 @@ export default function BookRecreationPanel({
     }
   }, []);
 
-  const { draft, draft_review: draftReview, source_review: sourceReview, outline, analysis } = outcome || {};
+  const { draft: rawDraft, draft_review: rawDraftReview, source_review: sourceReview, outline, analysis } = outcome || {};
+  const variantsList = Array.isArray(outcome?.variants) ? outcome.variants : [];
+  const episodesList = Array.isArray(outcome?.episodes) ? outcome.episodes : [];
+  const activeVariant = mode === 'variants' && variantsList.length ? (variantsList[variantIndex] || variantsList[0]) : null;
+  const activeEpisode = mode === 'series' && episodesList.length ? (episodesList[episodeIndex] || episodesList[0]) : null;
+  const draft = activeVariant?.draft || activeEpisode?.draft || rawDraft;
+  const draftReview = activeVariant?.draft_review || activeEpisode?.draft_review || rawDraftReview;
   const reviewed = Boolean(draftReview && !draftReview.blocked);
 
   useEffect(() => {
@@ -337,6 +375,7 @@ export default function BookRecreationPanel({
         track: brief.track || 'auto',
         regenerate,
         previous_task_id: taskId,
+        ...(mode === 'iterate' ? { publish_data: publishData } : {}),
         ...(quickTune ? { quick_tune: quickTune } : {}),
         ...(editedDraft && { edited_draft: editedDraft }),
       });
@@ -388,6 +427,8 @@ export default function BookRecreationPanel({
         const result = await api.post(`/api/projects/${saved.id}/copy/apply`, {
           task_id: taskId,
           hook_index: hookIndex,
+          ...(mode === 'variants' && variantsList.length ? { variant_index: variantIndex } : {}),
+          ...(mode === 'series' && episodesList.length ? { episode_index: episodeIndex } : {}),
           cover_main_title: draft?.titles?.[coverIndex] || '',
           cover_sub_title: draft?.cover_subtitles?.[coverIndex] || '',
           updated: saved.updated,
@@ -1049,37 +1090,134 @@ export default function BookRecreationPanel({
               )}
             </div>
 
-            {/* Step 2: Simple mode cards, book name, 4-track selector, optional details */}
+            {/* Step 2: 4+4 mode cards, mode-specific inputs, book name, 4-track selector */}
             <div className="space-y-3">
-              <span className="block text-base font-bold text-slate-900">② 选择怎么处理</span>
-              <div className="grid gap-3 sm:grid-cols-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="block text-base font-bold text-slate-900">② 选择怎么处理</span>
                 <button
                   type="button"
-                  disabled={off}
-                  onClick={() => { setMode('recreate'); markFieldChanged(); }}
-                  className={`min-h-[56px] rounded-xl border p-3.5 text-left transition ${
-                    mode === 'recreate'
-                      ? 'border-emerald-500 bg-emerald-50/70 ring-1 ring-emerald-500'
-                      : 'border-slate-200 bg-white hover:border-slate-300'
-                  }`}
+                  onClick={() => setShowMoreModes((v) => !v)}
+                  className="text-xs font-semibold text-indigo-700 hover:underline"
                 >
-                  <div className="text-base font-bold text-slate-900">爆款改编</div>
-                  <div className="mt-0.5 text-xs text-slate-600">换新开头与口播节奏，保留真实图书事实</div>
-                </button>
-                <button
-                  type="button"
-                  disabled={off}
-                  onClick={() => { setMode('check'); markFieldChanged(); }}
-                  className={`min-h-[56px] rounded-xl border p-3.5 text-left transition ${
-                    mode === 'check'
-                      ? 'border-emerald-500 bg-emerald-50/70 ring-1 ring-emerald-500'
-                      : 'border-slate-200 bg-white hover:border-slate-300'
-                  }`}
-                >
-                  <div className="text-base font-bold text-slate-900">只查合规</div>
-                  <div className="mt-0.5 text-xs text-slate-600">仅排查违禁词、绝对化宣传和事实风险</div>
+                  {showMoreModes ? '收起进阶玩法 ▴' : '更多爆款玩法（翻新 / 借壳 / 拆解 / 复盘）▾'}
                 </button>
               </div>
+              <div className="grid gap-3 sm:grid-cols-2">
+                {PRIMARY_MODES.map((m) => (
+                  <button
+                    key={m.value}
+                    type="button"
+                    disabled={off}
+                    onClick={() => { setMode(m.value); markFieldChanged(); }}
+                    className={`min-h-[56px] rounded-xl border p-3.5 text-left transition ${
+                      mode === m.value
+                        ? 'border-emerald-500 bg-emerald-50/70 ring-1 ring-emerald-500'
+                        : 'border-slate-200 bg-white hover:border-slate-300'
+                    }`}
+                  >
+                    <div className="text-base font-bold text-slate-900">{m.title}</div>
+                    <div className="mt-0.5 text-xs text-slate-600">{m.desc}</div>
+                  </button>
+                ))}
+              </div>
+
+              {(showMoreModes || MORE_MODES.some((m) => m.value === mode)) && (
+                <div className="grid gap-2.5 rounded-xl border border-slate-200 bg-slate-50/70 p-3 sm:grid-cols-2">
+                  {MORE_MODES.map((m) => (
+                    <button
+                      key={m.value}
+                      type="button"
+                      disabled={off}
+                      onClick={() => { setMode(m.value); markFieldChanged(); }}
+                      className={`min-h-[52px] rounded-xl border p-3 text-left transition ${
+                        mode === m.value
+                          ? 'border-indigo-500 bg-indigo-50/80 ring-1 ring-indigo-500'
+                          : 'border-slate-200 bg-white hover:border-slate-300'
+                      }`}
+                    >
+                      <div className="text-sm font-bold text-slate-900">{m.title}</div>
+                      <div className="mt-0.5 text-xs text-slate-600">{m.desc}</div>
+                    </button>
+                  ))}
+                </div>
+              )}
+
+              {mode === 'self_retest' && (
+                <div className="flex flex-wrap gap-3 rounded-xl border border-indigo-200 bg-indigo-50/50 p-3 text-sm">
+                  <span className="font-semibold text-indigo-950">翻新策略：</span>
+                  {[
+                    ['same_product_new_angle', '同品换切口（换进入视角与案例）'],
+                    ['new_case_same_frame', '换案例留框架（保留钩子机制换新故事）'],
+                  ].map(([val, label]) => (
+                    <label key={val} className="flex items-center gap-1.5 cursor-pointer">
+                      <input
+                        type="radio"
+                        name="retest-strategy"
+                        checked={(brief.retest_strategy || 'same_product_new_angle') === val}
+                        onChange={() => updateBrief({ retest_strategy: val })}
+                        className="accent-indigo-600"
+                      />
+                      <span>{label}</span>
+                    </label>
+                  ))}
+                </div>
+              )}
+
+              {mode === 'transfer' && (
+                <label className="block space-y-1 rounded-xl border border-indigo-200 bg-indigo-50/50 p-3">
+                  <span className="text-sm font-semibold text-indigo-950">要换成的书名 / 人物 / 新案例（必填）</span>
+                  <input
+                    className="wb-input min-h-[44px] w-full text-base"
+                    disabled={off}
+                    maxLength={300}
+                    placeholder="例如：换成《曾国藩家书》里给子女写信教分寸的案例"
+                    value={brief.transfer_target || ''}
+                    onChange={(e) => updateBrief({ transfer_target: e.target.value })}
+                  />
+                </label>
+              )}
+
+              {mode === 'series' && (
+                <div className="flex flex-wrap items-center gap-4 rounded-xl border border-indigo-200 bg-indigo-50/50 p-3 text-sm">
+                  <span className="font-semibold text-indigo-950">系列集数：</span>
+                  {[['2', '上下两集'], ['3', '上中下三集']].map(([val, label]) => (
+                    <label key={val} className="flex items-center gap-1.5 cursor-pointer">
+                      <input
+                        type="radio"
+                        name="series-episodes"
+                        checked={(brief.series_episodes || '2') === val}
+                        onChange={() => updateBrief({ series_episodes: val })}
+                        className="accent-indigo-600"
+                      />
+                      <span>{label}</span>
+                    </label>
+                  ))}
+                </div>
+              )}
+
+              {mode === 'iterate' && (
+                <div className="grid gap-2.5 rounded-xl border border-indigo-200 bg-indigo-50/50 p-3 sm:grid-cols-3">
+                  {[
+                    ['views', '播放量', '如：1.2万'],
+                    ['three_second_retention', '3秒停留率', '如：38%'],
+                    ['completion_rate', '完播率', '如：12%'],
+                    ['product_clicks', '商品点击', '如：180次'],
+                    ['orders', '成交单数', '如：3单'],
+                    ['violation_feedback', '违规反馈（选填）', '如：无 / 提示医疗夸大'],
+                  ].map(([k, lbl, ph]) => (
+                    <label key={k} className="block space-y-1 text-xs">
+                      <span className="font-semibold text-indigo-950">{lbl}</span>
+                      <input
+                        className="wb-input min-h-[40px] w-full text-sm"
+                        disabled={off}
+                        placeholder={ph}
+                        value={publishData[k] || ''}
+                        onChange={(e) => setPublishData((prev) => ({ ...prev, [k]: e.target.value }))}
+                      />
+                    </label>
+                  ))}
+                </div>
+              )}
 
               <div className="grid gap-3 sm:grid-cols-2">
                 <label className="block space-y-1">
@@ -1171,11 +1309,17 @@ export default function BookRecreationPanel({
             <div className="pt-1">
               <button
                 type="button"
-                disabled={off || !source?.trim()}
+                disabled={
+                  off
+                  || (mode === 'iterate'
+                    ? !source?.trim() && !Object.values(publishData).some((v) => String(v || '').trim())
+                    : !source?.trim())
+                  || (mode === 'transfer' && !brief.transfer_target?.trim())
+                }
                 onClick={() => run('auto', Boolean(outcome))}
                 className="flex min-h-[52px] w-full items-center justify-center rounded-xl bg-emerald-600 px-6 py-3 text-base font-bold text-white shadow-sm transition hover:bg-emerald-700 disabled:cursor-not-allowed disabled:opacity-50"
               >
-                {busy ? '正在生成中…' : mode === 'check' ? '一键帮我查合规' : '一键帮我改写成爆款'}
+                {busy ? '正在生成中…' : (MODE_CTA_LABEL[mode] || '一键帮我改写成爆款')}
               </button>
             </div>
 
@@ -1187,9 +1331,117 @@ export default function BookRecreationPanel({
               </div>
             )}
 
+            {/* Diagnose result */}
+            {mode === 'diagnose' && analysis && (
+              <div className="rounded-xl border border-slate-200 bg-slate-50 p-4 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <h4 className="text-base font-bold text-slate-900">爆款结构拆解卡</h4>
+                  <button
+                    type="button"
+                    disabled={off}
+                    onClick={() => { setMode('recreate'); run('auto', true); }}
+                    className="wb-btn-primary min-h-[38px] text-xs"
+                  >
+                    直接拿这份拆解去改写 →
+                  </button>
+                </div>
+                <p className="text-sm text-slate-700">{analysis.summary}</p>
+                <dl className="divide-y divide-slate-200 rounded-lg bg-white px-4">
+                  {ANALYSIS_FIELDS.map(([key, label]) => (
+                    <div key={key} className="grid gap-1 py-2.5 sm:grid-cols-[9rem_1fr] text-sm">
+                      <dt className="font-semibold text-slate-800">{label}</dt>
+                      <dd className="text-slate-700">{Array.isArray(analysis[key]) ? analysis[key].join(key === 'beats' ? ' → ' : '；') || '无补充' : analysis[key]}</dd>
+                    </div>
+                  ))}
+                </dl>
+              </div>
+            )}
+
+            {/* Iterate funnel diagnosis result */}
+            {mode === 'iterate' && outcome?.iteration_diagnosis && (
+              <div className="rounded-xl border border-indigo-200 bg-indigo-50/50 p-4 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <h4 className="text-base font-bold text-indigo-950">
+                    漏斗诊断结果 · 瓶颈：{outcome.iteration_diagnosis.bottleneck}
+                  </h4>
+                  {source?.trim() && (
+                    <button
+                      type="button"
+                      disabled={off}
+                      onClick={() => {
+                        const tune = outcome.iteration_diagnosis.single_variable_change || '';
+                        setMode('recreate');
+                        run('auto', true, null, tune);
+                      }}
+                      className="wb-btn-primary min-h-[38px] text-xs"
+                    >
+                      按此建议一键改写下一版 →
+                    </button>
+                  )}
+                </div>
+                <p className="text-sm text-slate-800">{outcome.iteration_diagnosis.funnel_summary}</p>
+                <div className="rounded-lg bg-white p-3 text-sm border border-indigo-100">
+                  <span className="font-bold text-indigo-800">下一轮只改这 1 个变量：</span>
+                  <span>{outcome.iteration_diagnosis.single_variable_change}</span>
+                </div>
+                <ul className="list-disc pl-5 text-sm text-slate-700 space-y-1">
+                  {(outcome.iteration_diagnosis.next_actions || []).map((act, i) => <li key={i}>{act}</li>)}
+                </ul>
+                {outcome.iteration_diagnosis.compliance_note && (
+                  <p className="text-xs text-amber-900">{outcome.iteration_diagnosis.compliance_note}</p>
+                )}
+              </div>
+            )}
+
+            {/* Variants A/B/C selector */}
+            {mode === 'variants' && variantsList.length > 0 && (
+              <div className="flex flex-wrap gap-2">
+                {variantsList.map((v, idx) => (
+                  <button
+                    key={v.id || idx}
+                    type="button"
+                    onClick={() => { setVariantIndex(idx); setHookIndex(0); setCoverIndex(0); }}
+                    className={`min-h-[44px] rounded-xl border px-3.5 py-2 text-left text-xs font-semibold transition ${
+                      variantIndex === idx
+                        ? 'border-indigo-500 bg-indigo-50 text-indigo-900'
+                        : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+                    }`}
+                  >
+                    <div>{v.label}</div>
+                    <div className="mt-0.5 text-[11px] font-normal text-slate-500">
+                      {v.variable} · {v.draft_review?.blocked ? '待修改' : '合规通过'}
+                    </div>
+                  </button>
+                ))}
+              </div>
+            )}
+
+            {/* Series episode selector */}
+            {mode === 'series' && episodesList.length > 0 && (
+              <div className="flex flex-wrap gap-2">
+                {episodesList.map((ep, idx) => (
+                  <button
+                    key={ep.episode || idx}
+                    type="button"
+                    onClick={() => { setEpisodeIndex(idx); setHookIndex(0); setCoverIndex(0); }}
+                    className={`min-h-[44px] rounded-xl border px-3.5 py-2 text-left text-xs font-semibold transition ${
+                      episodeIndex === idx
+                        ? 'border-indigo-500 bg-indigo-50 text-indigo-900'
+                        : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+                    }`}
+                  >
+                    <div>第 {ep.episode || idx + 1} 集 · {ep.title}</div>
+                    <div className="mt-0.5 text-[11px] font-normal text-slate-500">
+                      {ep.draft_review?.blocked ? '待修改' : '独立可发'}
+                    </div>
+                  </button>
+                ))}
+              </div>
+            )}
+
             {/* Recreate result in simple mode */}
-            {mode === 'recreate' && draft && !editor && renderResultWorkspace()}
-            {mode === 'recreate' && editor && (
+            {['recreate', 'variants', 'series', 'self_retest', 'transfer'].includes(mode) && draft && !editor && renderResultWorkspace()}
+            {['recreate', 'variants', 'series', 'self_retest', 'transfer'].includes(mode) && editor && (
               <form onSubmit={reviewEdits} className="space-y-4">
                 <fieldset disabled={off} className="space-y-4">
                   {editor.hooks.map((hook, index) => (

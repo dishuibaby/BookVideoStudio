@@ -2,7 +2,16 @@
   "skill_name": "ai-book-video-script-recreator",
   "skill_version": "1.2.2",
   "rules_verified_date": "2026-11-22",
-  "supported_modes": ["recreate", "check"],
+  "supported_modes": [
+    "recreate",
+    "check",
+    "variants",
+    "series",
+    "self_retest",
+    "transfer",
+    "diagnose",
+    "iterate"
+  ],
   "supported_tracks": [
     "auto",
     "biography_history",
