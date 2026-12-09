@@ -304,15 +304,12 @@ def create_copy_library_router(d: SimpleNamespace) -> APIRouter:
             project.rewrite_input_hash = digest(source)
             project.rewrite_output_hash = digest(working)
         if payload.get("apply_cover_titles", True) is True:
-            cm = str(revision.get("cover_main_title") or "").strip()
-            cs = str(revision.get("cover_sub_title") or "").strip()
-            if cm or cs:
-                info = dict(project.intake_info) if isinstance(project.intake_info, dict) else {}
-                if cm:
-                    info["cover_main_title"] = cm
-                if cs:
-                    info["cover_sub_title"] = cs
-                project.intake_info = info
+            doc_info = document.intake_info if isinstance(document.intake_info, dict) else {}
+            cm = str(revision.get("cover_main_title") or doc_info.get("cover_main_title") or "").strip()
+            cs = str(revision.get("cover_sub_title") or doc_info.get("cover_sub_title") or "").strip()
+            copy_library.apply_cover_titles_to_project(
+                store, project, cm, cs, working_text=working, digest_fn=digest,
+            )
         evidence = revision["wenpp"]
         matching = evidence and d.wenpp_state_for_project(project, evidence).get("stale") is False
         if matching or changed:

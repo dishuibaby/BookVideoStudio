@@ -3613,15 +3613,14 @@ def api_apply_copy_candidate(pid: str, payload: dict[str, Any] = Body(...)):
         project.rewrite_input_hash = digest(source)
         project.rewrite_output_hash = digest(revised)
         if payload.get("apply_cover_titles", True) is True:
-            cm = str(payload.get("cover_main_title") or "").strip()[:40]
-            cs = str(payload.get("cover_sub_title") or "").strip()[:60]
-            if cm or cs:
-                info = dict(project.intake_info) if isinstance(project.intake_info, dict) else {}
-                if cm:
-                    info["cover_main_title"] = cm
-                if cs:
-                    info["cover_sub_title"] = cs
-                project.intake_info = info
+            copy_library.apply_cover_titles_to_project(
+                store,
+                project,
+                payload.get("cover_main_title"),
+                payload.get("cover_sub_title"),
+                working_text=revised,
+                digest_fn=digest,
+            )
         if copy_library.is_copy_document(pid):
             project._pending_studio_settings = {
                 **getattr(project, "_pending_studio_settings", {}),
@@ -3763,6 +3762,14 @@ def api_confirm_copy(pid: str, payload: dict[str, Any] = Body(...)):
             raise HTTPException(status_code=409, detail="已开启文PP <10% 强门禁：请先对当前口播稿完成文PP检测并达到 <10%")
     if similarity is None and wenpp and not wenpp.get("stale") and wenpp.get("similarity") is not None:
         similarity = wenpp.get("similarity")
+    info = project.intake_info if isinstance(project.intake_info, dict) else {}
+    cm = payload.get("cover_main_title") or info.get("cover_main_title") or ""
+    cs = payload.get("cover_sub_title") or info.get("cover_sub_title") or ""
+    if copy_library.apply_cover_titles_to_project(
+        store, project, cm, cs, working_text=text, digest_fn=digest,
+    ):
+        project.touch()
+        store.save(project, preserve_conflict=False)
     store.save_copy_review(project, text, similarity)
     return {"project": _project_payload(project)}
 

@@ -377,7 +377,11 @@ export function CoverModal({
   };
 
   useEffect(() => {
-    if (open && project && !initialized.current) {
+    if (!open) {
+      initialized.current = false;
+      return;
+    }
+    if (project && !initialized.current) {
       const draft = project.cover_draft || {};
       loadInputs(Object.keys(draft).length ? draft : project.cover_config || {});
       initialized.current = true;

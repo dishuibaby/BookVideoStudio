@@ -188,3 +188,47 @@ def group_documents(
         "project_groups": list(project_groups_map.values()),
         "standalone": standalone,
     }
+
+
+def apply_cover_titles_to_project(
+    store: Any,
+    project: Any,
+    main_title: Any = "",
+    sub_title: Any = "",
+    *,
+    working_text: str = "",
+    digest_fn: Any = None,
+) -> bool:
+    """Sync cover main/sub titles into project intake_info, main title, and studio_cover_draft."""
+    cm = str(main_title or "").strip()[:40]
+    cs = str(sub_title or "").strip()[:60]
+    if not cm and not cs:
+        return False
+
+    info = dict(project.intake_info) if isinstance(getattr(project, "intake_info", None), dict) else {}
+    if cm:
+        info["cover_main_title"] = cm
+    if cs:
+        info["cover_sub_title"] = cs
+    project.intake_info = info
+
+    if cm:
+        project.cover_title = cm
+        project.hook_title = cm
+        if getattr(project, "title_template_version", 0) == 0:
+            project.title_template_version = 1
+            project.hook_title_enabled = True
+        if working_text and digest_fn:
+            project.title_source_hash = digest_fn(working_text)
+
+    existing_draft = store.setting(f"studio_cover_draft:{project.id}", {})
+    next_draft = dict(existing_draft) if isinstance(existing_draft, dict) else {}
+    if cm:
+        next_draft["main_title"] = cm
+    if cs:
+        next_draft["subtitle"] = cs
+    project._pending_studio_settings = {
+        **getattr(project, "_pending_studio_settings", {}),
+        "studio_cover_draft": next_draft,
+    }
+    return True

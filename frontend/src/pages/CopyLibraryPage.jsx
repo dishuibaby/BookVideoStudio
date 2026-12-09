@@ -290,8 +290,8 @@ export default function CopyLibraryPage({
       updated: targetProject.updated,
       name,
       reuse_latest: reuseLatest,
-      cover_main_title: coverSelection.cover_main_title || '',
-      cover_sub_title: coverSelection.cover_sub_title || '',
+      cover_main_title: coverSelection.cover_main_title || targetProject.intake_info?.cover_main_title || targetProject.intake?.cover_main_title || '',
+      cover_sub_title: coverSelection.cover_sub_title || targetProject.intake_info?.cover_sub_title || targetProject.intake?.cover_sub_title || '',
     });
     if (visibleDocument.current === targetProject.id) {
       updatedProject(result.project);
