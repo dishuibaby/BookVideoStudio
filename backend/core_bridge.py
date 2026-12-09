@@ -27,6 +27,7 @@ _env_site = os.environ.get("BINGVBOX_RUNTIME_SITE_PACKAGES")
 VENV_SITE_PACKAGES = Path(_env_site) if _env_site else _DEFAULT_FALLBACK_VENV
 from studio_storage import startup_data_directory, storage_lease
 from studio_queue import QueueStore, submission
+from app.codex_image import find_codex_executable
 
 DEFAULT_DATA_DIR = Path.home() / "Documents" / "BingVBox Studio" / "data"
 STORAGE_CONFIG = DEFAULT_DATA_DIR.parent / "storage.json"
@@ -944,7 +945,10 @@ def sanitize_profile_for_client(profile: dict[str, Any]) -> dict[str, Any]:
     item.pop("key", None)
     secret_ref = str(item.get("secret_ref") or item.get("id") or "")
     item["secret_ref"] = secret_ref
-    item["has_key"] = bool(secret_ref and Secrets.get(secret_ref))
+    if item.get("provider") == "codex-cli":
+        item["has_key"] = bool(find_codex_executable())
+    else:
+        item["has_key"] = bool(secret_ref and Secrets.get(secret_ref))
 
     # Normalize kinds for frontend: map internal "tts" -> UI "audio" while keeping deduplicated order
     raw_kinds = profile_kinds(item)

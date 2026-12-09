@@ -17,6 +17,7 @@ from .stepfun_compat import (stepfun_audible_text, supports_stepfun_json_schema,
 from .config_readiness import invalidate_profile_test
 from .neko_image import (NEKO_PROFILE, NEKO_BASE_URL, NEKO_MODEL, NEKO_QUALITY_OPTIONS,
                          request_size as neko_size, request_quality as neko_quality)
+from .codex_image import (CODEX_PROFILE, CODEX_MODEL, check_codex_available, generate_codex_image)
 
 DEFAULT_PROFILES=[
  {"id":"llm-default","kind":"llm","provider":"chat-completions","name":"文案模型","base_url":"https://api.deepseek.com/v1","model":"deepseek-chat","secret_ref":"llm-default"},
@@ -32,6 +33,7 @@ DEFAULT_PROFILES=[
  ,{"id":"image-apimart-flare","kind":"image","provider":"apimart","name":"APIMart · GPT Image 2.5 Flare（备选）","base_url":"https://api.apib.ai/v1","model":"gpt-image-2.5-flare","secret_ref":"apimart-image","quality":"medium","proxy_mode":"direct"}
 ]
 DEFAULT_PROFILES.append(copy.deepcopy(NEKO_PROFILE))
+DEFAULT_PROFILES.append(copy.deepcopy(CODEX_PROFILE))
 STEPFUN_ASR_PROFILE={"id":"asr-stepfun","kind":"asr","provider":"stepfun","name":"阶跃 StepAudio 2.5 ASR（默认关闭）","base_url":"https://api.stepfun.com/step_plan/v1","model":"stepaudio-2.5-asr","secret_ref":"stepfun","endpoint":"audio/asr/sse","enabled":False,"proxy_mode":"direct"}
 TTS_DISPLAY_ORDER=("tts-aurastd","tts-stepfun","tts-minimax","tts-doubao")
 
@@ -121,6 +123,9 @@ def size_for(config,ratio,resolution):
         if resolution not in ("1K","2K","4K"):raise ValueError("自定义生图接口仅支持 1K、2K、4K")
         w,h=SIZE_2K[ratio];factor={"1K":.55,"2K":1,"4K":2}[resolution]
         return f"{round(w*factor/16)*16}x{round(h*factor/16)*16}"
+    if provider=="codex-cli":
+        if resolution not in ("1K","2K","4K"):raise ValueError("Codex CLI 生图仅支持 1K、2K、4K")
+        return ratio
     raise ValueError("尚不支持此图片协议")
 
 class ProviderError(ValueError):
@@ -301,6 +306,9 @@ class API:
     def __init__(self,store,config,token,progress=lambda _:None,transport=None,api_key=None):
         self.store=store;self.config=copy.deepcopy(config);self.token=token;self.progress=progress;self.transport=transport
         self.connection_source=""
+        if config.get("provider")=="codex-cli":
+            self.key="codex-cli-local"
+            return
         self.key=api_key or (Secrets.get(config["secret_ref"]) if transport is None else "test-secret")
         if not self.key:raise ValueError(f"请先在设置中保存 {config['name']} 的 API 密钥")
         register_secret(self.key)
@@ -583,6 +591,11 @@ class API:
     async def test_connection(self):
         """Verify authentication/model access without generating paid content."""
         provider=self.config.get("provider")
+        if provider=="codex-cli":
+            self.token.check()
+            ver=await asyncio.to_thread(check_codex_available)
+            return {"model":self.config.get("model",CODEX_MODEL),"model_available":True,"model_count":1,
+                    "physical_source":f"本机 CLI 就绪（{ver}）"}
         if provider not in ("stepfun","ark","apimart","neko","openai","chat-completions"):raise ValueError("当前平台不支持免费连接测试")
         self.token.check();headers={"Authorization":"Bearer "+self.key}
         if provider in ("openai","chat-completions"):
@@ -936,6 +949,12 @@ class API:
                     media=await self.download_image_asset(item["url"])
                 else:raise Uncertain("自定义生图接口返回中没有图片数据；请先核对接口方记录，未自动重提")
                 usage=data.get("usage")
+            elif provider=="codex-cli":
+                if resume:raise ProviderError("Codex CLI 生图是本地异步子进程，不支持远端任务恢复")
+                media=await generate_codex_image(
+                    prompt,negative,ratio,resolution,directory,self.token,self.progress,reference=reference
+                )
+                usage=None
             else:raise ProviderError("图片协议不支持")
             actual=save_image(media,target)
             require_picture(target)
