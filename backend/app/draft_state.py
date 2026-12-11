@@ -16,10 +16,16 @@ def draft_content_hash(project):
         "disclaimer_text", "disclaimer_enabled",
     )
     content = {key: getattr(project, key) for key in keys + _SUBTITLE_FIELDS}
+    if project.timeline_speed != 1:
+        content["timeline_speed"] = project.timeline_speed
     content["subtitle_first_frame"] = False
     shot_keys = ("id", "image", "audio", "duration_us", "motion", "dynamics_override",
                  "fit", "scale", "x", "y", "crop", "subtitles")
-    content["shots"] = [{key: getattr(shot, key) for key in shot_keys} for shot in project.shots]
+    content["shots"] = [
+        {key: getattr(shot, key) for key in shot_keys}
+        | ({"timeline_speed": shot.timeline_speed} if shot.timeline_speed != 1 else {})
+        for shot in project.shots
+    ]
     # Managed imports are immutable, but detect externally replaced/deleted media too.
     paths = [project.bgm] + [path for shot in project.shots for path in (shot.image, shot.audio)]
     files = {}

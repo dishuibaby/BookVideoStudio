@@ -1,3 +1,4 @@
+import { useConfirm } from '../components/ConfirmDialog';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
@@ -36,6 +37,7 @@ export default function SubtitleToolPage({
   onCreateProjectFromSubtitles,
   notify,
 }) {
+  const confirm = useConfirm();
   const fileRef = useRef(null);
   const [file, setFile] = useState(null);
   const [cues, setCues] = useState([]);
@@ -482,8 +484,8 @@ export default function SubtitleToolPage({
                     type="button"
                     className="wb-btn-secondary py-1 px-2.5 text-xs"
                     disabled={isActiveTaskStatus(taskState?.status) || calibrating || matching || !item.cues?.length}
-                    onClick={() => {
-                      if (!cues.length || window.confirm('载入历史字幕将替换当前编辑器内容，是否继续？')) {
+                    onClick={async () => {
+                      if (!cues.length || await confirm('载入历史字幕将替换当前编辑器内容，是否继续？')) {
                         setCues(normalizeSubtitleCues(item.cues || []));
                         setFile(null);
                       }

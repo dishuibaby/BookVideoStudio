@@ -151,6 +151,23 @@ fn main() {
     let app = tauri::Builder::default()
         .manage(BackendProcess(Mutex::new(None)))
         .setup(|app| {
+            if let Some(window) = app.get_webview_window("main") {
+                if let Ok(Some(monitor)) = window.primary_monitor() {
+                    let area = monitor.work_area();
+                    let scale = monitor.scale_factor();
+                    let min_w = area.size.width.min((960.0 * scale).round() as u32);
+                    let min_h = area.size.height.min((620.0 * scale).round() as u32);
+                    let width = area.size.width.min((1890.0 * scale).round() as u32).max(min_w);
+                    let height = area.size.height.min((1392.0 * scale).round() as u32).max(min_h);
+                    window.set_min_size(Some(tauri::PhysicalSize::new(min_w, min_h)))?;
+                    window.set_size(tauri::PhysicalSize::new(width, height))?;
+                    window.set_position(tauri::PhysicalPosition::new(
+                        area.position.x + ((area.size.width.saturating_sub(width)) / 2) as i32,
+                        area.position.y + ((area.size.height.saturating_sub(height)) / 2) as i32,
+                    ))?;
+                }
+                window.show()?;
+            }
             if let Some(child) = spawn_backend_if_needed() {
                 let state = app.state::<BackendProcess>();
                 if let Ok(mut guard) = state.0.lock() {

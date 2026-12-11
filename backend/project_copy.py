@@ -20,6 +20,7 @@ def import_project_copy(store, manifest: Path) -> Project:
     project.title += "（副本）"
     project.exports = []
     project.intake_info = {}
+    project.parent_project_id = ""
     project.revision = 0
     project.reviewed_revision = -1
     project.auto_title = False

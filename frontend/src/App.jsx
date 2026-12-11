@@ -1,3 +1,4 @@
+import { useConfirm } from './components/ConfirmDialog';
 import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
@@ -11,7 +12,6 @@ import {
   Mic,
   Captions,
   RefreshCw,
-  RotateCcw,
   Sparkles,
   History,
   Settings,
@@ -19,6 +19,7 @@ import {
   Plus,
   PanelLeftClose,
   PanelLeftOpen,
+  Power,
   X,
   XCircle,
 } from 'lucide-react';
@@ -43,7 +44,7 @@ const RecordsPage = lazy(() => import('./pages/ExtraPages').then((pages) => ({ d
 const NAV_ITEMS = [
   { id: 'home', label: '首页', icon: Home },
   { id: 'studio', label: '视频制作', icon: Clapperboard },
-  { id: 'copy', label: '图书二创', icon: Sparkles },
+  { id: 'copy', label: '二创', icon: Sparkles },
   { id: 'image', label: '生图', icon: ImageIcon },
   { id: 'audio', label: '配音', icon: Mic },
   { id: 'subtitle', label: '转字幕', icon: Captions },
@@ -66,7 +67,7 @@ function formatQueueTime(iso) {
 }
 
 const queueCategories = {
-  text: ['rewrite', 'copy_preflight', 'split', 'video_titles', 'prompts', 'cover_extract', 'reference_image_analysis', 'whisper_calibrate'],
+  text: ['rewrite', 'copy_preflight', 'book_recreation', 'book_cover_titles', 'split', 'video_titles', 'prompts', 'cover_extract', 'reference_image_analysis', 'whisper_calibrate'],
   image: ['images', 'cover_generate', 'lab_image'],
   audio: ['tts', 'lab_tts'],
   export: ['export'],
@@ -100,7 +101,7 @@ class AppErrorBoundary extends React.Component {
               }}
               className="wb-btn-primary text-xs"
             >
-              重新加载工作台
+              重载
             </button>
           </div>
         </div>
@@ -111,6 +112,7 @@ class AppErrorBoundary extends React.Component {
 }
 
 export default function App() {
+  const confirm = useConfirm();
   const [nav, setNav] = useState('home');
   const [collapsed, setCollapsed] = useState(false);
 
@@ -122,10 +124,14 @@ export default function App() {
   const [projectsChecking, setProjectsChecking] = useState(false);
   const [activeProject, setActiveProject] = useState(null);
   const [studioStartStep, setStudioStartStep] = useState(1);
+  const [alignmentRequest, setAlignmentRequest] = useState(null);
   const [copyLocation, setCopyLocation] = useState({ documentId: '', returnProjectId: '' });
   const [returnedCopy, setReturnedCopy] = useState(null);
   const projectNavigation = useRef(0);
   const [projectDirty, setProjectDirty] = useState(false);
+  const [pageRefreshKey, setPageRefreshKey] = useState(0);
+  const [refreshingPage, setRefreshingPage] = useState(false);
+  const [restartingWorkbench, setRestartingWorkbench] = useState(false);
 
   const [settings, setSettings] = useState(null);
   const [providers, setProviders] = useState([]);
@@ -136,7 +142,6 @@ export default function App() {
   const [queueTasks, setQueueTasks] = useState([]);
   const [projectTitleMap, setProjectTitleMap] = useState({});
   const [projectPlans, setProjectPlans] = useState([]);
-  const [queueView, setQueueView] = useState('projects');
   const [queueCategory, setQueueCategory] = useState('all');
   const [queueOpen, setQueueOpen] = useState(false);
   const [queueLoading, setQueueLoading] = useState(false);
@@ -165,6 +170,28 @@ export default function App() {
   }, []);
 
   const refreshProjects = () => setProjectRefresh((current) => current + 1);
+  const activeIntakes = useRef(new Set());
+  const activeRecreations = useRef(new Set());
+  const completedProjectTasks = useRef(null);
+  const [costRevision, setCostRevision] = useState(0);
+  useEffect(() => {
+    const next = new Set(queueTasks.filter((task) => task.type === 'intake' && isActiveTaskListStatus(task.status))
+      .map((task) => task.id));
+    const recreations = new Set(queueTasks.filter((task) => task.type === 'book_recreation' && isActiveTaskListStatus(task.status))
+      .map((task) => task.id));
+    const recreationChanged = recreations.size !== activeRecreations.current.size
+      || [...recreations].some((id) => !activeRecreations.current.has(id));
+    const completed = new Set(queueTasks.filter((task) => task.project_id && !isActiveTaskListStatus(task.status))
+      .map((task) => `${task.id}:${task.status}`));
+    const costsChanged = completedProjectTasks.current && [...completed].some((id) => !completedProjectTasks.current.has(id));
+    if (costsChanged) setCostRevision((revision) => revision + 1);
+    if (costsChanged || recreationChanged || queueTasks.some((task) => activeIntakes.current.has(task.id) && task.status === 'succeeded')) {
+      setProjectRefresh((current) => current + 1);
+    }
+    activeIntakes.current = next;
+    activeRecreations.current = recreations;
+    completedProjectTasks.current = completed;
+  }, [queueTasks]);
 
   useEffect(() => {
     if (nav !== 'home') return undefined;
@@ -259,13 +286,20 @@ export default function App() {
     loadQueueTasks();
   }, [loadConfig, loadQueueTasks]);
 
-  const { activeQueueTasks, recentDoneQueueTasks } = useMemo(() => {
+  const { activeQueueTasks, recentDoneQueueTasks, activeSingleCount } = useMemo(() => {
     const cutoff = Date.now() - THREE_DAYS_MS;
     const active = [];
     const done = [];
+    let activeSingleCount = 0;
+    const projectJobIds = new Set(projectPlans.flatMap((plan) =>
+      [...Object.values(plan.jobs || {}), ...(plan.history || [])].map((job) => job.id)
+    ));
     for (const t of queueTasks) {
+      if (projectJobIds.has(t.id)) continue;
+      const running = isActiveTaskListStatus(t.status);
+      if (running) activeSingleCount += 1;
       if (queueCategory !== 'all' && !queueCategories[queueCategory].includes(t.type)) continue;
-      if (isActiveTaskListStatus(t.status)) {
+      if (running) {
         active.push(t);
       } else {
         const ts = new Date(t.updated || t.created || 0).getTime();
@@ -274,10 +308,10 @@ export default function App() {
         }
       }
     }
-    return { activeQueueTasks: active, recentDoneQueueTasks: done };
-  }, [queueTasks, queueCategory]);
+    return { activeQueueTasks: active, recentDoneQueueTasks: done, activeSingleCount };
+  }, [queueTasks, queueCategory, projectPlans]);
   const activeProjectPlanCount = projectPlans.filter((plan) => ['queued', 'running'].includes(plan.status)).length;
-  const activeQueueCount = queueView === 'projects' ? activeProjectPlanCount : activeQueueTasks.length;
+  const activeQueueCount = activeProjectPlanCount + activeSingleCount;
   const hasActiveQueueTasks = activeProjectPlanCount > 0 || queueTasks.some((task) => isActiveTaskListStatus(task.status));
   useEffect(() => {
     const interval = hasActiveQueueTasks ? 2000 : 12000;
@@ -308,10 +342,10 @@ export default function App() {
 
   const handleProjectQueueControl = async (plan, action) => {
     const unknown = plan.status === 'review_required' || plan.requires_provider_review;
-    if (action === 'resume' && unknown && !window.confirm('核对服务商结果后再继续。重新生成可能产生费用，确认继续吗？')) return;
-    if (action === 'cancel' && !window.confirm('确认取消这个项目的后续步骤？已生成的素材会保留。')) return;
+    if (action === 'resume' && unknown && !await confirm('核对服务商结果后再继续。重新生成可能产生费用，确认继续吗？')) return;
+    if (action === 'cancel' && !await confirm('确认取消这个项目的后续步骤？已生成的素材会保留。')) return;
     const regenerate = action === 'resume' && plan.status === 'waiting_confirmation'
-      && window.confirm('项目内容可能已变化。是否允许补做已过期的素材？');
+      && await confirm('项目内容可能已变化。是否允许补做已过期的素材？');
     try {
       await api.post(`/api/project-queue/${plan.id}/${action}`, { confirm_unknown: unknown, regenerate_stale: regenerate });
       await loadQueueTasks(false);
@@ -322,7 +356,7 @@ export default function App() {
 
   const retryQueueTask = async (task) => {
     const unknown = task.status === 'review_required';
-    if (unknown && !window.confirm('核对服务商结果后再重试。再次提交可能产生费用，确认重试吗？')) return;
+    if (unknown && !await confirm('核对服务商结果后再重试。再次提交可能产生费用，确认重试吗？')) return;
     try {
       await api.post(`/api/tasks/${task.id}/retry`, { confirm_unknown: unknown });
       await loadQueueTasks(false);
@@ -341,7 +375,61 @@ export default function App() {
     return () => window.removeEventListener('beforeunload', warn);
   }, [projectDirty]);
 
-  const mayLeaveStudio = () => !projectDirty || window.confirm('当前项目还有未保存的内容，仍要离开吗？');
+  const mayLeaveStudio = async () => !projectDirty || await confirm('当前项目还有未保存的内容，仍要离开吗？');
+
+  const handleRefreshCurrentPage = async () => {
+    if (refreshingPage || restartingWorkbench) return;
+    if (!await mayLeaveStudio()) return;
+    setRefreshingPage(true);
+    try {
+      await Promise.allSettled([
+        loadConfig(),
+        loadQueueTasks(false),
+        ...(nav === 'home' ? [Promise.resolve().then(() => refreshProjects())] : []),
+        ...(nav === 'studio' && activeProject?.id
+          ? [api.get(`/api/projects/${activeProject.id}`).then((res) => {
+              if (res?.project) setActiveProject(res.project);
+            })]
+          : []),
+      ]);
+      setPageRefreshKey((k) => k + 1);
+      notify('当前页面已刷新', 'success');
+    } catch (err) {
+      notify(err?.message || '刷新失败', 'error');
+    } finally {
+      setRefreshingPage(false);
+    }
+  };
+
+  const handleRestartWorkbench = async () => {
+    if (restartingWorkbench) return;
+    if (!await mayLeaveStudio()) return;
+    const ok = await confirm('确认重启工作台后端服务并重载界面？如有正在运行的后台任务请先等待完成。');
+    if (!ok) return;
+    setRestartingWorkbench(true);
+    try {
+      await api.post('/api/system/restart');
+      notify('正在重启工作台，请稍候…', 'info');
+      await new Promise((r) => setTimeout(r, 800));
+      for (let i = 0; i < 25; i += 1) {
+        try {
+          const health = await api.get('/api/health');
+          if (health?.ok) {
+            window.location.reload();
+            return;
+          }
+        } catch {
+          // Backend is restarting
+        }
+        await new Promise((r) => setTimeout(r, 600));
+      }
+      notify('后端重启超时，请手动刷新或重新打开工作台', 'error');
+      setRestartingWorkbench(false);
+    } catch (err) {
+      notify(err?.message || '重启工作台失败', 'error');
+      setRestartingWorkbench(false);
+    }
+  };
 
   // Derived model dropdown lists from enabled providers
   const buildModels = useCallback(
@@ -356,7 +444,7 @@ export default function App() {
   const artStyles = useMemo(() => stylesList, [stylesList]);
   const allPromptsAndStyles = useMemo(() => [...prompts, ...stylesList], [prompts, stylesList]);
 
-  const showProject = (project, request, startStep = 1, returnedVersion = null) => {
+  const showProject = (project, request, startStep = 1, returnedVersion = null, alignmentTaskId = '') => {
     if (request !== projectNavigation.current || !project?.id) return;
     setActiveProject((current) => {
       if (current?.id !== project.id) return project;
@@ -364,6 +452,7 @@ export default function App() {
     });
     setStudioStartStep(startStep);
     setReturnedCopy(returnedVersion);
+    setAlignmentRequest(alignmentTaskId ? { taskId: alignmentTaskId } : null);
     setNav('studio');
   };
 
@@ -374,15 +463,15 @@ export default function App() {
     setNav('copy');
   };
 
-  const handleOpenProject = async (projectId, startStep = 1, returnedVersion = null) => {
+  const handleOpenProject = async (projectId, startStep = 1, returnedVersion = null, alignmentTaskId = '') => {
     if (projectId?.startsWith('copy-')) {
-      if (mayLeaveStudio()) openCopyLibrary(projectId);
+      if (await mayLeaveStudio()) openCopyLibrary(projectId);
       return;
     }
     const request = ++projectNavigation.current;
     try {
       const res = await api.get(`/api/projects/${projectId}`);
-      showProject(res?.project || res, request, startStep, returnedVersion);
+      showProject(res?.project || res, request, startStep, returnedVersion, alignmentTaskId);
     } catch (err) {
       if (request === projectNavigation.current) notify(err.message || '打开项目失败', 'error');
     }
@@ -404,7 +493,7 @@ export default function App() {
   }
 
   const handleCreateProject = async () => {
-    if (!mayLeaveStudio()) return;
+    if (!await mayLeaveStudio()) return;
     const request = ++projectNavigation.current;
     try {
       const res = await api.post('/api/projects', {
@@ -420,6 +509,17 @@ export default function App() {
     } catch (err) {
       notify(err.message || '创建项目失败', 'error');
     }
+  };
+
+  const handleBatchIntake = async (links) => {
+    const { rows } = await api.post('/api/projects/batch-intake', { links });
+    const submitted = rows.filter((row) => row.task_id).length;
+    if (rows.some((row) => row.project_id)) {
+      refreshProjects();
+      loadQueueTasks(false);
+    }
+    if (submitted) notify(`已提交 ${submitted} 个项目，抓取进度可在生成队列查看`, 'success');
+    return rows;
   };
 
   const handleImportProjectCopy = async () => {
@@ -532,8 +632,8 @@ export default function App() {
               <button
                 key={item.id}
                 type="button"
-                onClick={() => {
-                  if (item.id === nav || !mayLeaveStudio()) return;
+                onClick={async () => {
+                  if (item.id === nav || !await mayLeaveStudio()) return;
                   projectNavigation.current += 1;
                   setNav(item.id);
                 }}
@@ -562,8 +662,8 @@ export default function App() {
               loadQueueTasks(true);
             }}
             title={
-              activeQueueTasks.length
-                ? `生成队列：${activeQueueTasks.length} 个任务进行中`
+              activeQueueCount
+                ? `生成队列：${activeQueueCount} 项进行中`
                 : `生成队列（近 3 天 ${recentDoneQueueTasks.length} 条）`
             }
             className={`relative flex w-full items-center rounded-xl border transition ${
@@ -571,26 +671,26 @@ export default function App() {
             } ${
               queueOpen
                 ? 'bg-[#EEF2FF] border-[#6366F1] text-[#4338CA] font-semibold'
-                : activeQueueTasks.length
+                : activeQueueCount
                 ? 'bg-teal-50/90 border-teal-200 text-teal-800 font-semibold hover:bg-teal-50'
                 : 'border-transparent text-slate-600 hover:bg-slate-50 hover:text-slate-900 font-medium'
             }`}
           >
             <span className="inline-flex items-center gap-1.5 min-w-0">
-              {activeQueueTasks.length > 0 ? (
+              {activeQueueCount > 0 ? (
                 <Loader2 className="h-4 w-4 shrink-0 animate-spin text-[#0D9488]" />
               ) : (
                 <Layers className="h-4 w-4 shrink-0 text-slate-500" />
               )}
               {!collapsed ? <span className="text-xs truncate">队列</span> : null}
             </span>
-            {activeQueueTasks.length > 0 ? (
+            {activeQueueCount > 0 ? (
               <span
                 className={`inline-flex items-center justify-center rounded-full bg-[#0D9488] text-[10px] font-bold text-white ${
                   collapsed ? 'absolute -right-0.5 -top-0.5 h-4 min-w-[16px] px-1' : 'h-4 min-w-[18px] px-1.5'
                 }`}
               >
-                {activeQueueTasks.length}
+                {activeQueueCount}
               </span>
             ) : !collapsed && recentDoneQueueTasks.length > 0 ? (
               <span className="rounded-full bg-slate-100 px-1.5 py-0.5 text-[10px] font-semibold text-slate-500">
@@ -600,19 +700,31 @@ export default function App() {
           </button>
         </div>
 
-        {/* Bottom Reload & Collapse Controls */}
+        {/* Bottom Refresh, Restart & Collapse Controls */}
         <div className="border-t border-[#E5E9F2] p-2 space-y-1">
           <button
             type="button"
-            onClick={() => {
-              if (!mayLeaveStudio()) return;
-              window.location.reload();
-            }}
-            title="重载界面（获取最新前端与服务状态，无需重启程序）"
-            className="flex w-full items-center justify-center gap-1.5 rounded-lg py-1.5 text-xs text-slate-500 hover:bg-slate-50 hover:text-[#0D9488]"
+            disabled={refreshingPage || restartingWorkbench}
+            onClick={handleRefreshCurrentPage}
+            title="刷新当前页面数据（保留当前所在栏目）"
+            className="flex w-full items-center justify-center gap-1.5 rounded-lg py-1.5 text-xs text-slate-500 hover:bg-slate-50 hover:text-[#0D9488] disabled:opacity-50"
           >
-            <RotateCcw className="h-3.5 w-3.5 shrink-0" />
-            {!collapsed ? <span>重载</span> : null}
+            <RefreshCw className={`h-3.5 w-3.5 shrink-0 ${refreshingPage ? 'animate-spin' : ''}`} />
+            {!collapsed ? <span>刷新</span> : null}
+          </button>
+          <button
+            type="button"
+            disabled={restartingWorkbench}
+            onClick={handleRestartWorkbench}
+            title="重启工作台后端服务并重载界面"
+            className="flex w-full items-center justify-center gap-1.5 rounded-lg py-1.5 text-xs text-slate-500 hover:bg-rose-50 hover:text-rose-600 disabled:opacity-50"
+          >
+            {restartingWorkbench ? (
+              <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" />
+            ) : (
+              <Power className="h-3.5 w-3.5 shrink-0" />
+            )}
+            {!collapsed ? <span>{restartingWorkbench ? '重启中' : '重启'}</span> : null}
           </button>
           <button
             type="button"
@@ -680,24 +792,20 @@ export default function App() {
             </div>
           </div>
 
-          <div className="flex gap-2 border-b border-slate-200 px-3 py-2" aria-label="队列视图">
-            {[['projects', '项目队列'], ['tasks', '单项任务']].map(([value, label]) => (
-              <button type="button" key={value} aria-pressed={queueView === value}
-                className={queueView === value ? 'wb-btn-primary py-1.5 text-xs' : 'wb-btn-secondary py-1.5 text-xs'}
-                onClick={() => setQueueView(value)}>
-                {label}
-              </button>
-            ))}
-          </div>
-          <div className="flex-1 overflow-y-auto p-3 space-y-4">
-            {queueView === 'projects' ? (
-              <ProjectQueueList plans={projectPlans} onControl={handleProjectQueueControl} onOpen={(id) => {
-                if (mayLeaveStudio()) {
+          <div className="min-h-0 flex-1 space-y-4 overflow-y-auto p-3">
+            <section aria-label="项目队列" className="space-y-2">
+              <h2 className="text-sm font-semibold text-slate-800">项目队列</h2>
+              <div className="max-h-[min(46dvh,33.75rem)] overflow-y-auto overscroll-contain" tabIndex={0} aria-label="项目队列列表">
+              <ProjectQueueList plans={projectPlans} onControl={handleProjectQueueControl} onOpen={async (id) => {
+                if (await mayLeaveStudio()) {
                   setQueueOpen(false);
                   handleOpenProject(id);
                 }
               }} />
-            ) : <>
+              </div>
+            </section>
+            <section aria-label="单项任务" className="space-y-3 border-t border-slate-200 pt-3">
+            <h2 className="text-sm font-semibold text-slate-800">单项任务</h2>
             <label className="flex items-center gap-2 text-xs text-slate-700">
               任务类型
               <select className="wb-select text-xs" value={queueCategory} onChange={(event) => setQueueCategory(event.target.value)}>
@@ -725,8 +833,8 @@ export default function App() {
                   return (
                     <div
                       key={t.id}
-                      onClick={() => {
-                        if (t.project_id && mayLeaveStudio()) handleOpenProject(t.project_id);
+                      onClick={async () => {
+                        if (t.project_id && await mayLeaveStudio()) handleOpenProject(t.project_id);
                       }}
                       className={`rounded-xl border p-2.5 text-xs space-y-1.5 transition ${
                         st === 'queued'
@@ -807,6 +915,7 @@ export default function App() {
                     const cancelled = outcome === 'cancelled';
                     const projName = t.project_id ? projectTitleMap[t.project_id] : '';
                     const preview = ok ? t.preview : null;
+                    const hasAlignment = t.alignment_pending === true;
                     const isExpanded = Boolean(expandedQueueIds[t.id]);
                     const toggleExpand = (e) => {
                       e.stopPropagation();
@@ -837,16 +946,16 @@ export default function App() {
                             {t.project_id ? (
                               <button
                                 type="button"
-                                onClick={(e) => {
+                                onClick={async (e) => {
                                   e.stopPropagation();
-                                  if (mayLeaveStudio()) {
+                                  if (await mayLeaveStudio()) {
                                     setQueueOpen(false);
-                                    handleOpenProject(t.project_id);
+                                    handleOpenProject(t.project_id, hasAlignment ? 3 : 1, null, hasAlignment ? t.id : '');
                                   }
                                 }}
                                 className="rounded bg-[#EEF2FF] px-1.5 py-0.5 text-[10px] font-semibold text-[#4338CA] hover:bg-[#E0E7FF]"
                               >
-                                打开项目
+                                {hasAlignment ? '查看对齐方案' : '打开项目'}
                               </button>
                             ) : null}
                           </div>
@@ -887,7 +996,7 @@ export default function App() {
                               onClick={toggleExpand}
                               className="text-[11px] font-medium text-[#4338CA] hover:underline"
                             >
-                              {isExpanded ? '收起图片' : '点击图片展开大图'}
+                              {isExpanded ? '收起图片' : '查看大图'}
                             </button>
                           </div>
                         ) : preview?.kind === 'text' ? (
@@ -906,7 +1015,7 @@ export default function App() {
                               onClick={toggleExpand}
                               className="text-[11px] font-medium text-[#4338CA] hover:underline"
                             >
-                              {isExpanded ? '收起文字' : '展开全部文字'}
+                              {isExpanded ? '收起文字' : '展开'}
                             </button>
                           </div>
                         ) : t.message || t.error ? (
@@ -920,17 +1029,32 @@ export default function App() {
                 </div>
               )}
             </div>
-            </>}
+            </section>
           </div>
           </aside>
         </>
       ) : null}
 
       {/* Main Content Area */}
-      <main className="flex-1 overflow-y-auto p-4 md:p-5">
+      <main className="min-w-0 w-full flex-1 overflow-y-auto p-4 md:p-5">
+        {!['home', 'studio', 'copy'].includes(nav) && (
+          <div className="mb-2 flex justify-end">
+            <button
+              type="button"
+              disabled={refreshingPage || restartingWorkbench}
+              onClick={handleRefreshCurrentPage}
+              title="刷新当前页面数据"
+              className="inline-flex items-center justify-center rounded-lg border border-[#E2E8F0] bg-white p-1.5 text-slate-600 shadow-[0_1px_1px_rgba(15,23,42,0.03)] transition hover:border-[#0D9488]/40 hover:text-[#0D9488] disabled:opacity-50"
+              aria-label="刷新当前页面"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${refreshingPage ? 'animate-spin' : ''}`} />
+            </button>
+          </div>
+        )}
         <Suspense fallback={<p className="py-12 text-center text-sm text-slate-500" role="status">正在加载页面…</p>}>
         {nav === 'home' ? (
           <HomePage
+            key={`home:${pageRefreshKey}`}
             projects={projectPage.projects}
             pagination={projectPage}
             pageSize={projectQuery.pageSize}
@@ -943,6 +1067,7 @@ export default function App() {
             onPageChange={(page) => setProjectQuery((current) => ({ ...current, page }))}
             onPageSizeChange={(pageSize) => setProjectQuery((current) => ({ ...current, pageSize, page: 1 }))}
             onCreateProject={handleCreateProject}
+            onBatchIntake={handleBatchIntake}
             onImportProjectCopy={handleImportProjectCopy}
             onOpenProject={handleOpenProject}
             onDeleteProject={handleDeleteProject}
@@ -951,20 +1076,20 @@ export default function App() {
 
         {nav === 'studio' ? (
           <StudioPage
-            key={(activeProject?.id || 'empty') + ':' + studioStartStep}
+            key={(activeProject?.id || 'empty') + ':' + studioStartStep + ':' + pageRefreshKey}
             project={activeProject}
             initialStep={studioStartStep}
+            alignmentRequest={alignmentRequest}
             returnedCopy={returnedCopy}
             onDismissReturnedCopy={dismissReturnedCopy}
             onSendCopy={(documentId, updated) => {
               if (updated) setActiveProject(updated);
               openCopyLibrary(documentId, activeProject?.id);
             }}
-            onOpenCopyLibrary={(documentId) => {
-              if (mayLeaveStudio()) openCopyLibrary(documentId, activeProject?.id);
+            onOpenCopyLibrary={async (documentId) => {
+              if (await mayLeaveStudio()) openCopyLibrary(documentId, activeProject?.id);
             }}
             onProjectQueued={() => {
-              setQueueView('projects');
               setQueueOpen(true);
               loadQueueTasks(true);
             }}
@@ -973,32 +1098,47 @@ export default function App() {
               setActiveProject((current) => isCurrentProjectSnapshot(updated, current) ? updated : current);
             }}
             settings={settings}
+            costRevision={costRevision}
+            onOpenModelSettings={() => setNav('settings')}
+            onOpenRelatedProject={handleOpenProject}
             commentTemplates={commentTemplates}
             artStyles={artStyles}
             rewriteTemplates={prompts.filter((prompt) => prompt.studio_rewrite_template)}
             llmModels={llmModels}
             imageModels={imageModels}
             audioModels={audioModels}
-            visionModels={visionModels}
             onReloadConfig={loadConfig}
+            onRefreshPage={handleRefreshCurrentPage}
+            refreshingPage={refreshingPage}
             notify={notify}
           />
         ) : null}
 
         {nav === 'copy' ? (
-          <CopyLibraryPage location={copyLocation} canLeave={mayLeaveStudio} onDirtyChange={setProjectDirty}
-            onOpenProject={(projectId, returnedVersion) => handleOpenProject(projectId, 2, returnedVersion)} notify={notify}
+          <CopyLibraryPage key={`copy:${pageRefreshKey}`} location={copyLocation} canLeave={mayLeaveStudio} onDirtyChange={setProjectDirty}
+            costRevision={costRevision}
+            onOpenProject={(projectId, returnedVersion) => handleOpenProject(projectId, 2, returnedVersion)}
+            onProjectSynced={(updatedProj) => {
+              if (!updatedProj?.id) return;
+              setActiveProject((current) => (current?.id === updatedProj.id ? updatedProj : current));
+            }}
+            onRefreshPage={handleRefreshCurrentPage}
+            refreshingPage={refreshingPage}
+            notify={notify}
+            queueTasks={queueTasks} onTaskSubmitted={() => loadQueueTasks(false)}
+            onShowQueue={() => { setQueueOpen(true); loadQueueTasks(false); }}
             settings={settings} llmModels={llmModels} />
         ) : null}
 
         {nav === 'image' ? (
-          <ImageLabPage imageModels={imageModels} artStyles={artStyles} notify={notify} />
+          <ImageLabPage key={`image:${pageRefreshKey}`} imageModels={imageModels} artStyles={artStyles} notify={notify} />
         ) : null}
 
-        {nav === 'audio' ? <AudioLabPage audioModels={audioModels} voiceOptions={settings?.voice_options || []} notify={notify} /> : null}
+        {nav === 'audio' ? <AudioLabPage key={`audio:${pageRefreshKey}`} audioModels={audioModels} voiceOptions={settings?.voice_options || []} notify={notify} /> : null}
 
         {nav === 'subtitle' ? (
           <SubtitleToolPage
+            key={`subtitle:${pageRefreshKey}`}
             activeProject={activeProject}
             llmModels={llmModels}
             onMatchProject={handleMatchSubtitlesToProject}
@@ -1035,16 +1175,18 @@ export default function App() {
           </section>
         ) : null}
         {nav === 'prompts' && !configErrors.prompts ? (
-          <PromptsPage visionModels={visionModels} prompts={allPromptsAndStyles} onReload={loadConfig} notify={notify} />
+          <PromptsPage key={`prompts:${pageRefreshKey}`} visionModels={visionModels} prompts={allPromptsAndStyles} onReload={loadConfig} notify={notify} />
         ) : null}
 
-        {nav === 'records' ? <RecordsPage notify={notify} onOpenProject={handleOpenProject} /> : null}
+        {nav === 'records' ? <RecordsPage key={`records:${pageRefreshKey}`} notify={notify} onOpenProject={handleOpenProject} /> : null}
 
         {nav === 'settings' && !configErrors.settings ? (
           <SettingsPage
+            key={`settings:${pageRefreshKey}`}
             settings={settings}
             providers={providers}
             commentTemplates={commentTemplates}
+            artStyles={artStyles}
             onReloadAll={loadConfig}
             notify={notify}
           />

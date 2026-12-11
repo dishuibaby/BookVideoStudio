@@ -164,17 +164,8 @@ async def extract_video_via_hhm(store, share_url: str, token, progress, project_
     asr_url = audio_url or video_url
     author = result.get("author") or {}
     raw_text = str(result.get("text") or "").strip()
-    raw_tags = result.get("tags") or []
-    tags = []
-    if isinstance(raw_tags, list):
-        for t in raw_tags:
-            val = str(t.get("name") or t.get("title") or t) if isinstance(t, dict) else str(t)
-            val = val.strip().lstrip("#")
-            if val and val not in tags:
-                tags.append(val)
-    for m in re.findall(r"#([^\s#，。,；;！？!?\n]{1,30})", raw_text):
-        if m not in tags:
-            tags.append(m)
+    reference = video_reference(result)
+    tags = reference["tags"]
     stats = result.get("stats") if isinstance(result.get("stats"), dict) else {}
     duration = video.get("duration") or result.get("duration") or variant.get("duration") or 0
     auto_cat_key, auto_cat_name = classify_video_category(
@@ -185,6 +176,7 @@ async def extract_video_via_hhm(store, share_url: str, token, progress, project_
         "id": str(result.get("id") or "").strip(),
         "title": str(result.get("title") or raw_text[:40] or "").strip(),
         "text": raw_text,
+        "description": reference["description"],
         "tags": tags,
         "author": str(author.get("display_name") or author.get("username") or "").strip(),
         "site": str(result.get("site") or "").strip(),
@@ -220,6 +212,21 @@ _CATEGORY_RULES = (
 )
 
 
+def video_reference(info: dict) -> dict:
+    """Return public source metadata without media URLs, headers, or transcript data."""
+    title = str(info.get("title") or "").strip()
+    description = next((str(info.get(key) or "").strip() for key in ("description", "text", "title")
+                        if str(info.get(key) or "").strip()), "")
+    manual = info.get("tags")
+    tags = []
+    for item in manual if isinstance(manual, list) else []:
+        value = item.get("name") or item.get("title") if isinstance(item, dict) else item
+        if isinstance(value, str) and value.strip().strip("#"):
+            tags.append(value.strip().strip("#"))
+    tags.extend(re.findall(r"(?:#|＃)([^\s#＃，。,；;！？!?]{1,30})", "\n".join((title, description))))
+    return {"title": title, "description": description, "tags": list(dict.fromkeys(tags))}
+
+
 def classify_video_category(title: str = "", text: str = "", tags: list[str] | None = None) -> tuple[str, str]:
     blob = " ".join([str(title or ""), str(text or ""), " ".join(tags or [])]).lower()
     best_key, best_name, best_hits = "general", "通用口播", 0
@@ -253,7 +260,7 @@ def update_saved_video_info(project_dir: Path | None, updates: dict):
     atomic_json(info_file, current)
 
 
-async def transcribe_via_doubao_asr(store, media_url: str, token, progress, project_dir: Path | None = None):
+async def transcribe_via_doubao_asr(store, media_url: str, token, progress, project_dir: Path | None = None, *, project_id=""):
     cfg = get_intake_config(store)
     if not cfg["doubao_key"]:
         raise ValueError("请先配置豆包语音识别 API Key（点击「采集/识别密钥」或在系统设置中填写）")
@@ -264,6 +271,7 @@ async def transcribe_via_doubao_asr(store, media_url: str, token, progress, proj
 
     state_file = (project_dir / "source" / "doubao_asr_state.json") if project_dir else None
     request_id = ""
+    attempt_id = ""
     resource = cfg["doubao_resource"]
     if state_file and state_file.is_file():
         try:
@@ -274,6 +282,7 @@ async def transcribe_via_doubao_asr(store, media_url: str, token, progress, proj
                     return saved
                 request_id = str(saved["request_id"])
                 resource = str(saved.get("resource") or resource)
+                attempt_id = str(saved.get("attempt_id") or "")
         except Exception:
             request_id = ""
 
@@ -300,14 +309,32 @@ async def transcribe_via_doubao_asr(store, media_url: str, token, progress, proj
                 "Content-Type": "application/json",
             }
             progress("正在提交豆包 V3 语音识别任务…")
-            resp = await client.post(cfg["doubao_submit"], json=payload, headers=submit_headers)
+            if project_id:
+                attempt_id = store.attempt("asr", project_id + "/intake-asr",
+                                           {"model": resource, "request_id": request_id}, "doubao-asr")
+            try:
+                resp = await client.post(cfg["doubao_submit"], json=payload, headers=submit_headers)
+            except (httpx.TimeoutException, httpx.NetworkError, asyncio.CancelledError):
+                if attempt_id:
+                    store.update_attempt(attempt_id, "uncertain", remote_id=request_id)
+                    if state_file:
+                        state_file.parent.mkdir(parents=True, exist_ok=True)
+                        atomic_json(state_file, {"media_url": url, "request_id": request_id,
+                                                 "resource": resource, "attempt_id": attempt_id})
+                raise
             status = str(resp.headers.get("x-api-status-code", ""))
             log_id = str(resp.headers.get("x-tt-logid", ""))
             if resp.status_code >= 400 or (status and status != "20000000"):
+                if attempt_id:
+                    store.update_attempt(attempt_id, "uncertain" if resp.status_code >= 500 else "failed",
+                                         remote_id=request_id)
                 raise ValueError(f"豆包语音识别提交失败（HTTP {resp.status_code} / 状态 {status} / logid {log_id}）：{resp.text[:240]}")
+            if attempt_id:
+                store.update_attempt(attempt_id, "waiting_remote", remote_id=request_id)
             if state_file:
                 state_file.parent.mkdir(parents=True, exist_ok=True)
-                atomic_json(state_file, {"media_url": url, "request_id": request_id, "resource": resource, "log_id": log_id})
+                atomic_json(state_file, {"media_url": url, "request_id": request_id, "resource": resource,
+                                         "log_id": log_id, "attempt_id": attempt_id})
 
         query_headers = {
             "X-Api-Key": cfg["doubao_key"],
@@ -326,11 +353,18 @@ async def transcribe_via_doubao_asr(store, media_url: str, token, progress, proj
             if code in ("20000001", "20000002"):
                 continue
             if code and code != "20000000":
+                if attempt_id and qresp.status_code < 500:
+                    store.update_attempt(attempt_id, "failed", remote_id=request_id)
                 raise ValueError(f"豆包语音识别失败（状态码 {code} / logid {log_id}）：{qresp.text[:240]}")
             data = qresp.json()
             body = data.get("body", data) if isinstance(data, dict) else {}
             recognized = body.get("result", {}) if isinstance(body, dict) else {}
             text = str(recognized.get("text") or "").strip()
+            if attempt_id and (code == "20000000" or text):
+                audio_info = body.get("audio_info") if isinstance(body, dict) else None
+                duration = audio_info.get("duration") if isinstance(audio_info, dict) else None
+                usage = {"duration_us": duration * 1000} if type(duration) is int and duration >= 0 else {}
+                store.update_attempt(attempt_id, "succeeded", remote_id=request_id, billing_usage=usage)
             if text:
                 out = {
                     "media_url": url,
@@ -339,6 +373,7 @@ async def transcribe_via_doubao_asr(store, media_url: str, token, progress, proj
                     "log_id": log_id,
                     "text": text,
                     "utterances": recognized.get("utterances") or [],
+                    "attempt_id": attempt_id,
                 }
                 if state_file:
                     atomic_json(state_file, out)

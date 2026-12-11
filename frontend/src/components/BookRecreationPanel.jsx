@@ -1,6 +1,9 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { useConfirm } from './ConfirmDialog';
+import React, { useEffect, useImperativeHandle, useMemo, useRef, useState } from 'react';
 import { api, pollTask } from '../api';
+import { linkReviewParagraphs, revealReviewItem, reviewSentenceParts } from '../reviewParagraphLinks';
 import { copyWorkbenchText } from './UiKit';
+import { RecreationCosts } from './CostSummary';
 
 const BRIEF_EXTRA_FIELDS = [
   ['author', '作者', 80],
@@ -59,19 +62,19 @@ const TOLERANCE_OPTIONS = [
   ['+2分钟', '可略长 (+2分)'],
 ];
 
-function parseTargetDuration(raw) {
-  const txt = String(raw || '').trim();
-  if (!txt) return { base: '', tol: '±30秒' };
-  const parts = txt.split(/\s+/);
-  const base = DURATION_OPTIONS.some(([v]) => v === parts[0]) ? parts[0] : (txt.includes('分') ? parts[0] : '');
-  const tol = TOLERANCE_OPTIONS.some(([v]) => v === parts[1]) ? parts[1] : '±30秒';
-  return { base, tol };
-}
-
-function formatTargetDuration(base, tol) {
-  if (!base) return '';
-  return tol ? `${base} ${tol}` : base;
-}
+const MERGED_DURATION_OPTIONS = [
+  ['', '不限时长'],
+  ['2分钟 ±30秒', '2分钟 (±30秒)'],
+  ['3分钟 ±30秒', '3分钟 (±30秒)'],
+  ['4分钟 ±30秒', '4分钟 (±30秒)'],
+  ['5分钟 ±30秒', '5分钟 (±30秒)'],
+  ['6分钟 ±30秒', '6分钟 (±30秒)'],
+  ['7分钟 ±30秒', '7分钟 (±30秒)'],
+  ['8分钟 ±30秒', '8分钟 (±30秒)'],
+  ['9分钟 ±30秒', '9分钟 (±30秒)'],
+  ['10分钟 ±30秒', '10分钟 (±30秒)'],
+  ['10分钟 ±1分钟', '10分钟 (±1分钟)'],
+];
 
 const TRACK_OPTIONS = [
   { value: 'auto', label: '自动识别' },
@@ -154,6 +157,113 @@ function computeMechanicalMetrics(text, longParagraphs = []) {
   };
 }
 
+function SavedRecreationDetails({ version, expanded }) {
+  const report = version.recreation_report;
+  const original = report?.reference_text || version.original_text;
+  const source = report?.source_review;
+  const outline = report?.outline;
+  const draft = report?.draft;
+  const books = [source?.detected_profile, report?.analysis?.detected_profile, outline?.detected_profile]
+    .flatMap((profile) => [profile, ...(profile?.related_books || [])])
+    .filter((book) => book?.book_name);
+  const bookDetails = [...new Set(books.map((book) => [
+    book.book_name, book.author, book.selling_points,
+  ].filter(Boolean).join(' · ')))];
+  const reviewText = (review) => [
+    review?.summary,
+    ...(review?.findings || []).map(({ quote, risk, action }) => [quote, risk, action].filter(Boolean).join(' · ')),
+    ...(review?.questions || []),
+  ].filter(Boolean);
+  const sections = [
+    ['参考原稿', original],
+    ['原稿检查', [
+      ...reviewText(source), ...(source?.facts || []), ...(source?.mechanisms || []), ...(source?.conflicts || []),
+      ...(source?.corrections || []).map(({ wrong, fixed }) => [wrong, fixed].filter(Boolean).join(' → ')),
+    ]],
+    ['结构分析', report?.analysis && <AnalysisCardGrid analysis={report.analysis} />],
+    ['改写提纲', [outline?.angle, ...(outline?.beats || []), outline?.closing].filter(Boolean)],
+    ['开头与配套标题', [...(draft?.hooks || []), ...(draft?.titles || []), ...(draft?.cover_subtitles || [])]],
+    ['书籍、作者与卖点', [
+      [version.book_name, version.book_author].filter(Boolean).join(' · '), ...bookDetails,
+    ].filter(Boolean)],
+    ['简介与话题', [version.video_description || draft?.video_description, ...(version.video_tags?.length
+      ? version.video_tags : draft?.video_tags || [])].filter(Boolean)],
+    ['成稿复查', reviewText(report?.draft_review)],
+  ];
+  return (
+    <div key={expanded} className="space-y-2 text-xs">
+      {!report && <p className="text-slate-600">这版保留了稿件资料，暂无可恢复的二创步骤记录。</p>}
+      {sections.map(([label, content]) => content && content.length !== 0 && (
+        <details key={label} open={expanded || label === '成稿复查'} className="rounded-lg border border-slate-200 bg-white p-3">
+          <summary className="cursor-pointer font-semibold text-slate-800">{label}</summary>
+          <div className="mt-2 max-h-60 overflow-y-auto whitespace-pre-wrap leading-relaxed">
+            {Array.isArray(content) ? <FactList items={content} /> : content}
+          </div>
+        </details>
+      ))}
+    </div>
+  );
+}
+
+function SavedRecreationWorkspace({ version, expertMode, largeText, onToggleLarge, onUse, saving }) {
+  const [step, setStep] = useState('source');
+  const report = version.recreation_report || {};
+  const steps = expertMode
+    ? [['source', '检查原稿'], ['analysis', '拆解原稿'], ['outline', '设计提纲'], ['draft', '生成候选'], ['review', '复查成稿'], ['final', '改编文案']]
+    : [['source', '检查原稿'], ['outline', '拆解提纲'], ['draft', '改写正文'], ['review', '复查优化']];
+  const active = steps.some(([id]) => id === step) ? step : 'draft';
+  const original = report.reference_text || version.original_text || '';
+  const coverTitles = [version.cover_main_title, version.cover_sub_title].filter(Boolean);
+  const outline = [report.outline?.angle, ...(report.outline?.beats || []), report.outline?.closing].filter(Boolean);
+  const heading = steps.find(([id]) => id === active)?.[1];
+  let result;
+  if (active === 'source' && report.source_review) result = <ReviewDetails review={report.source_review} />;
+  if (active === 'analysis' && report.analysis) result = <AnalysisCardGrid analysis={report.analysis} />;
+  if (active === 'outline' && outline.length) result = <FactList items={outline} />;
+  if (active === 'review' && report.draft_review) result = <ReviewDetails review={report.draft_review} />;
+  if (active === 'draft' || active === 'final') {
+    result = <ShotTextBox text={version.working_text} largeText={largeText} onToggleLarge={onToggleLarge} />;
+  }
+  return (
+    <div aria-label="已保存版本的二创流程" className="space-y-4">
+      <div className={`grid grid-cols-2 gap-1.5 ${expertMode ? 'md:grid-cols-6' : 'md:grid-cols-4'}`} aria-label="版本步骤">
+        {steps.map(([id, label], index) => (
+          <button type="button" key={id} aria-pressed={id === active} onClick={() => setStep(id)}
+            className={`min-h-9 rounded-lg border px-2 py-1.5 text-xs font-semibold focus-visible:outline focus-visible:outline-2 focus-visible:outline-teal-700 ${id === active
+              ? 'border-teal-700 bg-teal-700 text-white' : 'border-slate-200 bg-slate-50 text-slate-700 hover:bg-teal-50'}`}>
+            {index + 1}. {label}
+          </button>
+        ))}
+      </div>
+      <div className="grid items-start gap-4 xl:grid-cols-2">
+        <section className="min-w-0 space-y-3 rounded-xl border border-slate-200 p-3">
+          <h3 className="text-sm font-bold text-slate-900">参考原稿</h3>
+          <div tabIndex={0} aria-label="所选版本参考原稿" className="max-h-[48vh] min-h-36 overflow-y-auto whitespace-pre-wrap rounded-lg border border-slate-200 p-3 leading-relaxed">
+            {original || '这版没有保存参考原稿。'}
+          </div>
+          {coverTitles.length > 0 && <p className="text-xs leading-relaxed text-slate-700">封面标题 · {coverTitles.join(' / ')}</p>}
+          <button type="button" className="wb-btn-primary" disabled={saving} onClick={onUse}>
+            查看并使用
+          </button>
+        </section>
+        <section className="min-w-0 space-y-3 rounded-xl border border-slate-200 bg-slate-50 p-3" aria-label="所选版本结果">
+          <h3 className="text-sm font-bold text-slate-900">{active === 'source' ? '原稿检查结果' : heading}</h3>
+          {result ? <div className="max-h-[62vh] overflow-y-auto">{result}</div> : (
+            <div className="space-y-3">
+              <p className="text-sm text-slate-600">这版没有保存这一步的结果，仍可查看已存正文。</p>
+              <button type="button" className="wb-btn-secondary text-xs" onClick={() => setStep('draft')}>查看正文</button>
+            </div>
+          )}
+        </section>
+      </div>
+      <details className="rounded-xl border border-slate-200 px-3 py-2">
+        <summary className="cursor-pointer text-xs font-semibold text-slate-800">更多版本资料</summary>
+        <div className="mt-2"><SavedRecreationDetails version={version} expanded={false} /></div>
+      </details>
+    </div>
+  );
+}
+
 function mapSimpleStepIndex(phase, percent) {
   if (phase === 'source_review') return 0;
   if (phase === 'analyze' || phase === 'outline') return 1;
@@ -169,28 +279,20 @@ function mapSimpleStepIndex(phase, percent) {
 const BUILTIN_HOMOPHONES = {
   土坯: '土披',
   含辛茹苦: '含辛如苦',
-  揣着: '踹着',
-  踮着: '电着',
-  攥着: '钻着',
   屏住: '丙住',
-  咽回: '燕回',
-  咽下: '燕下',
-  模样: '模养',
   攒钱: '咱钱',
   供养: '共养',
-  着落: '招落',
   血泊: '血坡',
-  倔强: '绝将',
   单薄: '单博',
-  勉强: '勉抢',
-  作坊: '左坊',
   露脸: '路脸',
   落枕: '烙枕',
   折腾: '遮腾',
 };
 
-function toTtsHomophoneText(text) {
-  let out = String(text || '');
+const TWO_BEFORE_MEASURE_RE = /(?<![0-9第.])2(?=(?:个|张|只|条|本|位|次|遍|趟|声|句|段|步|家|户|口|间|套|件|双|对|副|把|根|颗|粒|块|片|页|篇|章|节|分钟|小时|天|周|年|岁|元|角|分|斤|克|米|里|公里|吨|辆|架|艘|座|栋|层|箱|袋|瓶|碗|杯|盘|桌|床|扇|盏|台|部|支|枝|朵|棵|株|头|匹|群|批|排|行|列|组|份|封|通|场|回|顿|阵|番|轮|项|笔|款|种|类|样))/g;
+
+export function toTtsHomophoneText(text) {
+  let out = String(text || '').replace(TWO_BEFORE_MEASURE_RE, '两');
   Object.keys(BUILTIN_HOMOPHONES)
     .sort((a, b) => b.length - a.length)
     .forEach((k) => {
@@ -302,9 +404,17 @@ function ReviewDetails({
   onToggleAck,
   onAckAll,
   onQueueAll,
+  filterMode = 'all',
+  navigation,
 }) {
   const [customReplies, setCustomReplies] = useState({});
   const itemRefs = useRef({});
+  const scrollRequest = navigation?.scrollRequest;
+  useEffect(() => {
+    if (!scrollRequest) return;
+    const target = itemRefs.current[scrollRequest.findingIds[0]];
+    revealReviewItem(target?.closest('[data-review-scroll]'), target);
+  }, [scrollRequest, filterMode]);
   if (!review) return null;
   const queuedIds = new Set(pendingFixes.map((item) => item.id));
 
@@ -322,11 +432,12 @@ function ReviewDetails({
     }
   };
 
-  const submitCustomFix = (id, label, contextText) => {
+  const submitCustomFix = (id, label, contextText, quote = '') => {
     const reply = String(customReplies[id] || '').trim();
     if (!reply || !onToggleQueueFix) return;
     onToggleQueueFix({
       id,
+      quote,
       label,
       instruction: `针对「${contextText.slice(0, 60)}」，按用户确认结果处理：${reply}`,
       forceSet: true,
@@ -343,18 +454,27 @@ function ReviewDetails({
           <span className="align-middle font-medium">{review.summary}</span>
         </div>
       )}
-      {Boolean(review.findings?.length) && (
+      {filterMode !== 'questions' && Boolean(review.findings?.length) && (
         <ul className="space-y-2.5">
           {review.findings.map(({ quote, risk, action }, index) => {
             const fid = `f-${index}`;
             const isAcked = Boolean(acked[fid]);
             const isQueued = queuedIds.has(fid);
             const instruction = action || risk;
+            const canLocate = navigation?.links.byFinding.has(fid);
+            const selected = navigation?.findingIds?.includes(fid);
+            const locate = () => navigation?.onSelectFinding(fid);
             return (
               <li
                 key={index}
                 ref={(el) => { itemRefs.current[fid] = el; }}
+                onClick={canLocate ? (event) => {
+                  if (!event.target.closest('button, input, textarea, select, label, a')) locate();
+                } : undefined}
+                data-linked-highlight={selected ? 'true' : undefined}
                 className={`rounded-xl border p-3 leading-relaxed space-y-2 transition ${
+                  selected ? 'ring-2 ring-indigo-500' : ''
+                } ${
                   isAcked
                     ? 'border-slate-200 bg-slate-50/70 opacity-60'
                     : isQueued
@@ -367,7 +487,12 @@ function ReviewDetails({
                     <span className="mt-0.5 shrink-0 rounded bg-amber-500 px-1.5 py-0.5 text-[10px] font-bold text-white">
                       原文
                     </span>
-                    <span className="font-semibold text-amber-950">「{quote}」</span>
+                    {canLocate ? (
+                      <button type="button" aria-pressed={Boolean(selected)} onClick={locate}
+                        title="定位正文段落" className="text-left font-semibold text-amber-950 hover:underline">
+                        「{quote}」
+                      </button>
+                    ) : <span className="font-semibold text-amber-950">「{quote}」</span>}
                   </div>
                 )}
                 <div className="flex items-start gap-2 rounded-lg border border-rose-200/70 bg-rose-50/75 px-2.5 py-1.5">
@@ -392,7 +517,7 @@ function ReviewDetails({
                       <button
                         type="button"
                         onClick={() => {
-                          onToggleQueueFix({ id: fid, label: quote || risk.slice(0, 16), instruction });
+                          onToggleQueueFix({ id: fid, quote, label: quote || risk.slice(0, 16), instruction });
                           if (!isQueued) scrollToNextPending(fid);
                         }}
                         className={`rounded-md border px-2.5 py-1 text-[11px] font-semibold transition ${
@@ -432,7 +557,7 @@ function ReviewDetails({
                         <button
                           type="button"
                           disabled={!String(customReplies[fid] || '').trim()}
-                          onClick={() => submitCustomFix(fid, quote || risk.slice(0, 14), quote || risk)}
+                          onClick={() => submitCustomFix(fid, quote || risk.slice(0, 14), quote || risk, quote)}
                           className="shrink-0 rounded-md border border-indigo-300 bg-indigo-50 px-2 py-1 text-[11px] font-semibold text-indigo-800 hover:bg-indigo-100 disabled:opacity-40"
                         >
                           按输入加入待修改
@@ -446,7 +571,7 @@ function ReviewDetails({
           })}
         </ul>
       )}
-      {Boolean(review.questions?.length) && (
+      {filterMode !== 'findings' && Boolean(review.questions?.length) && (
         <div className="space-y-2 pt-1">
           {(onAckAll || onQueueAll) && (
             <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-200 bg-amber-50/90 px-2.5 py-1.5">
@@ -568,8 +693,16 @@ function ReviewDetails({
   );
 }
 
-function ShotTextBox({ text, largeText, onToggleLarge, extraRight, fillHeight = false }) {
+function ShotTextBox({ text, largeText, onToggleLarge, extraRight, fillHeight = false, navigation }) {
   const shots = useMemo(() => splitShots(text), [text]);
+  const scrollRef = useRef(null);
+  const scrollRequest = navigation?.scrollRequest;
+  useEffect(() => {
+    if (!scrollRequest) return;
+    const container = scrollRef.current;
+    const item = container?.querySelector(`[data-preview-paragraph="${scrollRequest.paragraphIndices[0]}"]`);
+    revealReviewItem(container, item?.querySelector('mark') || item);
+  }, [scrollRequest]);
   return (
     <div className={`rounded-xl border border-slate-200 bg-white ${fillHeight ? 'flex-1 min-h-0 flex flex-col' : ''}`}>
       <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-slate-200 bg-slate-50 px-3 py-2">
@@ -591,25 +724,48 @@ function ShotTextBox({ text, largeText, onToggleLarge, extraRight, fillHeight = 
         </div>
       </div>
       <div
+        ref={scrollRef}
         tabIndex={0}
         aria-label="改编文案全文"
-        className={`${fillHeight ? 'flex-1 min-h-0' : 'h-[52vh] max-h-[540px] min-h-[280px]'} overflow-y-auto p-4 space-y-3 ${
+        className={`${fillHeight ? 'flex-1 min-h-0' : 'h-[35vh] max-h-[360px] min-h-[190px]'} overflow-y-auto p-4 space-y-3 ${
           largeText ? 'text-xl leading-loose' : 'text-base leading-relaxed'
         }`}
       >
-        {shots.length ? shots.map((line, index) => (
+        {shots.length ? shots.map((line, index) => {
+          const selected = navigation?.paragraphIndices?.includes(index);
+          const parts = reviewSentenceParts(line, navigation?.quoteRanges?.get(index));
+          return (
           <div
             key={index}
-            className={`rounded-xl border border-slate-200/80 p-3.5 ${
-              index % 2 === 0 ? 'bg-white' : 'bg-slate-50/90'
-            }`}
+            data-preview-paragraph={index}
+            aria-pressed={navigation ? Boolean(selected) : undefined}
+            role={navigation ? 'button' : undefined}
+            tabIndex={navigation ? 0 : undefined}
+            onClick={navigation ? () => {
+              if (window.getSelection()?.isCollapsed !== false) navigation.onSelectParagraph(index);
+            } : undefined}
+            onKeyDown={navigation ? (event) => {
+              if (event.key === 'Enter' || event.key === ' ') {
+                event.preventDefault();
+                navigation.onSelectParagraph(index);
+              }
+            } : undefined}
+            className={`rounded-xl border p-3.5 ${
+              selected ? 'border-indigo-400 bg-indigo-50 ring-1 ring-indigo-400'
+                : index % 2 === 0 ? 'border-slate-200/80 bg-white' : 'border-slate-200/80 bg-slate-50/90'
+            } ${navigation ? 'cursor-pointer hover:border-indigo-300 focus-visible:outline focus-visible:outline-indigo-500' : ''}`}
           >
             <span className="mr-2.5 inline-flex items-center rounded-md bg-teal-600/12 px-2 py-0.5 text-xs font-bold text-teal-800 tabular-nums">
               第 {String(index + 1).padStart(2, '0')} 段
             </span>
-            <span className="whitespace-pre-wrap break-words text-slate-900">{line}</span>
+            <span className="whitespace-pre-wrap break-words text-slate-900">{parts
+              ? parts.map(({ text, highlighted }, partIndex) => highlighted
+                ? <mark key={partIndex} className="rounded-sm bg-amber-200 font-medium text-slate-950">{text}</mark>
+                : text)
+              : line}</span>
           </div>
-        )) : (
+          );
+        }) : (
           <p className="text-slate-500">暂无正文内容</p>
         )}
       </div>
@@ -626,37 +782,81 @@ export default function BookRecreationPanel({
   notify,
   disabled = false,
   onAdopted,
-  onOpenVersions,
   hasSavedVersions = false,
   onReturnDraft,
+  returnDraftRef,
+  syncDraftRef,
   displayedVersion,
-  onShowCandidate,
+  onUseSavedVersion,
+  onVisibleCandidateChange,
   editingVersion = false,
   versionDraft = null,
   onVersionDraftChange,
-  onStartEditVersion,
   onCancelEditVersion,
   onSaveEditVersion,
   savingVersion = false,
   onCoverSelectionChange,
+  onHeaderTipChange,
   latestReport = null,
   serverProgress = null,
+  remoteRecreation,
+  remoteCoverTitles,
+  onTaskSubmitted,
+  onShowQueue,
 }) {
+  const confirm = useConfirm();
   const [expertMode, setExpertMode] = useState(false);
-  const [mode, setMode] = useState('recreate');
+  const selectedSavedVersionId = displayedVersion?.summary.id;
+  useEffect(() => {
+    if (selectedSavedVersionId) setExpertMode(false);
+  }, [selectedSavedVersionId]);
+  const savedSimple = Boolean(displayedVersion && !expertMode);
+  const savedVersion = savedSimple ? displayedVersion.detail : null;
+  const [workingMode, setMode] = useState('recreate');
+  const mode = savedSimple ? 'recreate' : workingMode;
   const [sourceMode, setSourceMode] = useState(() => (project.source_text?.trim() || !project.draft_text?.trim() ? 'original' : 'working'));
-  const [brief, setBrief] = useState(() => project.book_recreation_brief || {});
+  const [workingBrief, setBrief] = useState(() => project.book_recreation_brief || {});
+  const [savingGoal, setSavingGoal] = useState(false);
+  const brief = savedSimple ? { ...savedVersion?.recreation_report?.brief, author: savedVersion?.book_author || '' } : workingBrief;
   const [taskId, setTaskId] = useState(() => latestReport?.task_id || project.latest_report?.task_id || project.rewrite_report?.task_id || '');
-  const [outcome, setOutcome] = useState(() => latestReport || project.latest_report || project.book_recreation_report || null);
+  const [workingOutcome, setOutcome] = useState(() => latestReport || project.latest_report || project.book_recreation_report || null);
+  const outcome = savedSimple ? savedVersion?.recreation_report : workingOutcome;
   const [hookIndex, setHookIndex] = useState(0);
-  const [coverIndex, setCoverIndex] = useState(0);
+  const [coverIndex, setCoverIndex] = useState(() => {
+    const rep = latestReport || project.latest_report || project.book_recreation_report;
+    const titles = rep?.draft?.titles || [];
+    const savedMain = project.intake_info?.cover_main_title || '';
+    const idx = savedMain ? titles.indexOf(savedMain) : -1;
+    return idx >= 0 ? idx : 0;
+  });
   const [stage, setStage] = useState('');
   const [taskProgress, setTaskProgress] = useState({ phase: '', percent: 0 });
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
-  const [regeneratingTitles, setRegeneratingTitles] = useState(false);
-  const [applied, setApplied] = useState(() => Boolean(project.rewrite_report?.mode === 'book_recreation' && project.rewrite_report?.task_id));
+  const [backgroundRecreation, setBackgroundRecreation] = useState(false);
   const [configStale, setConfigStale] = useState(false);
+  const off = disabled || busy || savedSimple;
+
+  const showStaleTip = Boolean(!displayedVersion && configStale && outcome && !busy);
+  const runRef = useRef(run);
+  runRef.current = run;
+  useEffect(() => {
+    if (!onHeaderTipChange) return;
+    if (!showStaleTip) {
+      onHeaderTipChange(null);
+      return;
+    }
+    onHeaderTipChange({
+      stale: true,
+      disabled: off,
+      onRegenerate: () => runRef.current(expertMode ? 'source_review' : 'auto', true),
+      onDismiss: () => setConfigStale(false),
+    });
+  }, [showStaleTip, off, expertMode, onHeaderTipChange]);
+  const [regeneratingTitles, setRegeneratingTitles] = useState(false);
+  const [voiceInstruction, setVoiceInstruction] = useState('');
+  const [regeneratingVoiceScript, setRegeneratingVoiceScript] = useState(false);
+  const [applied, setApplied] = useState(() => Boolean(project.rewrite_report?.mode === 'book_recreation' && project.rewrite_report?.task_id));
   const [editor, setEditor] = useState(null);
   const [candidateView, setView] = useState(0);
   const [largeText, setLargeText] = useState(false);
@@ -666,13 +866,24 @@ export default function BookRecreationPanel({
   const [episodeIndex, setEpisodeIndex] = useState(0);
   const [showMoreModes, setShowMoreModes] = useState(false);
   const [inspectStep, setInspectStep] = useState(null);
-  const [copyMenuOpen, setCopyMenuOpen] = useState(false);
+  const outlineDialogRef = useRef(null);
+
+  function openOutline() {
+    const dialog = outlineDialogRef.current;
+    dialog.showModal();
+    dialog.querySelector('[data-outline-scroll]').scrollTop = 0;
+  }
   const [ackedFindings, setAckedFindings] = useState({});
   const [pendingFixes, setPendingFixes] = useState([]);
+  const [reviewDecision, setReviewDecision] = useState('');
+  const [reviewFilter, setReviewFilter] = useState('all');
+  const [reviewSelection, setReviewSelection] = useState(null);
 
   useEffect(() => {
     setAckedFindings({});
     setPendingFixes([]);
+    setReviewDecision('');
+    setReviewFilter('all');
   }, [taskId]);
 
   const toggleFindingAck = (key) => setAckedFindings((prev) => ({ ...prev, [key]: !prev[key] }));
@@ -682,6 +893,37 @@ export default function BookRecreationPanel({
       ids.forEach((id) => { next[id] = true; });
       return next;
     });
+  };
+  const allReviewItemIds = useMemo(() => {
+    const rev = outcome?.draft_review;
+    if (!rev) return [];
+    return [
+      ...(rev.findings || []).map((_, idx) => `f-${idx}`),
+      ...(rev.questions || []).map((_, idx) => `q-${idx}`),
+    ];
+  }, [outcome?.draft_review]);
+
+  const handleIgnoreAllReview = () => {
+    const nextAcked = {};
+    allReviewItemIds.forEach((id) => { nextAcked[id] = true; });
+    setAckedFindings(nextAcked);
+    setPendingFixes([]);
+    setReviewDecision('ignored');
+    notify?.('已一键忽略全部体检提醒，可直接保存并进入视频制作', 'info');
+  };
+
+  const handleConfirmAllReview = () => {
+    const nextAcked = {};
+    allReviewItemIds.forEach((id) => { nextAcked[id] = true; });
+    setAckedFindings(nextAcked);
+    setPendingFixes([]);
+    setReviewDecision('confirmed');
+    notify?.('已一键确认全部体检项，可直接保存并进入视频制作', 'success');
+  };
+
+  const handleResetReviewDecision = () => {
+    setAckedFindings({});
+    setReviewDecision('');
   };
   const toggleQueueFix = (item) => {
     setPendingFixes((prev) => {
@@ -701,8 +943,18 @@ export default function BookRecreationPanel({
   };
   const applyPendingFixes = async () => {
     if (!pendingFixes.length || off) return;
-    const combined = pendingFixes.map((x, idx) => `${idx + 1}. ${x.instruction}`).join('；');
-    const ok = await run('auto', false, null, combined.slice(0, 1180));
+    const fixItems = pendingFixes
+      .map((x) => ({
+        id: x.id || '',
+        quote: x.quote || '',
+        instruction: String(x.instruction || '').trim(),
+      }))
+      .filter((x) => x.instruction);
+    const combined = fixItems.map((item, idx) => `${idx + 1}. ${item.instruction}`).join('；');
+    const ok = await run('auto', false, null, combined.slice(0, 1180), {
+      patch_mode: 'targeted_fixes',
+      fix_items: fixItems,
+    });
     if (ok) setPendingFixes([]);
   };
   const [publishData, setPublishData] = useState({
@@ -711,10 +963,16 @@ export default function BookRecreationPanel({
   });
   const view = displayedVersion ? 5 : candidateView;
   const controller = useRef(null);
+  const coverController = useRef(null);
+  const voiceController = useRef(null);
+  const trackedRecreation = useRef('');
+  const lastCheckpoint = useRef('');
+  const submittingRecreation = useRef(false);
   const heading = useRef(null);
 
   function receive(record) {
-    const report = record?.result?.book_recreation || record;
+    const body = record?.result?.book_recreation;
+    const report = body ? { ...body, task_id: record.id } : record;
     setOutcome(report || null);
     if (report) {
       if (report.mode) setMode(report.mode);
@@ -724,9 +982,24 @@ export default function BookRecreationPanel({
     }
     const alreadyApplied = Boolean(record?.id && project.rewrite_report?.task_id === record.id);
     setHookIndex(alreadyApplied ? (project.rewrite_report.hook_index || 0) : 0);
-    setCoverIndex(0);
+    const repTitles = report?.draft?.titles || [];
+    const savedMain = project.intake_info?.cover_main_title || '';
+    const matchedCoverIdx = savedMain ? repTitles.indexOf(savedMain) : -1;
+    setCoverIndex(matchedCoverIdx >= 0 ? matchedCoverIdx : 0);
     setApplied(alreadyApplied);
     return report;
+  }
+
+  function showTaskProgress(record) {
+    setStage(record.message || '');
+    setTaskProgress({ phase: record.phase || '', percent: Number(record.percent || 0) });
+    if (record.checkpoint) {
+      const marker = `${record.id}:${record.checkpoint_revision}`;
+      if (marker !== lastCheckpoint.current) {
+        lastCheckpoint.current = marker;
+        setOutcome({ ...record.checkpoint, task_id: record.id });
+      }
+    }
   }
 
   useEffect(() => {
@@ -743,33 +1016,40 @@ export default function BookRecreationPanel({
       if (serverReport.mode) setMode(serverReport.mode);
       if (serverReport.source_mode) setSourceMode(serverReport.source_mode);
       setTaskId(serverReport.task_id || project.rewrite_report?.task_id || '');
+      const repTitles = serverReport.draft?.titles || [];
+      const savedMain = project.intake_info?.cover_main_title || '';
+      const matchedCoverIdx = savedMain ? repTitles.indexOf(savedMain) : -1;
+      setCoverIndex(matchedCoverIdx >= 0 ? matchedCoverIdx : 0);
     } else {
       setOutcome(null);
       setTaskId(project.rewrite_report?.task_id || '');
     }
 
-    const activeProgress = serverProgress || project.progress;
-    const activeTask = activeProgress?.active ? activeProgress.task_id : (activeProgress?.overall_status === 'running' ? activeProgress.task_id : project.active_task_id);
-    const appliedTask = !serverReport && project.rewrite_report?.mode === 'book_recreation' ? project.rewrite_report.task_id : '';
+  }, [project.id]);
+
+  const activeProgress = serverProgress || project.progress;
+  const activeTask = remoteRecreation?.id || ((activeProgress?.active || activeProgress?.overall_status === 'running')
+    ? activeProgress.task_id : project.active_task_id);
+  const appliedTask = !latestReport && !project.latest_report && !project.book_recreation_report
+    && project.rewrite_report?.mode === 'book_recreation' ? project.rewrite_report.task_id : '';
+
+  useEffect(() => {
     const targetTask = activeTask || appliedTask;
+    if (!targetTask || trackedRecreation.current === targetTask || submittingRecreation.current) return;
 
-    if (!targetTask) return undefined;
-
+    trackedRecreation.current = targetTask;
     const abort = new AbortController();
     controller.current?.abort();
     controller.current = abort;
     setTaskId(targetTask);
     setBusy(Boolean(activeTask));
+    setBackgroundRecreation(Boolean(activeTask));
     if (activeTask) {
       setStage('正在恢复进行中的改写任务…');
-      setTaskProgress((prev) => (prev.percent > 0 ? prev : { phase: 'write_draft', percent: 35 }));
     }
     pollTask(
       targetTask,
-      (record) => {
-        setStage(record.message || '');
-        setTaskProgress({ phase: record.phase || '', percent: Number(record.percent || 0) });
-      },
+      showTaskProgress,
       { ...WAIT_OPTIONS, signal: abort.signal },
     )
       .then((record) => {
@@ -784,17 +1064,24 @@ export default function BookRecreationPanel({
         if (!abort.signal.aborted && activeTask) setError(err.message);
       })
       .finally(() => {
-        if (!abort.signal.aborted) setBusy(false);
+        if (!abort.signal.aborted) {
+          setBusy(false);
+          setBackgroundRecreation(false);
+        }
       });
 
-    return () => abort.abort();
-  }, [project.id]);
+  }, [project.id, activeTask, appliedTask]);
 
   useEffect(() => {
     if (!latestReport || busy) return;
     setOutcome((prev) => {
       if (!prev) return latestReport;
-      if (latestReport.task_id && prev.task_id && latestReport.task_id !== prev.task_id) return latestReport;
+      if (trackedRecreation.current === prev.task_id && latestReport.task_id !== prev.task_id) return prev;
+      if (latestReport.task_id && latestReport.task_id !== prev.task_id) return latestReport;
+      const titles = (report) => [report.draft, ...(report.variants || []).map((item) => item.draft),
+        ...(report.episodes || []).map((item) => item.draft)]
+        .map((item) => [item?.titles, item?.cover_subtitles]);
+      if (JSON.stringify(titles(latestReport)) !== JSON.stringify(titles(prev))) return latestReport;
       return prev;
     });
     if (latestReport.task_id) {
@@ -804,26 +1091,66 @@ export default function BookRecreationPanel({
 
   useEffect(() => () => {
     controller.current?.abort();
+    coverController.current?.abort();
+    voiceController.current?.abort();
+    trackedRecreation.current = '';
+    lastCheckpoint.current = '';
     if (typeof window !== 'undefined' && window.speechSynthesis) {
       window.speechSynthesis.cancel();
     }
   }, []);
 
   const { draft: rawDraft, draft_review: rawDraftReview, source_review: sourceReview, outline, analysis } = outcome || {};
+  const bookProfiles = [sourceReview, analysis, outline].map((item) => item?.detected_profile).filter(Boolean);
+  const detectedBookName = project.book_name?.trim() || bookProfiles.find((item) => item.book_name)?.book_name || '';
+  const matchingBooks = bookProfiles.filter((item) =>
+    String(item.book_name || '').replace(/[《》]/g, '').trim() === detectedBookName.replace(/[《》]/g, '').trim()
+  );
+  const relatedBooks = new Map();
+  for (const profile of bookProfiles) {
+    for (const book of [profile, ...(profile.related_books || [])]) {
+      if (book.book_name && !relatedBooks.get(book.book_name)) relatedBooks.set(book.book_name, book.author || '');
+    }
+  }
+  const detectedBookAuthor = project.book_author || brief.author || matchingBooks.find((item) => item.author)?.author
+    || relatedBooks.get(detectedBookName) || '';
+  const detectedSellingPoints = matchingBooks.find((item) => item.selling_points)?.selling_points || '';
+  const otherBooks = [...relatedBooks].filter(([name]) => name !== detectedBookName);
   const variantsList = Array.isArray(outcome?.variants) ? outcome.variants : [];
   const episodesList = Array.isArray(outcome?.episodes) ? outcome.episodes : [];
   const activeVariant = mode === 'variants' && variantsList.length ? (variantsList[variantIndex] || variantsList[0]) : null;
   const activeEpisode = mode === 'series' && episodesList.length ? (episodesList[episodeIndex] || episodesList[0]) : null;
-  const draft = activeVariant?.draft || activeEpisode?.draft || rawDraft;
+  const savedTitleMatchIdx = savedVersion?.cover_main_title
+    ? (rawDraft?.titles || []).indexOf(savedVersion.cover_main_title)
+    : -1;
+  const savedHasCustomTitle = Boolean(savedVersion?.cover_main_title && savedTitleMatchIdx < 0);
+  const savedDraft = savedVersion ? {
+    ...rawDraft,
+    hooks: rawDraft?.hooks || [],
+    paragraphs: rawDraft?.paragraphs || [],
+    titles: savedHasCustomTitle
+      ? [savedVersion.cover_main_title, ...(rawDraft?.titles || [])]
+      : (rawDraft?.titles || []),
+    cover_subtitles: savedHasCustomTitle
+      ? [savedVersion.cover_sub_title || '', ...(rawDraft?.cover_subtitles || [])]
+      : (rawDraft?.cover_subtitles || []),
+  } : null;
+  const draft = savedSimple ? savedDraft : activeVariant?.draft || activeEpisode?.draft || rawDraft;
+  const shownCoverIndex = savedSimple ? (savedTitleMatchIdx >= 0 ? savedTitleMatchIdx : 0) : coverIndex;
   const draftReview = activeVariant?.draft_review || activeEpisode?.draft_review || rawDraftReview;
   const reviewed = Boolean(draftReview && !draftReview.blocked);
 
   useEffect(() => {
-    if (!draft) return;
+    if (!draft || savedSimple) return;
     const selectedMain = draft.titles?.[coverIndex] || '';
     const selectedSub = draft.cover_subtitles?.[coverIndex] || '';
-    onCoverSelectionChange?.({ cover_main_title: selectedMain, cover_sub_title: selectedSub });
-  }, [coverIndex, draft, onCoverSelectionChange]);
+    const selectedVisual = draft.cover_scene || '';
+    onCoverSelectionChange?.({
+      cover_main_title: selectedMain,
+      cover_sub_title: selectedSub,
+      cover_visual_prompt: selectedVisual,
+    });
+  }, [coverIndex, draft, onCoverSelectionChange, savedSimple]);
 
   function markFieldChanged() {
     setError('');
@@ -840,20 +1167,34 @@ export default function BookRecreationPanel({
     markFieldChanged();
   }
 
-  function goTo(index) {
-    if (displayedVersion) {
-      if (index === 5) return;
-      onShowCandidate?.();
+  async function changeContentGoal(contentGoal) {
+    if (disabled || busy || savingGoal) return;
+    setSavingGoal(true);
+    try {
+      const saved = await saveProject({ book_recreation_brief: { ...workingBrief, content_goal: contentGoal } }, true);
+      if (saved) updateBrief({ content_goal: contentGoal });
+    } finally {
+      setSavingGoal(false);
     }
+  }
+
+  function goTo(index) {
+    if (displayedVersion) return;
     setView(index);
     if (index !== view) requestAnimationFrame(() => heading.current?.focus());
   }
 
   async function run(step, regenerate = false, editedDraft = null, quickTune = '', extraPayload = {}) {
+    if (displayedVersion) return false;
     setBusy(true);
+    setBackgroundRecreation(true);
     setError('');
+    const isTargetedPatch = extraPayload?.patch_mode === 'targeted_fixes' && Boolean(outcome?.draft);
     const isQuickTuneWithDraft = Boolean(quickTune && outcome?.draft);
-    if (isQuickTuneWithDraft) {
+    if (isTargetedPatch) {
+      setStage('正在局部修订所选体检项（本地优先 + 托底模型补丁）…');
+      setTaskProgress({ phase: 'patch_draft', percent: 45 });
+    } else if (isQuickTuneWithDraft) {
       const needOutline = configStale || /换切口|重写提纲|重构提纲|调整结构|换角度|补齐带货|上下集/.test(quickTune);
       setStage(needOutline ? '已跳过原稿检查，正在从第 2 步重构提纲…' : '已跳过前两步，正在从第 3 步改写正文…');
       setTaskProgress({ phase: needOutline ? 'outline' : 'write_draft', percent: needOutline ? 30 : 48 });
@@ -871,10 +1212,11 @@ export default function BookRecreationPanel({
     const abort = new AbortController();
     controller.current?.abort();
     controller.current = abort;
+    submittingRecreation.current = true;
+    let submitted = false;
     try {
       const saved = await saveProject({ book_recreation_brief: brief }, true);
       if (!saved) throw new Error('请先保存项目');
-      if (abort.signal.aborted) return false;
       const submission = await api.post(`/api/projects/${saved.id}/copy/recreate`, {
         mode,
         source_mode: sourceMode,
@@ -887,13 +1229,16 @@ export default function BookRecreationPanel({
         ...(editedDraft && { edited_draft: editedDraft }),
         ...extraPayload,
       });
+      submitted = true;
+      onTaskSubmitted?.(submission.task_id);
+      notify?.('二创任务已提交到后台，可切换页面', 'info');
+      if (abort.signal.aborted) return true;
+      trackedRecreation.current = submission.task_id;
       setTaskId(submission.task_id);
+      if (step === 'auto' || step === 'all') setOutcome(null);
       const completed = await pollTask(
         submission.task_id,
-        (record) => {
-          setStage(record.message || '');
-          setTaskProgress({ phase: record.phase || '', percent: Number(record.percent || 0) });
-        },
+        showTaskProgress,
         { ...WAIT_OPTIONS, signal: abort.signal },
       );
       const report = receive(completed);
@@ -913,9 +1258,14 @@ export default function BookRecreationPanel({
       return true;
     } catch (err) {
       if (!abort.signal.aborted) setError(err.message || '图书二创失败');
+      else if (!submitted && err.name !== 'AbortError') notify?.(err.message || '二创任务提交失败', 'error');
       return false;
     } finally {
-      if (!abort.signal.aborted) setBusy(false);
+      submittingRecreation.current = false;
+      if (!abort.signal.aborted) {
+        setBusy(false);
+        setBackgroundRecreation(false);
+      }
     }
   }
 
@@ -927,24 +1277,54 @@ export default function BookRecreationPanel({
     }
     setRegeneratingTitles(true);
     setError('');
+    const abort = new AbortController();
+    coverController.current?.abort();
+    coverController.current = abort;
     try {
       const payload = {
         task_id: taskId || outcome?.task_id || '',
         text,
         previous_titles: draft?.titles || [],
+        append: true,
+        background: true,
         ...(mode === 'variants' && variantsList.length ? { variant_index: variantIndex } : {}),
         ...(mode === 'series' && episodesList.length ? { episode_index: episodeIndex } : {}),
       };
-      const res = await api.post(`/api/projects/${project.id}/copy/regenerate-cover-titles`, payload);
+      const job = await api.post(`/api/projects/${project.id}/copy/regenerate-cover-titles`, payload);
+      onTaskSubmitted?.(job.task_id);
+      if (abort.signal.aborted) return;
+      const { result: res } = await pollTask(job.task_id, null, { ...WAIT_OPTIONS, signal: abort.signal });
       const nextTitles = Array.isArray(res?.titles) ? res.titles : [];
       const nextSubtitles = Array.isArray(res?.cover_subtitles) ? res.cover_subtitles : [];
       if (!nextTitles.length) throw new Error('未返回有效封面标题');
+      const mergeTitleList = (prevDraft) => {
+        if (Array.isArray(res?.merged_titles) && res.merged_titles.length) {
+          return {
+            titles: res.merged_titles,
+            cover_subtitles: Array.isArray(res.merged_cover_subtitles) ? res.merged_cover_subtitles : nextSubtitles,
+          };
+        }
+        const curTitles = [...(prevDraft?.titles || [])];
+        const curSubs = [...(prevDraft?.cover_subtitles || [])];
+        while (curSubs.length < curTitles.length) curSubs.push('');
+        const seen = new Set(curTitles.map((item) => String(item || '').trim()).filter(Boolean));
+        nextTitles.forEach((t, i) => {
+          const clean = String(t || '').trim();
+          if (clean && !seen.has(clean)) {
+            seen.add(clean);
+            curTitles.push(t);
+            curSubs.push(nextSubtitles[i] || '');
+          }
+        });
+        return { titles: curTitles, cover_subtitles: curSubs };
+      };
+      const prevCount = draft?.titles?.length || 0;
       setOutcome((prev) => {
         if (!prev) return prev;
         if (mode === 'variants' && Array.isArray(prev.variants) && prev.variants[variantIndex]) {
           const nextVariants = prev.variants.map((item, idx) => (
             idx === variantIndex
-              ? { ...item, draft: { ...item.draft, titles: nextTitles, cover_subtitles: nextSubtitles } }
+              ? { ...item, draft: { ...item.draft, ...mergeTitleList(item.draft) } }
               : item
           ));
           return { ...prev, variants: nextVariants };
@@ -952,68 +1332,199 @@ export default function BookRecreationPanel({
         if (mode === 'series' && Array.isArray(prev.episodes) && prev.episodes[episodeIndex]) {
           const nextEpisodes = prev.episodes.map((item, idx) => (
             idx === episodeIndex
-              ? { ...item, draft: { ...item.draft, titles: nextTitles, cover_subtitles: nextSubtitles } }
+              ? { ...item, draft: { ...item.draft, ...mergeTitleList(item.draft) } }
               : item
           ));
           return { ...prev, episodes: nextEpisodes };
         }
         if (prev.draft) {
-          return { ...prev, draft: { ...prev.draft, titles: nextTitles, cover_subtitles: nextSubtitles } };
+          return { ...prev, draft: { ...prev.draft, ...mergeTitleList(prev.draft) } };
         }
         return prev;
       });
-      setCoverIndex(0);
-      notify?.('已重新生成 3 组封面标题', 'success');
+      if (!prevCount) setCoverIndex(0);
+      await refreshProject?.();
+      notify?.(`已新增 ${nextTitles.length} 组封面标题`, 'success');
     } catch (err) {
-      setError(err.message || '重新生成封面标题失败');
+      if (!abort.signal.aborted) setError(err.message || '重新生成封面标题失败');
     } finally {
-      setRegeneratingTitles(false);
+      if (!abort.signal.aborted) setRegeneratingTitles(false);
     }
   }
 
-  async function adopt(returnToProject = false) {
-    const sameSelection = adoptedSelection && project.draft_text === candidateText;
-    if (!sameSelection && applied && !project.rewrite_report?.adopted_signature) {
-      await run('draft_review');
+  async function regenerateVoiceScript() {
+    const text = (candidateText || draft?.paragraphs?.join('\n\n') || '').trim();
+    if (!text) {
+      setError('请先生成成稿正文后再生成配音版');
       return;
     }
-    let forceAdopt = Boolean(configStale);
-    if (draftReview?.blocked) {
-      if (!window.confirm('当前合规与节奏体检仍有提醒项，确认你已核实并仍要采用这份文案到工作稿吗？')) return;
-      forceAdopt = true;
-    } else if (!returnToProject && project.draft_text?.trim() && project.draft_text !== candidateText
-      && !window.confirm('用这份候选替换当前工作稿？')) return;
+    setRegeneratingVoiceScript(true);
+    setError('');
+    const abort = new AbortController();
+    voiceController.current?.abort();
+    voiceController.current = abort;
+    try {
+      const payload = {
+        task_id: taskId || outcome?.task_id || '',
+        text,
+        instruction: voiceInstruction.trim(),
+        voice_notes: draft?.voice_notes || [],
+        background: true,
+        ...(mode === 'variants' && variantsList.length ? { variant_index: variantIndex } : {}),
+        ...(mode === 'series' && episodesList.length ? { episode_index: episodeIndex } : {}),
+      };
+      const job = await api.post(`/api/projects/${project.id}/copy/regenerate-voice-script`, payload);
+      onTaskSubmitted?.(job.task_id);
+      if (abort.signal.aborted) return;
+      const { result: res } = await pollTask(job.task_id, null, { ...WAIT_OPTIONS, signal: abort.signal });
+      const nextVoiceScript = String(res?.voice_script || '').trim();
+      const nextNotes = Array.isArray(res?.notes) ? res.notes : [];
+      if (!nextVoiceScript) throw new Error('未返回有效配音版文本');
+      setOutcome((prev) => {
+        if (!prev) return prev;
+        if (mode === 'variants' && Array.isArray(prev.variants) && prev.variants[variantIndex]) {
+          const nextVariants = prev.variants.map((item, idx) => (
+            idx === variantIndex
+              ? { ...item, draft: { ...item.draft, voice_script: nextVoiceScript, voice_script_notes: nextNotes } }
+              : item
+          ));
+          return { ...prev, variants: nextVariants };
+        }
+        if (mode === 'series' && Array.isArray(prev.episodes) && prev.episodes[episodeIndex]) {
+          const nextEpisodes = prev.episodes.map((item, idx) => (
+            idx === episodeIndex
+              ? { ...item, draft: { ...item.draft, voice_script: nextVoiceScript, voice_script_notes: nextNotes } }
+              : item
+          ));
+          return { ...prev, episodes: nextEpisodes };
+        }
+        if (prev.draft) {
+          return { ...prev, draft: { ...prev.draft, voice_script: nextVoiceScript, voice_script_notes: nextNotes } };
+        }
+        return prev;
+      });
+      await refreshProject?.();
+      notify?.('配音版已生成（托底模型）', 'success');
+    } catch (err) {
+      if (!abort.signal.aborted) setError(err.message || '重新生成配音版失败');
+    } finally {
+      if (!abort.signal.aborted) setRegeneratingVoiceScript(false);
+    }
+  }
+
+  async function applyCandidateToWorkingDraft({ forceAdopt = false } = {}) {
+    if (off || editor) {
+      notify?.(editor ? '请先完成候选正文的编辑' : '请等当前二创任务结束后再操作', 'info');
+      return null;
+    }
+    const hasDraft = Boolean(draft?.hooks?.length);
+    if (!hasDraft) {
+      const rawText = String(project.draft_text || source || '').trim();
+      if (!rawText) {
+        setError('请先填写或生成文案内容');
+        return null;
+      }
+      setBusy(true);
+      setError('');
+      try {
+        const saved = await saveProject(
+          project.draft_text?.trim() ? null : { working_text: rawText },
+          true,
+        );
+        if (!saved) throw new Error('请先保存项目');
+        return {
+          project: saved,
+          coverMainTitle: saved.intake_info?.cover_main_title || '',
+          coverSubTitle: saved.intake_info?.cover_sub_title || '',
+          coverVisualPrompt: saved.intake_info?.cover_visual_prompt || draft?.cover_scene || '',
+          versionName: (saved.title || '二创版本').trim().slice(0, 24),
+        };
+      } catch (err) {
+        setError(err.message || '保存失败');
+        return null;
+      } finally {
+        setBusy(false);
+      }
+    }
+
     setBusy(true);
     setError('');
     try {
       const saved = await saveProject(null, true);
       if (!saved) throw new Error('请先保存项目');
       let draftProject = saved;
-      if (!sameSelection || saved.working_text !== candidateText) {
+      const selectedMainTitle = draft?.titles?.[coverIndex] || '';
+      const selectedSubTitle = draft?.cover_subtitles?.[coverIndex] || '';
+      const selectedVisualPrompt = draft?.cover_scene || '';
+      const sameSelection = adoptedSelection && saved.working_text === candidateText;
+      const coverChanged = Boolean(
+        (selectedMainTitle && selectedMainTitle !== (saved.intake_info?.cover_main_title || ''))
+        || (selectedSubTitle && selectedSubTitle !== (saved.intake_info?.cover_sub_title || ''))
+        || (selectedVisualPrompt && selectedVisualPrompt !== (saved.intake_info?.cover_visual_prompt || ''))
+      );
+      const descriptionChanged = draft?.video_description && !saved.video_description;
+      const bookMissing = (detectedBookName && !saved.book_name) || (detectedBookAuthor && !saved.book_author);
+      if (!sameSelection || saved.working_text !== candidateText || coverChanged || descriptionChanged || bookMissing) {
         const result = await api.post(`/api/projects/${saved.id}/copy/apply`, {
-          task_id: taskId || outcome?.task_id || '',
+          task_id: outcome?.task_id || taskId || '',
           hook_index: hookIndex,
           ...(mode === 'variants' && variantsList.length ? { variant_index: variantIndex } : {}),
           ...(mode === 'series' && episodesList.length ? { episode_index: episodeIndex } : {}),
-          cover_main_title: draft?.titles?.[coverIndex] || '',
-          cover_sub_title: draft?.cover_subtitles?.[coverIndex] || '',
+          cover_main_title: selectedMainTitle,
+          cover_sub_title: selectedSubTitle,
+          ...(selectedVisualPrompt ? { cover_visual_prompt: selectedVisualPrompt } : {}),
           ...(forceAdopt ? { force_adopt: true } : {}),
           updated: saved.updated,
         });
         draftProject = result.project;
+        if (draftProject?.working_text !== candidateText) {
+          throw new Error('保存的工作稿与正文预览不一致，请刷新后核对稿件');
+        }
         await refreshProject?.();
         setApplied(true);
         onAdopted?.();
       }
-      if (returnToProject && onReturnDraft) {
-        await onReturnDraft(draftProject);
-      } else {
-        notify?.('已采用到工作稿', 'success');
-      }
+      return {
+        project: draftProject,
+        coverMainTitle: selectedMainTitle,
+        coverSubTitle: selectedSubTitle,
+        coverVisualPrompt: selectedVisualPrompt || draftProject?.intake_info?.cover_visual_prompt || '',
+        versionName: selectedMainTitle ? selectedMainTitle.trim().slice(0, 24) : '二创版本',
+      };
     } catch (err) {
       setError(err.message || '采用候选失败');
+      return null;
     } finally {
       setBusy(false);
+    }
+  }
+
+  async function adopt(returnToProject = false) {
+    if (off || editor) {
+      if (returnToProject) notify?.(editor ? '请先完成候选正文的编辑' : '请等当前二创任务结束后再采用', 'info');
+      return;
+    }
+    const hasDraft = Boolean(draft?.hooks?.length);
+    const bypassedReview = reviewDecision === 'ignored' || reviewDecision === 'confirmed';
+    let forceAdopt = Boolean(configStale) || bypassedReview || !draftReview;
+    if (hasDraft) {
+      if (draftReview?.blocked && !bypassedReview) {
+        if (!await confirm('当前合规与节奏体检仍有提醒项，确认你已核实并仍要采用这份文案吗？')) return;
+        forceAdopt = true;
+      } else if (!returnToProject && project.draft_text?.trim() && project.draft_text !== candidateText && !bypassedReview
+        && !await confirm('用这份候选替换当前工作稿？')) return;
+    }
+    const appliedResult = await applyCandidateToWorkingDraft({ forceAdopt });
+    if (!appliedResult) return;
+    if (returnToProject && onReturnDraft) {
+      await onReturnDraft(appliedResult.project, {
+        skipSave: true,
+        coverMainTitle: appliedResult.coverMainTitle,
+        coverSubTitle: appliedResult.coverSubTitle,
+        versionName: appliedResult.versionName,
+      });
+    } else if (!returnToProject) {
+      notify?.(hasDraft ? '已采用到工作稿' : '已保存到工作稿', 'success');
     }
   }
 
@@ -1042,7 +1553,7 @@ export default function BookRecreationPanel({
     window.speechSynthesis.speak(utterance);
   }
 
-  const serverSteps = (serverProgress || project.progress)?.steps || {};
+  const serverSteps = backgroundRecreation ? {} : (serverProgress || project.progress)?.steps || {};
   const completed = [
     Boolean(sourceReview || serverSteps['1'] === 'done'),
     Boolean(analysis || serverSteps['2'] === 'done'),
@@ -1057,28 +1568,61 @@ export default function BookRecreationPanel({
     ? nextRequired
     : (expertMode && view === 2 && !sourceReview ? 0 : null);
 
-  const source = sourceMode === 'original' ? project.source_text : project.draft_text;
-  const candidateText = draft ? [draft.hooks?.[hookIndex], ...(draft.paragraphs || [])].filter(Boolean).join('\n\n') : '';
-  const length = countChars(candidateText);
+  const source = savedSimple
+    ? (outcome?.reference_text || savedVersion?.original_text || '')
+    : sourceMode === 'original' ? project.source_text : project.draft_text;
+  const candidateText = savedSimple ? (savedVersion?.working_text || '') : draft ? [draft.hooks?.[hookIndex], ...(draft.paragraphs || [])].filter(Boolean).join('\n\n') : '';
+  const reviewLinks = useMemo(() => linkReviewParagraphs(splitShots(candidateText), draftReview?.findings || []),
+    [candidateText, draftReview]);
+  const linkedSelection = reviewSelection?.links === reviewLinks ? reviewSelection : null;
+  const reviewNavigation = {
+    links: reviewLinks,
+    findingIds: linkedSelection?.findingIds,
+    scrollRequest: linkedSelection?.from === 'paragraph' && linkedSelection.findingIds.length ? linkedSelection : null,
+    onSelectFinding(id) {
+      const paragraphIndices = reviewLinks.byFinding.get(id);
+      if (!paragraphIndices?.length) return;
+      setReviewSelection({ links: reviewLinks, from: 'finding', paragraphIndices, findingIds: [id] });
+    },
+  };
+  const paragraphNavigation = draftReview && {
+    paragraphIndices: linkedSelection?.paragraphIndices,
+    quoteRanges: linkedSelection?.from === 'finding' ? reviewLinks.quoteRangesByFinding.get(linkedSelection.findingIds[0]) : null,
+    scrollRequest: linkedSelection?.from === 'finding' ? linkedSelection : null,
+    onSelectParagraph(index) {
+      const findingIds = reviewLinks.byParagraph.get(index) || [];
+      setReviewSelection({ links: reviewLinks, from: 'paragraph', paragraphIndices: [index], findingIds });
+      if (findingIds.length && reviewFilter === 'questions') setReviewFilter('all');
+    },
+  };
+  const unmatchedParagraph = linkedSelection?.from === 'paragraph' && !linkedSelection.findingIds.length
+    ? linkedSelection.paragraphIndices[0] + 1 : null;
+  const visibleCandidateText = editor
+    ? [editor.hooks?.[hookIndex], editor.body].filter(Boolean).join('\n\n')
+    : candidateText;
+  useImperativeHandle(returnDraftRef, () => () => adopt(true));
+  useImperativeHandle(syncDraftRef, () => () => applyCandidateToWorkingDraft({ forceAdopt: true }));
+  const length = countChars(visibleCandidateText);
+  const copiedCharacterCount = Array.from(visibleCandidateText).length;
+  useEffect(() => {
+    if (!displayedVersion) onVisibleCandidateChange?.(project.id, visibleCandidateText);
+  }, [displayedVersion, onVisibleCandidateChange, project.id, visibleCandidateText]);
   const referenceText = outcome?.reference_text ?? source;
   const sourceLength = countChars(referenceText);
   const adoptedSelection = applied && project.rewrite_report?.hook_index === hookIndex;
-  const off = disabled || busy;
 
   const corrections = outcome?.corrections || sourceReview?.corrections || [];
   const conflicts = outcome?.conflicts || sourceReview?.conflicts || [];
 
   const activeTextForMetrics = displayedVersion
     ? (editingVersion ? versionDraft?.working_text : displayedVersion.detail?.working_text)
-    : candidateText;
+    : visibleCandidateText;
   const metrics = useMemo(() => {
     const local = computeMechanicalMetrics(activeTextForMetrics, outcome?.long_paragraphs);
     const srv = outcome?.metrics;
     if (!srv || displayedVersion) return local;
     return {
       ...local,
-      chars: srv.effective_characters?.draft ?? local.chars,
-      estSeconds: srv.estimated_ai_voice_seconds ?? local.estSeconds,
       longCount: srv.voice_and_rhythm_hints?.long_paragraphs?.length ?? local.longCount,
       aiCliches: srv.voice_and_rhythm_hints?.ai_cliche_hits || [],
       polyphones: srv.voice_and_rhythm_hints?.polyphone_hits || [],
@@ -1086,6 +1630,15 @@ export default function BookRecreationPanel({
   }, [outcome?.metrics, outcome?.long_paragraphs, activeTextForMetrics, displayedVersion]);
 
   const trafficLight = useMemo(() => {
+    if (!draftReview) {
+      return { level: 'idle', label: '待复查', tone: 'border-slate-200 bg-slate-50 text-slate-800', dot: 'bg-slate-400' };
+    }
+    if (!savedSimple && reviewDecision === 'confirmed') {
+      return { level: 'green', label: '已一键确认', tone: 'border-emerald-200 bg-emerald-50 text-emerald-900', dot: 'bg-emerald-500' };
+    }
+    if (!savedSimple && reviewDecision === 'ignored') {
+      return { level: 'green', label: '已一键忽略提醒', tone: 'border-slate-200 bg-slate-50 text-slate-800', dot: 'bg-slate-400' };
+    }
     if (draftReview?.blocked || outcome?.compliance?.level === 'red') {
       return { level: 'red', label: '有风险待改', tone: 'border-rose-200 bg-rose-50 text-rose-900', dot: 'bg-rose-500' };
     }
@@ -1093,7 +1646,7 @@ export default function BookRecreationPanel({
       return { level: 'yellow', label: '有提醒可微调', tone: 'border-amber-200 bg-amber-50 text-amber-900', dot: 'bg-amber-500' };
     }
     return { level: 'green', label: '合规通过', tone: 'border-emerald-200 bg-emerald-50 text-emerald-900', dot: 'bg-emerald-500' };
-  }, [draftReview, outcome?.compliance, metrics.longCount]);
+  }, [draftReview, outcome?.compliance, metrics.longCount, reviewDecision, savedSimple]);
 
   function editCandidate() {
     setEditor({ ...draft, body: (draft.paragraphs || []).join('\n\n') });
@@ -1116,19 +1669,20 @@ export default function BookRecreationPanel({
       <div className="grid gap-4 xl:grid-cols-12 items-start">
         {/* Left Column: 3 Hooks + Body Preview + Quick Tune */}
         <div className="space-y-3 xl:col-span-7">
-          {Boolean(draft?.hooks?.length) && (
-            <fieldset className="rounded-xl border border-slate-200 p-3 space-y-2" disabled={off}>
+          {(!expertMode || Boolean(draft?.hooks?.length)) && (
+            <fieldset className="rounded-xl border border-slate-200 p-2.5 space-y-1.5" disabled={off}>
               <div className="flex items-center justify-between">
-                <legend className="text-xs font-semibold text-slate-900">选一个开头（3 选 1）</legend>
+                <legend className="text-xs font-semibold text-slate-900">{savedSimple ? "已保存的开头" : "选一个开头（3 选 1）"}</legend>
               </div>
               <div className="grid gap-2 md:grid-cols-3">
-                {draft.hooks.map((hook, index) => {
-                  const active = hookIndex === index;
+                {!(draft?.hooks?.length) && <p className="text-xs text-slate-500">暂无备选开头。</p>}
+                {draft?.hooks?.map((hook, index) => {
+                  const active = savedSimple ? candidateText.trimStart().startsWith(hook.trim()) : hookIndex === index;
                   const hookLabel = draft.hook_labels?.[index] || `开头 ${index + 1}`;
                   return (
                     <label
                       key={index}
-                      className={`flex cursor-pointer flex-col justify-between gap-1.5 rounded-xl border p-2.5 transition ${
+                      className={`flex cursor-pointer flex-col justify-between gap-1 rounded-xl border p-2 transition ${
                         active
                           ? 'border-indigo-500 bg-indigo-50/70 shadow-sm'
                           : 'border-slate-200 bg-white hover:border-slate-300'
@@ -1146,7 +1700,7 @@ export default function BookRecreationPanel({
                           className="h-3.5 w-3.5 shrink-0 accent-indigo-600"
                         />
                       </div>
-                      <p className="text-xs leading-relaxed text-slate-800 line-clamp-4">{hook}</p>
+                      <p className="text-xs leading-snug text-slate-800 line-clamp-2">{hook}</p>
                     </label>
                   );
                 })}
@@ -1154,13 +1708,55 @@ export default function BookRecreationPanel({
             </fieldset>
           )}
 
-          <ShotTextBox
+          {savedSimple && editingVersion ? (
+            <label className="block space-y-2 rounded-xl border border-indigo-200 bg-white p-3">
+              <span className="text-sm font-semibold text-slate-900">编辑此版本正文</span>
+              <textarea className="wb-input min-h-[280px] w-full text-base leading-relaxed" disabled={savingVersion}
+                value={versionDraft?.working_text || ''} onChange={(event) => onVersionDraftChange?.({ ...versionDraft, working_text: event.target.value })} />
+            </label>
+          ) : !savedSimple && editor ? (
+              <form onSubmit={reviewEdits} className="space-y-4">
+                <fieldset disabled={off} className="space-y-4">
+                  {editor.hooks.map((hook, index) => (
+                    <label key={index} className="block space-y-1">
+                      <span className="font-semibold">开头候选 {index + 1}</span>
+                      <textarea
+                        className="wb-input w-full resize-y"
+                        rows={2}
+                        maxLength={220}
+                        required
+                        value={hook}
+                        onChange={(e) => changeCandidateItem('hooks', index, e.target.value)}
+                      />
+                    </label>
+                  ))}
+                  <label className="block space-y-1">
+                    <span className="font-semibold">候选正文（每个自然段另起一行）</span>
+                    <textarea
+                      className="wb-input h-[52vh] max-h-[540px] min-h-[280px] w-full overflow-y-auto text-base leading-relaxed"
+                      required
+                      value={editor.body}
+                      onChange={(e) => setEditor((cur) => ({ ...cur, body: e.target.value }))}
+                    />
+                  </label>
+                </fieldset>
+                <div className="flex flex-wrap justify-end gap-2">
+                  <button type="button" className="wb-btn-secondary min-h-[44px]" disabled={off} onClick={() => setEditor(null)}>
+                    取消修改
+                  </button>
+                  <button type="submit" className="wb-btn-primary min-h-[44px]" disabled={off}>
+                    复查修改后的候选
+                  </button>
+                </div>
+              </form>
+          ) : <ShotTextBox
             text={candidateText}
             largeText={largeText}
             onToggleLarge={() => setLargeText((v) => !v)}
-          />
+            navigation={paragraphNavigation}
+          />}
 
-          {mode === 'recreate' && (
+          {!savedSimple && !editor && mode === 'recreate' && (
             <div className="rounded-xl border border-slate-200 bg-slate-50/80 p-3 space-y-2">
               <div className="flex flex-wrap items-center gap-1.5">
                 <span className="text-xs font-semibold text-slate-700">一键微调：</span>
@@ -1199,31 +1795,120 @@ export default function BookRecreationPanel({
               </form>
             </div>
           )}
+
+          {!savedSimple && !editor && draft && (
+            <div className="rounded-xl border border-slate-200 bg-slate-50/80 p-3 space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-xs font-semibold text-slate-700">
+                  配音版文本
+                  <span className="ml-1.5 font-normal text-slate-500">托底模型转换（自动处理“2→两”与易错读词）</span>
+                </span>
+                <button
+                  type="button"
+                  onClick={() => copyWorkbenchText(
+                    draft.voice_script || toTtsHomophoneText(candidateText),
+                    notify,
+                    draft.voice_script ? '已复制配音版文本' : '已复制安全配音稿（已处理口语数字）',
+                  )}
+                  className="wb-btn-secondary min-h-[28px] py-0.5 px-2.5 text-[11px]"
+                >
+                  {draft.voice_script ? '复制配音版' : '复制安全配音'}
+                </button>
+              </div>
+              <form
+                className="flex flex-wrap gap-2"
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  if (off || regeneratingVoiceScript) return;
+                  regenerateVoiceScript();
+                }}
+              >
+                <input
+                  type="text"
+                  className="wb-input min-h-[38px] flex-1 min-w-[200px] text-xs"
+                  placeholder="可选：说明配音调整要求，如：把2张改成两张、某句加停顿、修正多音字"
+                  value={voiceInstruction}
+                  maxLength={500}
+                  disabled={off || regeneratingVoiceScript}
+                  onChange={(e) => setVoiceInstruction(e.target.value)}
+                />
+                <button
+                  type="submit"
+                  disabled={off || regeneratingVoiceScript}
+                  className="wb-btn-secondary min-h-[38px] px-3.5 text-xs whitespace-nowrap"
+                >
+                  {regeneratingVoiceScript ? '生成中…' : '重新生成配音版'}
+                </button>
+              </form>
+              {draft.voice_script && (
+                <div className="space-y-1.5 pt-1">
+                  {Boolean(draft.voice_script_notes?.length) && (
+                    <p className="text-[11px] text-teal-800">
+                      本次处理：{draft.voice_script_notes.join('；')}
+                    </p>
+                  )}
+                  <div className="max-h-56 overflow-y-auto whitespace-pre-wrap rounded-lg border border-slate-200 bg-white p-2.5 text-xs leading-relaxed text-slate-800">
+                    {draft.voice_script}
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
         </div>
 
-        {/* Right Column: Cover Titles + Compliance Review + Product Bridge */}
+        {/* Right Column: Sticky Action Bar + Cover Titles + Compliance Review + Product Bridge */}
         <div className="space-y-3 xl:col-span-5">
-          {Boolean(draft?.titles?.length) && (
+          <div className="sticky top-0 z-10 flex flex-wrap items-center justify-end gap-2 rounded-xl border border-slate-200 bg-white/95 px-3 py-2 shadow-xs backdrop-blur-xs">
+            {savedSimple ? (
+              <button type="button" className="wb-btn-primary min-h-[34px] text-xs" disabled={!savedVersion || savingVersion}
+                onClick={onUseSavedVersion}>查看并使用</button>
+            ) : onReturnDraft ? (
+              <>
+                {draft ? (
+                  <button type="button" className="wb-btn-secondary min-h-[34px] text-xs"
+                    disabled={off || Boolean(editor)} onClick={() => adopt(false)}>存工作稿</button>
+                ) : null}
+                <button type="button" className="wb-btn-primary min-h-[34px] text-xs font-semibold"
+                  disabled={off || Boolean(editor) || !(draft || source?.trim() || project.draft_text?.trim())} onClick={() => adopt(true)}>
+                  进制作 →
+                </button>
+              </>
+            ) : (
+              <button
+                type="button"
+                className="wb-btn-primary min-h-[34px] text-xs"
+                disabled={off || !draft || Boolean(editor)}
+                onClick={() => adopt(false)}
+              >
+                存工作稿
+              </button>
+            )}
+          </div>
+          {(!expertMode || Boolean(draft?.titles?.length)) && (
             <section aria-label="封面大字与小字" className="rounded-xl border border-slate-200 p-3.5 space-y-2.5">
               <div className="flex items-center justify-between gap-2">
                 <h4 className="text-xs font-semibold text-slate-900 whitespace-nowrap">
-                  封面标题<span className="ml-1 font-normal text-slate-500">选 1 组</span>
+                  封面标题
+                  <span className="ml-1 font-normal text-slate-500">
+                    {savedSimple ? '版本记录' : (draft?.titles?.length > 3 ? `选 1 组 · 共 ${draft.titles.length} 组` : '选 1 组')}
+                  </span>
                 </h4>
                 <div className="flex items-center gap-1.5 shrink-0">
                   <button
                     type="button"
-                    disabled={regeneratingTitles || busy}
+                    disabled={off || regeneratingTitles || Boolean(remoteCoverTitles)}
                     className="rounded-lg bg-indigo-600 px-2.5 py-1 text-[11px] font-medium text-white transition hover:bg-indigo-700 disabled:opacity-50 whitespace-nowrap shrink-0"
                     onClick={regenerateCoverTitles}
                   >
-                    {regeneratingTitles ? '生成中…' : '换一批'}
+                    {regeneratingTitles || remoteCoverTitles ? '生成中…' : '再来 3 组'}
                   </button>
                   <button
                     type="button"
                     title="复制选中标题"
+                    disabled={!draft?.titles?.length}
                     className="wb-btn-secondary py-1 px-2.5 text-[11px] whitespace-nowrap shrink-0"
                     onClick={() => copyWorkbenchText(
-                      [draft.titles[coverIndex], draft.cover_subtitles?.[coverIndex]].filter(Boolean).join('\n'),
+                      [draft?.titles?.[shownCoverIndex], draft?.cover_subtitles?.[shownCoverIndex]].filter(Boolean).join('\n'),
                       notify,
                     )}
                   >
@@ -1231,22 +1916,49 @@ export default function BookRecreationPanel({
                   </button>
                 </div>
               </div>
-              <div className="space-y-1.5">
-                {draft.titles.map((title, index) => {
+              {savedSimple && editingVersion && (
+                <div className="grid gap-2">
+                  <label className="text-xs text-slate-700">
+                    封面大字
+                    <input className="wb-input mt-1 w-full" maxLength={32} disabled={savingVersion}
+                      value={versionDraft?.cover_main_title || ''}
+                      onChange={(event) => onVersionDraftChange?.({ ...versionDraft, cover_main_title: event.target.value })} />
+                  </label>
+                  <label className="text-xs text-slate-700">
+                    封面小字
+                    <input className="wb-input mt-1 w-full" maxLength={40} disabled={savingVersion}
+                      value={versionDraft?.cover_sub_title || ''}
+                      onChange={(event) => onVersionDraftChange?.({ ...versionDraft, cover_sub_title: event.target.value })} />
+                  </label>
+                </div>
+              )}
+              <div className="max-h-[175px] overflow-y-auto pr-1 space-y-1">
+                {!draft?.titles?.length && <p className="text-xs text-slate-500">暂无封面标题。</p>}
+                {draft?.titles?.map((title, index) => {
                   const subtitle = draft.cover_subtitles?.[index] || '';
-                  const active = coverIndex === index;
+                  const active = shownCoverIndex === index;
                   return (
                     <label
                       key={index}
-                      className={`flex cursor-pointer items-center gap-2.5 rounded-lg border px-3 py-2 transition ${
+                      className={`flex cursor-pointer items-center gap-2.5 rounded-lg border px-3 py-1.5 transition ${
                         active ? 'border-indigo-500 bg-indigo-50/70' : 'border-slate-200 hover:border-slate-300'
                       }`}
                     >
                       <input
                         type="radio"
                         name="book-recreation-cover"
+                        disabled={off}
                         checked={active}
-                        onChange={() => setCoverIndex(index)}
+                        onChange={() => {
+                          setCoverIndex(index);
+                          updateProject({
+                            intake_info: {
+                              ...(project.intake_info || {}),
+                              cover_main_title: title || '',
+                              cover_sub_title: subtitle || '',
+                            },
+                          });
+                        }}
                         className="h-3.5 w-3.5 shrink-0 accent-indigo-600"
                       />
                       <div className="min-w-0 break-words">
@@ -1266,7 +1978,35 @@ export default function BookRecreationPanel({
                 <span className={`inline-block h-2.5 w-2.5 rounded-full ${trafficLight.dot}`} />
                 <span>合规与节奏体检 · {trafficLight.label}</span>
               </div>
-              <div className="flex flex-wrap gap-2 text-[11px]">
+              <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                {!savedSimple && draftReview && (
+                  reviewDecision ? (
+                    <button
+                      type="button"
+                      onClick={handleResetReviewDecision}
+                      className="rounded border border-slate-300 bg-white px-2 py-0.5 text-[11px] font-medium text-slate-700 hover:bg-slate-50"
+                    >
+                      恢复提醒
+                    </button>
+                  ) : (
+                    <>
+                      <button
+                        type="button"
+                        onClick={handleIgnoreAllReview}
+                        className="rounded border border-slate-300 bg-white px-2 py-0.5 text-[11px] font-semibold text-slate-700 hover:bg-slate-50"
+                      >
+                        一键忽略
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleConfirmAllReview}
+                        className="rounded border border-emerald-300 bg-emerald-50 px-2 py-0.5 text-[11px] font-semibold text-emerald-800 hover:bg-emerald-100"
+                      >
+                        一键确认
+                      </button>
+                    </>
+                  )
+                )}
                 <span>{metrics.chars} 字</span>
                 <span>约 {metrics.estSeconds} 秒</span>
                 <span>均句 {metrics.avgSentence} 字</span>
@@ -1274,7 +2014,7 @@ export default function BookRecreationPanel({
                 {metrics.longCount > 0 && <span className="font-semibold text-amber-800">{metrics.longCount} 段偏长</span>}
               </div>
             </div>
-            {pendingFixes.length > 0 && (
+            {!savedSimple && pendingFixes.length > 0 && (
               <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-indigo-300 bg-indigo-50 px-2.5 py-2 text-xs">
                 <div className="space-y-0.5">
                   <div className="font-semibold text-indigo-900">
@@ -1283,7 +2023,7 @@ export default function BookRecreationPanel({
                   <div className="text-[11px] text-indigo-700">
                     {configStale
                       ? '资料有变动：将从第 2 步重构提纲 → 第 3 步改写 → 第 4 步复查'
-                      : '局部修订：跳过原稿检查，直接从第 3 步改写正文 → 第 4 步复查'}
+                      : '省 Token 修订：确定项本地直接替换（0 Token），其余仅发命中段给托底模型打补丁，跳过整篇 AI 复查'}
                   </div>
                 </div>
                 <div className="flex items-center gap-1.5">
@@ -1305,16 +2045,41 @@ export default function BookRecreationPanel({
                 </div>
               </div>
             )}
-            <div className="max-h-[480px] overflow-y-auto pr-1">
+            {unmatchedParagraph ? <p role="status" className="text-xs">第 {unmatchedParagraph} 段没有可定位的体检记录。</p> : null}
+            <div data-review-scroll className="max-h-[480px] overflow-y-auto pr-1 space-y-2">
+              {draftReview && ((draftReview.findings?.length || 0) + (draftReview.questions?.length || 0)) > 2 && (
+                <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                  {[
+                    ['all', `全部 (${(draftReview.findings?.length || 0) + (draftReview.questions?.length || 0)})`],
+                    ['findings', `需修改 (${draftReview.findings?.length || 0})`],
+                    ['questions', `待核实 (${draftReview.questions?.length || 0})`],
+                  ].map(([k, lbl]) => (
+                    <button
+                      key={k}
+                      type="button"
+                      onClick={() => setReviewFilter(k)}
+                      className={`rounded-md border px-2 py-0.5 font-medium transition ${
+                        reviewFilter === k
+                          ? 'border-indigo-500 bg-indigo-50 text-indigo-800'
+                          : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50'
+                      }`}
+                    >
+                      {lbl}
+                    </button>
+                  ))}
+                </div>
+              )}
               {draftReview && (
                 <ReviewDetails
                   review={draftReview}
-                  pendingFixes={pendingFixes}
-                  onToggleQueueFix={toggleQueueFix}
-                  acked={ackedFindings}
-                  onToggleAck={toggleFindingAck}
-                  onAckAll={ackAllQuestions}
-                  onQueueAll={queueAllQuestions}
+                  pendingFixes={savedSimple ? [] : pendingFixes}
+                  onToggleQueueFix={savedSimple ? undefined : toggleQueueFix}
+                  acked={savedSimple ? {} : ackedFindings}
+                  onToggleAck={savedSimple ? undefined : toggleFindingAck}
+                  onAckAll={savedSimple ? undefined : ackAllQuestions}
+                  onQueueAll={savedSimple ? undefined : queueAllQuestions}
+                  filterMode={reviewFilter}
+                  navigation={reviewNavigation}
                 />
               )}
             </div>
@@ -1327,87 +2092,68 @@ export default function BookRecreationPanel({
         </div>
       </div>
 
-      {/* Action Footer */}
+      {/* Metrics Footer */}
       <div className="flex flex-wrap items-center gap-2 pt-1">
         <span className="mr-auto text-xs text-slate-600">
-          原稿 {sourceLength} 字 · 成稿 {length} 字
+          原稿 {sourceLength} 有效字 · 成稿 {length} 有效字（复制 {copiedCharacterCount} 字符，含标点和换行）
           {sourceLength > 0 && length !== sourceLength && `（${length > sourceLength ? '+' : '−'}${Math.round(Math.abs(length - sourceLength) * 100 / sourceLength)}%）`}
         </span>
-        <div className="relative">
-          <button
-            type="button"
-            className="wb-btn-secondary min-h-[40px] text-xs"
-            onClick={() => setCopyMenuOpen((v) => !v)}
-          >
-            外部复制 ▾
-          </button>
-          {copyMenuOpen && (
-            <div className="absolute right-0 bottom-full z-20 mb-1 w-44 rounded-xl border border-slate-200 bg-white py-1 shadow-lg">
-              <button
-                type="button"
-                className="block w-full px-3 py-2 text-left text-xs text-slate-700 hover:bg-slate-50"
-                onClick={() => {
-                  setCopyMenuOpen(false);
-                  copyWorkbenchText(candidateText, notify);
-                }}
-              >
-                复制字幕正文（正确汉字）
-              </button>
-              <button
-                type="button"
-                className="block w-full px-3 py-2 text-left text-xs text-slate-700 hover:bg-slate-50"
-                onClick={async () => {
-                  setCopyMenuOpen(false);
-                  await navigator.clipboard?.writeText(toTtsHomophoneText(candidateText));
-                  notify?.('已复制配音稿（多音字已转为无歧义谐音）', 'success');
-                }}
-              >
-                复制配音稿（谐音代读）
-              </button>
-            </div>
-          )}
-        </div>
-        <button type="button" className="wb-btn-secondary min-h-[40px] text-xs" disabled={off} onClick={editCandidate}>
-          修改候选
-        </button>
-        {adoptedSelection ? (
-          <button type="button" className="wb-btn-secondary min-h-[40px] text-xs" disabled={off} onClick={onOpenVersions}>
-            查看稿件版本
-          </button>
-        ) : (
-          <button
-            type="button"
-            className={onReturnDraft ? 'wb-btn-secondary min-h-[40px] text-xs' : 'wb-btn-primary min-h-[40px] text-xs'}
-            disabled={off}
-            onClick={() => adopt(false)}
-          >
-            {applied && !project.rewrite_report?.adopted_signature ? '复查所选开头' : (onReturnDraft ? '仅存到文案库' : '采用到工作稿')}
-          </button>
-        )}
-        {onReturnDraft && (
-          <button type="button" className="wb-btn-primary min-h-[40px] text-xs" disabled={off} onClick={() => adopt(true)}>
-            采用并进入视频制作 →
-          </button>
-        )}
       </div>
     </div>
   );
 
   return (
     <section className="wb-card overflow-hidden text-sm text-slate-700" aria-label="图书二创工作区">
+      {!project.id?.startsWith('copy-') && project.cost && (
+        <div className="border-b border-slate-200 px-3.5 py-2">
+          <RecreationCosts cost={project.cost} source={outcome?.source_signature} />
+        </div>
+      )}
+      {backgroundRecreation || regeneratingTitles || remoteCoverTitles ? (
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-indigo-100 bg-indigo-50 px-3 py-2 text-xs text-indigo-900">
+          <span>{backgroundRecreation ? '二创任务' : '封面标题任务'}{activeTask || remoteCoverTitles ? '已提交后台，可切换页面' : '正在提交到后台'}</span>
+          {onShowQueue ? (
+            <button type="button" onClick={onShowQueue} className="wb-btn-secondary px-2 py-0.5 text-xs">查看队列</button>
+          ) : null}
+        </div>
+      ) : null}
       {/* Compact Top Mode Bar with inline Book / Track / Target / Model */}
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 bg-slate-50 px-3.5 py-2">
         <div className="flex flex-wrap items-center gap-2 min-w-0">
           <h3 ref={heading} tabIndex={-1} className="text-sm font-bold text-slate-900 shrink-0">
             {displayedVersion
-              ? `版本详情 · V${displayedVersion.summary.number} ${displayedVersion.summary.name}`
+              ? `${expertMode ? "专业分步版" : "小白一键版"} · V${displayedVersion.summary.number} ${displayedVersion.summary.name}`
               : expertMode
                 ? `专业分步版 · ${mode === 'check' ? '合规检查' : EXPERT_STEPS[view]}`
                 : '小白一键版'}
           </h3>
+          {!onHeaderTipChange && !displayedVersion && configStale && outcome && !busy && (
+            <span
+              className="inline-flex items-center gap-1.5 rounded-lg border border-indigo-200 bg-indigo-50 px-2 py-0.5 text-[11px] font-medium text-indigo-900 shrink-0"
+              title="资料已更新：可点击重生成刷新成稿，或直接采用当前成稿"
+            >
+              <span>资料已更新</span>
+              <button
+                type="button"
+                disabled={off}
+                onClick={() => run(expertMode ? 'source_review' : 'auto', true)}
+                className="rounded bg-indigo-600 px-1.5 py-0.5 text-[10px] font-semibold text-white hover:bg-indigo-700 disabled:opacity-50"
+              >
+                重生成
+              </button>
+              <button
+                type="button"
+                aria-label="忽略提醒"
+                onClick={() => setConfigStale(false)}
+                className="text-indigo-500 hover:text-indigo-800"
+              >
+                ×
+              </button>
+            </span>
+          )}
           {displayedVersion && displayedVersion.detail && (
             <span className="text-xs text-slate-500 shrink-0">
-              · {countChars(editingVersion ? versionDraft?.working_text : displayedVersion.detail.working_text)} 字
+            · {countChars(activeTextForMetrics)} 有效字（复制 {Array.from(activeTextForMetrics || '').length} 字符）
             </span>
           )}
           <div className="flex flex-wrap items-center gap-1.5 text-xs">
@@ -1416,13 +2162,15 @@ export default function BookRecreationPanel({
                 ['', '带货'],
                 ['pure_content', '纯内容'],
               ].map(([val, lbl]) => {
-                const activeGoal = (brief.content_goal || '') === val;
+                const activeGoal = (workingBrief.content_goal ?? brief.content_goal ?? '') === val;
                 return (
                   <button
                     key={val || 'commerce'}
                     type="button"
-                    disabled={off}
-                    onClick={() => updateBrief({ content_goal: val })}
+                    disabled={disabled || busy || savingGoal}
+                    aria-pressed={activeGoal}
+                    title={savedSimple ? '设置下一次改写使用的创作目标' : undefined}
+                    onClick={() => changeContentGoal(val)}
                     className={`rounded-md px-2 py-0.5 text-[11px] font-semibold transition ${
                       activeGoal ? 'bg-teal-600 text-white' : 'text-slate-600 hover:bg-slate-100'
                     }`}
@@ -1432,113 +2180,90 @@ export default function BookRecreationPanel({
                 );
               })}
             </div>
-            {(brief.content_goal || '') !== 'pure_content' && (
               <input
                 aria-label="书名"
                 className="wb-input h-[30px] w-28 sm:w-32 py-0.5 px-2 text-xs"
                 disabled={off}
                 placeholder="书名（选填）"
-                value={project.book_name || ''}
+                value={savedSimple ? savedVersion?.book_name || '' : project.book_name || ''}
                 onChange={(e) => editProject({ book_name: e.target.value })}
               />
-            )}
-            <select
-              aria-label="内容赛道"
-              className="wb-select h-[30px] w-28 sm:w-32 py-0.5 px-2 text-xs"
-              disabled={off}
-              value={brief.track || 'auto'}
-              onChange={(e) => updateBrief({ track: e.target.value })}
-            >
-              {TRACK_OPTIONS.map((opt) => (
-                <option key={opt.value} value={opt.value}>{opt.label}</option>
-              ))}
-            </select>
-            {(() => {
-              const { base, tol } = parseTargetDuration(brief.target);
-              return (
-                <>
-                  <select
-                    aria-label="目标时长"
-                    className="wb-select h-[30px] w-24 py-0.5 px-2 text-xs"
-                    disabled={off}
-                    value={base}
-                    onChange={(e) => updateBrief({ target: formatTargetDuration(e.target.value, tol) })}
-                  >
-                    {DURATION_OPTIONS.map(([val, label]) => (
-                      <option key={val || 'none'} value={val}>{label}</option>
-                    ))}
-                  </select>
-                  {base && (
-                    <select
-                      aria-label="时长浮动范围"
-                      className="wb-select h-[30px] w-24 py-0.5 px-1.5 text-xs"
-                      disabled={off}
-                      value={tol}
-                      onChange={(e) => updateBrief({ target: formatTargetDuration(base, e.target.value) })}
-                    >
-                      {TOLERANCE_OPTIONS.map(([val, label]) => (
-                        <option key={val} value={val}>{label}</option>
-                      ))}
-                    </select>
-                  )}
-                </>
-              );
-            })()}
-            <select
-              aria-label="目标受众"
-              className="wb-select h-[30px] w-28 py-0.5 px-1.5 text-xs"
-              disabled={off}
-              value={brief.audience || '中老年人'}
-              onChange={(e) => updateBrief({ audience: e.target.value })}
-            >
-              {AUDIENCE_OPTIONS.map((aud) => (
-                <option key={aud} value={aud}>{aud}</option>
-              ))}
-              {brief.audience && !AUDIENCE_OPTIONS.includes(brief.audience) && (
-                <option value={brief.audience}>{brief.audience}</option>
-              )}
-            </select>
-            <select
-              aria-label="文案模型"
-              className="wb-select h-[30px] w-36 sm:w-44 py-0.5 px-2 text-xs"
-              disabled={off}
-              value={project.llm_models?.copy || ''}
-              onChange={(e) => {
-                setError('');
-                updateProject({ llm_models: { ...project.llm_models, copy: e.target.value } });
-              }}
-            >
-              <option value="">模型：跟随默认</option>
-              {llmModels.map((m) => <option key={m.value} value={m.value}>{m.label}</option>)}
-            </select>
+            <label className="inline-flex items-center gap-1">
+              <span className="text-[11px] text-slate-500 shrink-0">赛道</span>
+              <select
+                aria-label="内容赛道"
+                className="wb-select h-[30px] w-28 py-0.5 px-2 text-xs"
+                disabled={off}
+                value={brief.track || 'auto'}
+                onChange={(e) => updateBrief({ track: e.target.value })}
+              >
+                {TRACK_OPTIONS.map((opt) => (
+                  <option key={opt.value} value={opt.value}>{opt.label}</option>
+                ))}
+              </select>
+            </label>
+            <label className="inline-flex items-center gap-1">
+              <span className="text-[11px] text-slate-500 shrink-0">时长</span>
+              <select
+                aria-label="目标时长"
+                className="wb-select h-[30px] w-32 py-0.5 px-2 text-xs"
+                disabled={off}
+                value={brief.target || ''}
+                onChange={(e) => updateBrief({ target: e.target.value })}
+              >
+                {MERGED_DURATION_OPTIONS.map(([val, label]) => (
+                  <option key={val || 'none'} value={val}>{label}</option>
+                ))}
+                {brief.target && !MERGED_DURATION_OPTIONS.some(([v]) => v === brief.target) && (
+                  <option value={brief.target}>{brief.target}</option>
+                )}
+              </select>
+            </label>
+            <label className="inline-flex items-center gap-1">
+              <span className="text-[11px] text-slate-500 shrink-0">受众</span>
+              <select
+                aria-label="目标受众"
+                className="wb-select h-[30px] w-24 py-0.5 px-1.5 text-xs"
+                disabled={off}
+                value={brief.audience || '中老年人'}
+                onChange={(e) => updateBrief({ audience: e.target.value })}
+              >
+                {AUDIENCE_OPTIONS.map((aud) => (
+                  <option key={aud} value={aud}>{aud}</option>
+                ))}
+                {brief.audience && !AUDIENCE_OPTIONS.includes(brief.audience) && (
+                  <option value={brief.audience}>{brief.audience}</option>
+                )}
+              </select>
+            </label>
+            <label className="inline-flex items-center gap-1">
+              <span className="text-[11px] text-slate-500 shrink-0">模型</span>
+              <select
+                aria-label="文案模型"
+                className="wb-select h-[30px] w-36 py-0.5 px-2 text-xs"
+                disabled={off}
+                value={project.llm_models?.copy || ''}
+                onChange={(e) => {
+                  setError('');
+                  updateProject({ llm_models: { ...project.llm_models, copy: e.target.value } });
+                }}
+              >
+                <option value="">跟随默认</option>
+                {llmModels.map((m) => <option key={m.value} value={m.value}>{m.label}</option>)}
+              </select>
+            </label>
           </div>
         </div>
         <div className="inline-flex rounded-lg border border-slate-300 bg-white p-0.5 shadow-xs" role="tablist" aria-label="工作模式切换">
-          {hasSavedVersions && onOpenVersions && (
-            <button
-              type="button"
-              role="tab"
-              aria-selected={Boolean(displayedVersion)}
-              onClick={() => onOpenVersions()}
-              className={`min-h-[30px] rounded-md px-2.5 py-1 text-xs font-semibold transition ${
-                displayedVersion
-                  ? 'bg-slate-800 text-white shadow-xs'
-                  : 'text-slate-700 hover:bg-slate-100'
-              }`}
-            >
-              已存版本
-            </button>
-          )}
           <button
             type="button"
             role="tab"
-            aria-selected={!displayedVersion && !expertMode}
+            aria-selected={!expertMode}
             onClick={() => {
-              if (displayedVersion) onShowCandidate?.();
               setExpertMode(false);
             }}
             className={`min-h-[30px] rounded-md px-2.5 py-1 text-xs font-semibold transition ${
-              !displayedVersion && !expertMode
+              !expertMode
                 ? 'bg-emerald-600 text-white shadow-xs'
                 : 'text-slate-700 hover:bg-slate-100'
             }`}
@@ -1548,24 +2273,114 @@ export default function BookRecreationPanel({
           <button
             type="button"
             role="tab"
-            aria-selected={!displayedVersion && expertMode}
+            aria-selected={expertMode}
             onClick={() => {
-              if (displayedVersion) onShowCandidate?.();
               setExpertMode(true);
             }}
             className={`min-h-[30px] rounded-md px-2.5 py-1 text-xs font-semibold transition ${
-              !displayedVersion && expertMode
+              expertMode
                 ? 'bg-indigo-600 text-white shadow-xs'
                 : 'text-slate-700 hover:bg-slate-100'
             }`}
           >
-            专业分步版（1→6步）
+            分步版
           </button>
         </div>
+        {!displayedVersion && draft && (
+          <div className="flex flex-wrap items-center gap-1.5">
+            <button
+              type="button"
+              disabled={off}
+              onClick={editCandidate}
+              className="wb-btn-secondary min-h-[30px] py-1 px-2.5 text-xs"
+            >
+              修改候选
+            </button>
+          </div>
+        )}
+        {savedSimple && savedVersion && (
+          <div className="flex flex-wrap items-center gap-1.5">
+            <button type="button" className="wb-btn-secondary py-1 text-xs" disabled={!activeTextForMetrics?.trim()}
+              onClick={() => copyWorkbenchText(toTtsHomophoneText(activeTextForMetrics), notify, '已复制安全配音稿')}>复制配音</button>
+            <button type="button" className="wb-btn-primary py-1 text-xs" disabled={savingVersion || editingVersion}
+              onClick={onUseSavedVersion}>查看并使用</button>
+          </div>
+        )}
       </div>
 
+      {!displayedVersion && bookProfiles.length > 0 && (detectedBookName || otherBooks.length > 0) && (
+        <section aria-label="原稿识别书目" className="space-y-1 border-b border-slate-200 bg-slate-50 px-3.5 py-2.5 text-xs">
+          <h3 className="font-semibold text-slate-800">原稿识别书目</h3>
+          {detectedBookName && (
+            <p className="text-slate-700">《{detectedBookName}》{detectedBookAuthor ? ` · ${detectedBookAuthor}` : ''}</p>
+          )}
+          {detectedSellingPoints && <p className="whitespace-pre-wrap break-words text-slate-700">{detectedSellingPoints}</p>}
+          {otherBooks.length > 0 && (
+            <p className="break-words text-slate-600">
+              相关书目 {otherBooks.map(([name, author]) => `《${name}》${author ? ` · ${author}` : ''}`).join('、')}
+            </p>
+          )}
+        </section>
+      )}
+      {(() => {
+        const publication = displayedVersion ? displayedVersion.detail : draft;
+        const hasSourceVideo = Boolean(project.source_video?.description || project.source_video?.tags?.length);
+        const hasPublication = Boolean(publication?.video_description || publication?.video_tags?.length);
+        if (!hasSourceVideo && !hasPublication) return null;
+        const pubTags = (publication?.video_tags || []).map((tag) => `#${tag}`).join(' ');
+        const srcTags = (project.source_video?.tags || []).map((tag) => `#${tag}`).join(' ');
+        const quickCopyText = hasPublication
+          ? [publication?.video_description, pubTags].filter(Boolean).join('\n\n')
+          : [project.source_video?.description, srcTags].filter(Boolean).join('\n\n');
+        return (
+          <details className="group border-b border-slate-200 bg-slate-50/50 px-3.5 py-2 text-xs">
+            <summary className="flex cursor-pointer list-none items-center justify-between gap-2 font-semibold text-slate-700 select-none">
+              <span className="inline-flex items-center gap-1.5">
+                <span className="text-[10px] text-slate-500 transition-transform group-open:rotate-90">▶</span>
+                <span>简介与话题</span>
+                <span className="font-normal text-slate-500">
+                  {hasPublication && hasSourceVideo ? '（含发布简介与原视频参考）' : hasPublication ? '（发布简介）' : '（原视频参考）'}
+                </span>
+              </span>
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  copyWorkbenchText(quickCopyText, notify, '简介和话题已复制');
+                }}
+                title="复制简介和话题"
+                className="wb-btn-secondary min-h-[26px] px-2.5 py-0.5 text-[11px] font-medium"
+              >
+                复制简介
+              </button>
+            </summary>
+            <div className="mt-2.5 space-y-2.5 border-t border-slate-200/70 pt-2.5">
+              {hasPublication && (
+                <div className="space-y-1 rounded-lg bg-emerald-50/40 p-2.5">
+                  <div className="font-semibold text-slate-800">发布简介</div>
+                  {publication.video_description && (
+                    <p className="whitespace-pre-wrap break-words text-slate-700">{publication.video_description}</p>
+                  )}
+                  {pubTags && <p className="break-words text-indigo-700">{pubTags}</p>}
+                </div>
+              )}
+              {hasSourceVideo && (
+                <div className="space-y-1 rounded-lg bg-white p-2.5 border border-slate-200/80">
+                  <div className="font-semibold text-slate-700">原视频简介与话题</div>
+                  {project.source_video?.description && (
+                    <p className="max-h-36 overflow-y-auto whitespace-pre-wrap break-words text-slate-600">{project.source_video.description}</p>
+                  )}
+                  {srcTags && <p className="break-words text-indigo-700">{srcTags}</p>}
+                </div>
+              )}
+            </div>
+          </details>
+        );
+      })()}
+
       {/* Expert 6-Step Nav (compact single-row rail) */}
-      {expertMode && (mode === 'recreate' || displayedVersion) && (
+      {expertMode && mode === 'recreate' && !displayedVersion && (
         <nav className="border-b border-slate-200 bg-slate-50/70 px-3.5 py-2" aria-label="图书二创步骤">
           <ol className="grid grid-cols-3 gap-1.5 sm:grid-cols-6">
             {EXPERT_STEPS.map((step, index) => (
@@ -1602,9 +2417,9 @@ export default function BookRecreationPanel({
       )}
 
       {/* Persistent 4-Step Progress Rail for Simple Mode */}
-      {!displayedVersion && !expertMode && (
+      {!expertMode && (
         <div
-          role={busy ? 'status' : undefined}
+          role={(busy && !savedSimple) ? 'status' : undefined}
           aria-label="二创执行进度"
           className={`border-b px-3.5 py-2 space-y-1.5 ${
             busy ? 'border-emerald-200 bg-emerald-50/80' : 'border-slate-200 bg-slate-50/60'
@@ -1614,27 +2429,33 @@ export default function BookRecreationPanel({
             <div className="grid flex-1 min-w-[320px] grid-cols-4 gap-1.5">
               {SIMPLE_PROGRESS_STEPS.map((label, idx) => {
                 const activeIdx = mapSimpleStepIndex(taskProgress.phase, taskProgress.percent);
-                const hasOutcomeDone = !busy && Boolean(
+                const hasOutcomeDone = Boolean(
                   (idx === 0 && sourceReview)
-                  || (idx === 1 && (outline || analysis || draft))
+                  || (idx === 1 && (outline || (analysis && (mode !== 'recreate' || !backgroundRecreation))))
                   || (idx === 2 && draft)
                   || (idx === 3 && draftReview),
                 );
-                const isBlockedStep = !busy && idx === 3 && Boolean(draftReview?.blocked);
-                const isRunningCurrent = busy && idx === activeIdx;
-                const isRunningDone = busy && idx < activeIdx;
+                const isBlockedStep = (!busy || savedSimple) && idx === 3 && Boolean(draftReview?.blocked);
+                const isRunningCurrent = busy && !savedSimple && idx === activeIdx;
                 const isInspecting = inspectStep === idx;
+                const opensOutline = idx === 1 && Boolean(outline);
                 return (
                   <button
                     key={label}
                     type="button"
-                    onClick={() => setInspectStep((cur) => (cur === idx ? null : idx))}
-                    title="点击查看本步已保存结果或单独重跑"
+                    onClick={() => {
+                      if (opensOutline) {
+                        setInspectStep(null);
+                        openOutline();
+                      } else {
+                        setInspectStep((cur) => (cur === idx ? null : idx));
+                      }
+                    }}
+                    aria-haspopup={opensOutline ? 'dialog' : undefined}
+                    title={opensOutline ? '查看完整提纲' : savedSimple ? '查看本步已保存结果' : '点击查看本步已保存结果或单独重跑'}
                     className={`flex items-center justify-center gap-1 rounded-md border px-2 py-1 text-[11px] font-semibold transition cursor-pointer ${
                       isRunningCurrent
                         ? 'border-emerald-600 bg-emerald-600 text-white shadow-xs'
-                        : isRunningDone
-                          ? 'border-emerald-200 bg-emerald-100 text-emerald-800'
                           : isBlockedStep
                             ? 'border-amber-300 bg-amber-50 text-amber-900 hover:bg-amber-100/70'
                             : hasOutcomeDone
@@ -1643,7 +2464,7 @@ export default function BookRecreationPanel({
                     } ${isInspecting ? 'ring-2 ring-indigo-500 ring-offset-1' : ''}`}
                   >
                     <span>
-                      {(isRunningDone || (hasOutcomeDone && !isBlockedStep)) ? '✓' : `${idx + 1}.`}
+                      {(hasOutcomeDone && !isBlockedStep) ? '✓' : `${idx + 1}.`}
                     </span>
                     <span className="truncate">{label}</span>
                   </button>
@@ -1651,7 +2472,7 @@ export default function BookRecreationPanel({
               })}
             </div>
             <div className="flex items-center gap-2 text-xs font-semibold shrink-0">
-              {busy ? (
+              {(busy && !savedSimple) ? (
                 <>
                   <span className="text-emerald-900">{stage || '正在改写爆款文案…'}</span>
                   <span className="rounded bg-emerald-600 px-1.5 py-0.5 text-[11px] text-white">
@@ -1667,7 +2488,7 @@ export default function BookRecreationPanel({
               )}
             </div>
           </div>
-          {busy && (
+          {(busy && !savedSimple) && (
             <div className="h-1.5 w-full overflow-hidden rounded-full bg-emerald-200/70">
               <div
                 className="h-full rounded-full bg-emerald-600 transition-all duration-300"
@@ -1675,11 +2496,66 @@ export default function BookRecreationPanel({
               />
             </div>
           )}
+          {outline && (
+            <dialog
+              ref={outlineDialogRef}
+              aria-label="拆解提纲"
+              className="fixed left-1/2 top-1/2 m-0 h-fit max-h-[85dvh] w-[calc(100%-2rem)] max-w-3xl -translate-x-1/2 -translate-y-1/2 overflow-hidden rounded-xl bg-white p-0 text-slate-900 shadow-xl backdrop:bg-slate-950/45"
+            >
+              <div className="flex max-h-[85dvh] flex-col">
+                <h2 className="shrink-0 border-b border-slate-200 px-5 py-4 text-base font-bold sm:px-7">拆解提纲</h2>
+                <div data-outline-scroll className="min-h-0 space-y-5 overflow-y-auto overscroll-contain px-5 py-5 text-sm leading-7 sm:px-7">
+                  {outline.angle && (
+                    <section>
+                      <h3 className="mb-1 font-semibold">新切口</h3>
+                      <p className="whitespace-pre-wrap break-words text-slate-700">{outline.angle}</p>
+                    </section>
+                  )}
+                  {outline.beats?.length > 0 && (
+                    <section>
+                      <h3 className="mb-1 font-semibold">段落安排 <span className="ml-2 text-xs font-normal text-slate-600">共 {outline.beats.length} 段</span></h3>
+                      <ol className="divide-y divide-slate-200">
+                        {outline.beats.map((beat, index) => (
+                          <li key={index} className="grid grid-cols-[3ch_minmax(0,1fr)] gap-2 py-2.5">
+                            <span className="font-semibold tabular-nums text-indigo-700">{index + 1}.</span>
+                            <span className="whitespace-pre-wrap break-words text-slate-700">{beat}</span>
+                          </li>
+                        ))}
+                      </ol>
+                    </section>
+                  )}
+                  {outline.closing && (
+                    <section>
+                      <h3 className="mb-1 font-semibold">收尾承接</h3>
+                      <p className="whitespace-pre-wrap break-words text-slate-700">{outline.closing}</p>
+                    </section>
+                  )}
+                </div>
+                <div className="flex shrink-0 flex-wrap items-center justify-end gap-2 border-t border-slate-200 px-5 py-3 sm:px-7">
+                  <button
+                    type="button"
+                    disabled={off || !sourceReview}
+                    title={!sourceReview ? '请先完成第 1 步检查原稿' : undefined}
+                    onClick={() => {
+                      outlineDialogRef.current.close();
+                      run('outline', true);
+                    }}
+                    className="wb-btn-secondary"
+                  >
+                    重新设计提纲
+                  </button>
+                  <button type="button" autoFocus className="wb-btn-primary" onClick={() => outlineDialogRef.current.close()}>
+                    关闭
+                  </button>
+                </div>
+              </div>
+            </dialog>
+          )}
           {inspectStep !== null && (
             <div className="rounded-lg border border-indigo-200 bg-white p-3 text-xs space-y-2 shadow-xs">
               <div className="flex items-center justify-between gap-2">
                 <span className="font-bold text-slate-900">
-                  第 {inspectStep + 1} 步：{SIMPLE_PROGRESS_STEPS[inspectStep]}（已自动保存数据）
+                  第 {inspectStep + 1} 步：{SIMPLE_PROGRESS_STEPS[inspectStep]}
                 </span>
                 <button
                   type="button"
@@ -1710,32 +2586,30 @@ export default function BookRecreationPanel({
                       onClick={() => run('source_review', Boolean(sourceReview))}
                       className="wb-btn-secondary py-1 px-2.5 text-[11px]"
                     >
-                      {sourceReview ? '重新检查原稿' : '单独执行第 1 步：检查原稿'}
+                      {sourceReview ? '重新检查原稿' : '检查原稿'}
                     </button>
                   </div>
                 </div>
               )}
               {inspectStep === 1 && (
                 <div className="space-y-2">
-                  {outline ? (
-                    <div className="space-y-1 text-slate-700">
-                      <div><span className="font-semibold text-slate-900">新切口：</span>{outline.angle}</div>
-                      <div><span className="font-semibold text-slate-900">段落安排：</span>{outline.beats?.length || 0} 段（{outline.beats?.slice(0, 3).join(' → ')}{outline.beats?.length > 3 ? '…' : ''}）</div>
-                    </div>
-                  ) : analysis ? (
+                  {analysis && !outline ? (
                     <p className="text-slate-700">已完成爆款拆解：{analysis.summary}</p>
-                  ) : (
+                  ) : !outline && (
                     <p className="text-slate-500">尚未生成提纲。</p>
                   )}
                   <div className="flex justify-end">
                     <button
                       type="button"
-                      disabled={off || !sourceReview}
-                      title={!sourceReview ? '请先完成第 1 步检查原稿' : undefined}
-                      onClick={() => run('outline', Boolean(outline))}
+                      disabled={!outline && (off || !sourceReview)}
+                      title={!outline && !sourceReview ? '请先完成第 1 步检查原稿' : undefined}
+                      onClick={() => {
+                        if (outline) openOutline();
+                        else run('outline');
+                      }}
                       className="wb-btn-secondary py-1 px-2.5 text-[11px]"
                     >
-                      {outline ? '重新设计提纲' : '生成第 2 步提纲'}
+                      {outline ? '查看提纲' : '生成提纲'}
                     </button>
                   </div>
                 </div>
@@ -1744,7 +2618,7 @@ export default function BookRecreationPanel({
                 <div className="space-y-2">
                   {draft ? (
                     <p className="text-slate-700">
-                      已生成成稿（共 {metrics.chars} 字，{draft.hooks?.length || 0} 个备选开头，{draft.paragraphs?.length || 0} 段正文），下方已可直接预览与微调。
+                      已生成成稿（共 {metrics.chars} 字，{draft.hooks?.length || 0} 个备选开头，{draft.paragraphs?.length || 0} 段正文），可查看下方正文预览。
                     </p>
                   ) : (
                     <p className="text-slate-500">尚未生成改写正文。</p>
@@ -1757,7 +2631,7 @@ export default function BookRecreationPanel({
                       onClick={() => run('write_draft', true)}
                       className="wb-btn-secondary py-1 px-2.5 text-[11px]"
                     >
-                      {draft ? '重新改写正文' : '生成第 3 步正文'}
+                      {draft ? '重新改写正文' : '生成正文'}
                     </button>
                   </div>
                 </div>
@@ -1777,7 +2651,7 @@ export default function BookRecreationPanel({
                       onClick={() => run('draft_review', Boolean(draftReview))}
                       className="wb-btn-secondary py-1 px-2.5 text-[11px]"
                     >
-                      {draftReview ? '重新复查成稿' : '执行第 4 步复查'}
+                      {draftReview ? '重新复查成稿' : '复查成稿'}
                     </button>
                   </div>
                 </div>
@@ -1802,20 +2676,6 @@ export default function BookRecreationPanel({
           </div>
         )}
 
-        {!displayedVersion && configStale && outcome && !busy && (
-          <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-indigo-200 bg-indigo-50 px-4 py-2.5 text-sm text-indigo-900">
-            <span>资料已更新，点击重新生成成稿</span>
-            <button
-              type="button"
-              disabled={off}
-              onClick={() => run(expertMode ? 'source_review' : 'auto', true)}
-              className="wb-btn-primary min-h-[38px] text-xs"
-            >
-              重新生成成稿
-            </button>
-          </div>
-        )}
-
         {/* Expert mode progress bar when running */}
         {!displayedVersion && expertMode && busy && (
           <div role="status" className="rounded-xl border border-indigo-200 bg-indigo-50/70 px-4 py-2.5 space-y-1.5">
@@ -1833,23 +2693,12 @@ export default function BookRecreationPanel({
         )}
 
         {/* Displayed Saved Version (view & in-place edit) */}
-        {displayedVersion && (
+        {displayedVersion && expertMode && (
           <div className="space-y-3">
             {displayedVersion.detail?.review_stale && (
-              <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-200 bg-amber-50 px-4 py-2.5 text-sm text-amber-900">
-                <span>该版本正文已手动修改，建议重新做一次合规复查。</span>
-                <button
-                  type="button"
-                  disabled={busy || savingVersion}
-                  onClick={() => {
-                    onShowCandidate?.();
-                    run('source_review', true);
-                  }}
-                  className="wb-btn-secondary min-h-[38px] text-xs"
-                >
-                  快速复查
-                </button>
-              </div>
+              <p className="rounded-xl border border-amber-200 bg-amber-50 px-4 py-2.5 text-sm text-amber-900">
+                正文已修改，现有复查结果对应修改前的正文。
+              </p>
             )}
 
             {displayedVersion.detail ? (
@@ -1907,49 +2756,9 @@ export default function BookRecreationPanel({
                   </div>
                 </div>
               ) : (
-                <div className="grid gap-5 xl:grid-cols-12 items-start">
-                  <div className="xl:col-span-8">
-                    <ShotTextBox
-                      text={displayedVersion.detail.working_text}
-                      largeText={largeText}
-                      onToggleLarge={() => setLargeText((v) => !v)}
-                    />
-                  </div>
-                  <div className="xl:col-span-4 space-y-3">
-                    <div className="rounded-xl border border-slate-200 bg-slate-50 p-4 space-y-2 text-xs text-slate-700">
-                      <div className="text-sm font-bold text-slate-900">版本体检摘要</div>
-                      <div className="grid grid-cols-2 gap-2 pt-1">
-                        <div className="rounded-lg bg-white p-2.5 border border-slate-200">
-                          <div className="text-slate-500">有效字数</div>
-                          <div className="mt-0.5 text-base font-bold text-slate-900">{metrics.chars} 字</div>
-                        </div>
-                        <div className="rounded-lg bg-white p-2.5 border border-slate-200">
-                          <div className="text-slate-500">预估时长</div>
-                          <div className="mt-0.5 text-base font-bold text-slate-900">{metrics.estSeconds} 秒</div>
-                        </div>
-                        <div className="rounded-lg bg-white p-2.5 border border-slate-200">
-                          <div className="text-slate-500">平均句长</div>
-                          <div className="mt-0.5 text-base font-bold text-slate-900">{metrics.avgSentence} 字</div>
-                        </div>
-                        <div className="rounded-lg bg-white p-2.5 border border-slate-200">
-                          <div className="text-slate-500">自然段数</div>
-                          <div className="mt-0.5 text-base font-bold text-slate-900">{metrics.shotCount} 段</div>
-                        </div>
-                      </div>
-                    </div>
-                    {(displayedVersion.detail.cover_main_title || displayedVersion.detail.cover_sub_title) && (
-                      <div className="rounded-xl border border-slate-200 bg-slate-50 p-4 text-sm space-y-1">
-                        <div className="text-xs font-semibold text-slate-500">配套封面标题</div>
-                        {displayedVersion.detail.cover_main_title && (
-                          <div className="font-bold text-slate-900">{displayedVersion.detail.cover_main_title}</div>
-                        )}
-                        {displayedVersion.detail.cover_sub_title && (
-                          <div className="text-xs text-slate-600">{displayedVersion.detail.cover_sub_title}</div>
-                        )}
-                      </div>
-                    )}
-                  </div>
-                </div>
+                <SavedRecreationWorkspace key={displayedVersion.summary.id} version={displayedVersion.detail}
+                  expertMode={expertMode} largeText={largeText} onToggleLarge={() => setLargeText((value) => !value)}
+                  onUse={onUseSavedVersion} saving={savingVersion} />
               )
             ) : displayedVersion.error ? (
               <p role="alert" className="text-rose-800">{displayedVersion.error}</p>
@@ -1960,16 +2769,18 @@ export default function BookRecreationPanel({
         )}
 
         {/* SIMPLE 3-STEP MODE (Widescreen Left-Right Split) */}
-        {!displayedVersion && !expertMode && (
-          <div className="grid gap-6 xl:grid-cols-12 items-start">
+        {!expertMode && (
+          <div aria-label="小白一键版工作区" className="grid gap-6 xl:grid-cols-12 items-start">
+            {savedSimple && !savedVersion && <p className="xl:col-span-12 text-sm text-slate-600" role={displayedVersion.error ? 'alert' : 'status'}>{displayedVersion.error || '正在读取所选版本…'}</p>}
+            {savedVersion?.review_stale && <p className="xl:col-span-12 rounded-lg bg-amber-50 p-2 text-xs text-amber-900">正文已修改，复查结果对应修改前的正文。</p>}
             {/* Left Column: Step 1 Source + Book/Track + Optional Details */}
-            <div className="space-y-4 xl:col-span-5">
+            <fieldset disabled={savedSimple} className="min-w-0 space-y-4 xl:col-span-5">
               <div className="space-y-2">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <label htmlFor="simple-source-text" className="text-base font-bold text-slate-900">
                     ① 粘贴参考原稿
                   </label>
-                  {project.draft_text?.trim() && (
+                  {!savedSimple && project.draft_text?.trim() && (
                     <select
                       aria-label="选择稿件来源"
                       className="wb-select min-h-[40px] text-xs"
@@ -1991,7 +2802,7 @@ export default function BookRecreationPanel({
                   value={source || ''}
                   onChange={(e) => editProject({ [sourceMode === 'original' ? 'source_text' : 'draft_text']: e.target.value })}
                   placeholder="把爆款参考文案或原稿粘贴到这里…"
-                  className="wb-input min-h-[380px] lg:min-h-[440px] w-full text-[16px] leading-relaxed"
+                  className="wb-input min-h-[260px] lg:min-h-[300px] w-full text-[15px] leading-relaxed"
                 />
                 {Boolean(corrections.length) && (
                   <div className="rounded-xl border border-emerald-200 bg-emerald-50/70 p-3 text-sm">
@@ -2022,12 +2833,12 @@ export default function BookRecreationPanel({
 
               {(brief.content_goal || '') === 'pure_content' ? (
                 <div className="rounded-xl border border-teal-200 bg-teal-50/70 px-3.5 py-2.5 text-xs text-teal-900">
-                  当前为「纯内容（不带货）」模式：不引入书籍、卖点与购买入口，体检与改写不再纠结书目和来源。
+                  纯内容稿无需填写购买入口。检查原稿后可查看识别出的书名、作者和书籍看点。
                 </div>
               ) : (
-              <div className="rounded-xl border border-slate-200 bg-slate-50/40 p-3.5 space-y-3">
+              <div className="rounded-xl border border-slate-200 bg-slate-50/40 p-2.5 space-y-1.5">
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <span className="text-sm font-bold text-slate-800">补充卖点与购买入口</span>
+                  <span className="text-xs font-bold text-slate-800">补充卖点与购买入口</span>
                   {(() => {
                     const detected = extractBookAndAuthor(source);
                     const needBook = detected.book && !String(project.book_name || '').trim();
@@ -2041,7 +2852,7 @@ export default function BookRecreationPanel({
                           if (needBook) editProject({ book_name: detected.book });
                           if (needAuthor) updateBrief({ author: detected.author });
                         }}
-                        className="rounded-full border border-indigo-200 bg-indigo-50 px-2.5 py-0.5 text-[11px] font-semibold text-indigo-700 hover:bg-indigo-100"
+                        className="rounded-full border border-indigo-200 bg-indigo-50 px-2 py-0.5 text-[11px] font-semibold text-indigo-700 hover:bg-indigo-100"
                       >
                         从原稿识别：{needBook ? `《${detected.book}》` : ''}{needAuthor ? ` · ${detected.author}` : ''} · 一键填入
                       </button>
@@ -2049,60 +2860,54 @@ export default function BookRecreationPanel({
                   })()}
                 </div>
 
-                {/* 1. 购买入口优先 */}
-                <div className="space-y-1.5">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <span className="text-xs font-semibold text-slate-700">实际购买入口：</span>
-                    {PURCHASE_ENTRY_PRESETS.map((preset) => (
-                      <button
-                        key={preset}
-                        type="button"
-                        disabled={off}
-                        onClick={() => updateBrief({ purchase_entry: preset })}
-                        className={`rounded-lg border px-2.5 py-1 text-xs font-semibold transition ${
-                          brief.purchase_entry === preset
-                            ? 'border-indigo-500 bg-indigo-50 text-indigo-800'
-                            : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-50'
-                        }`}
-                      >
-                        {preset}
-                      </button>
-                    ))}
-                  </div>
+                {/* 1. 购买入口优先（单行紧凑） */}
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="text-[11px] font-semibold text-slate-700 shrink-0">购买入口：</span>
+                  {PURCHASE_ENTRY_PRESETS.map((preset) => (
+                    <button
+                      key={preset}
+                      type="button"
+                      disabled={off}
+                      onClick={() => updateBrief({ purchase_entry: preset })}
+                      className={`rounded-md border px-2 py-0.5 text-[11px] font-semibold transition ${
+                        brief.purchase_entry === preset
+                          ? 'border-indigo-500 bg-indigo-50 text-indigo-800'
+                          : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-50'
+                      }`}
+                    >
+                      {preset}
+                    </button>
+                  ))}
                   <input
-                    className="wb-input min-h-[34px] w-full text-xs"
+                    className="wb-input h-[28px] flex-1 min-w-[130px] py-0.5 text-xs"
                     maxLength={500}
                     disabled={off}
-                    placeholder="选择上方入口或自定义（如：橱窗 / 左下角购买链接）"
+                    placeholder="选左侧或自填（选橱窗自动提炼卖点）"
                     value={brief.purchase_entry || ''}
                     onChange={(e) => updateBrief({ purchase_entry: e.target.value })}
                   />
-                  <p className="text-[11px] text-slate-500">
-                    提示：选「橱窗」时，AI 会自动从原文提炼真实卖点并用自然口播话术引导。
-                  </p>
                 </div>
 
-                {/* 2. 核心卖点 */}
-                <label className="block space-y-1">
-                  <span className="text-xs font-semibold text-slate-700">已核实的卖点（留空自动从原文提炼）</span>
-                  <textarea
-                    className="wb-input w-full text-xs"
-                    rows={2}
+                {/* 2. 核心卖点（单行紧凑） */}
+                <label className="flex items-center gap-1.5">
+                  <span className="text-[11px] font-semibold text-slate-700 shrink-0">核心卖点：</span>
+                  <input
+                    className="wb-input h-[28px] flex-1 py-0.5 text-xs"
                     maxLength={1200}
                     disabled={off}
-                    placeholder="留空时，AI 会自动从原稿提炼真实主题价值与卖点"
+                    placeholder="留空自动从原文提炼真实卖点"
                     value={brief.selling_points || ''}
                     onChange={(e) => updateBrief({ selling_points: e.target.value })}
                   />
                 </label>
 
                 {/* 3. 作者与商品版本 */}
-                <div className="grid gap-2.5 sm:grid-cols-2">
+                <div className="grid gap-1.5 sm:grid-cols-2">
                   {BRIEF_EXTRA_FIELDS.map(([key, label, limit]) => (
-                    <label key={key} className="block space-y-1">
-                      <span className="text-xs text-slate-700">{label}</span>
+                    <label key={key} className="flex items-center gap-1.5">
+                      <span className="text-[11px] text-slate-600 shrink-0">{label}</span>
                       <input
-                        className="wb-input min-h-[36px] w-full text-xs"
+                        className="wb-input h-[28px] min-w-0 flex-1 py-0.5 text-xs"
                         disabled={off}
                         value={brief[key] || ''}
                         maxLength={limit}
@@ -2121,235 +2926,279 @@ export default function BookRecreationPanel({
                       onClick={() => run('auto', false)}
                       className="wb-btn-secondary py-1 px-2.5 text-xs"
                     >
-                      保存资料并补齐带货收尾
+                      保存并补齐带货
                     </button>
                   </div>
                 )}
               </div>
               )}
-            </div>
 
-            {/* Right Column: Step 2 Mode + Step 3 CTA + Results */}
-            <div className="space-y-5 xl:col-span-7">
-
-            {/* Step 2: 4+4 mode cards, mode-specific inputs, book name, 4-track selector */}
-            <div className="space-y-3">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <span className="block text-base font-bold text-slate-900">② 选择怎么处理</span>
-                <button
-                  type="button"
-                  onClick={() => setShowMoreModes((v) => !v)}
-                  className="text-xs font-semibold text-indigo-700 hover:underline"
-                >
-                  {showMoreModes ? '收起进阶玩法 ▴' : '更多爆款玩法（翻新 / 借壳 / 拆解 / 复盘）▾'}
-                </button>
-              </div>
-              <div className="grid grid-cols-2 gap-2 lg:grid-cols-4">
-                {PRIMARY_MODES.map((m) => (
+              {/* Step 2: Compact 4-column mode pills + top-right CTA */}
+              <div className="space-y-2 rounded-xl border border-slate-200 bg-slate-50/40 p-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-sm font-bold text-slate-900">② 选择怎么处理</span>
+                    <button
+                      type="button"
+                      onClick={() => setShowMoreModes((v) => !v)}
+                      className="text-[11px] font-semibold text-indigo-700 hover:underline"
+                    >
+                      {showMoreModes ? '收起进阶 ▴' : '更多玩法 ▾'}
+                    </button>
+                  </div>
                   <button
-                    key={m.value}
                     type="button"
-                    title={m.desc}
-                    disabled={off}
-                    onClick={() => { setMode(m.value); markFieldChanged(); }}
-                    className={`rounded-lg border px-2.5 py-2 text-left transition ${
-                      mode === m.value
-                        ? 'border-emerald-500 bg-emerald-50/70 ring-1 ring-emerald-500'
-                        : 'border-slate-200 bg-white hover:border-slate-300'
-                    }`}
+                    disabled={
+                      off
+                      || (mode === 'iterate'
+                        ? !source?.trim() && !Object.values(publishData).some((v) => String(v || '').trim())
+                        : !source?.trim())
+                      || (mode === 'transfer' && !brief.transfer_target?.trim())
+                    }
+                    onClick={() => run('auto', Boolean(outcome))}
+                    className="inline-flex min-h-[32px] shrink-0 items-center justify-center rounded-lg bg-emerald-600 px-3 py-1 text-xs font-bold text-white shadow-xs transition hover:bg-emerald-700 disabled:cursor-not-allowed disabled:opacity-50"
                   >
-                    <div className="text-xs font-bold text-slate-900 truncate">{m.title}</div>
-                    <div className="mt-0.5 text-[11px] text-slate-500 truncate">{m.desc}</div>
+                    {busy
+                      ? `${stage || '生成中…'} (${Math.round(taskProgress.percent || 0)}%)`
+                      : (mode === 'recreate' && outcome?.draft ? '换新提纲重写' : (MODE_CTA_LABEL[mode] || '一键改写爆款'))}
                   </button>
-                ))}
-              </div>
-
-              {(showMoreModes || MORE_MODES.some((m) => m.value === mode)) && (
-                <div className="grid grid-cols-2 gap-2 rounded-lg border border-slate-200 bg-slate-50/70 p-2 lg:grid-cols-4">
-                  {MORE_MODES.map((m) => (
+                </div>
+                <div className="grid grid-cols-2 gap-1.5">
+                  {PRIMARY_MODES.map((m) => (
                     <button
                       key={m.value}
                       type="button"
                       title={m.desc}
                       disabled={off}
                       onClick={() => { setMode(m.value); markFieldChanged(); }}
-                      className={`rounded-lg border px-2.5 py-1.5 text-left transition ${
+                      className={`rounded-lg border px-2 py-1.5 text-left transition ${
                         mode === m.value
-                          ? 'border-indigo-500 bg-indigo-50/80 ring-1 ring-indigo-500'
-                          : 'border-slate-200 bg-white hover:border-slate-300'
+                          ? 'border-emerald-500 bg-emerald-50/70 ring-1 ring-emerald-500 text-emerald-900'
+                          : 'border-slate-200 bg-white text-slate-800 hover:border-slate-300'
                       }`}
                     >
-                      <div className="text-xs font-bold text-slate-900 truncate">{m.title}</div>
-                      <div className="mt-0.5 text-[11px] text-slate-500 truncate">{m.desc}</div>
+                      <div className="text-xs font-bold truncate">{m.title}</div>
+                      <div className="mt-0.5 text-[10px] text-slate-500 truncate">{m.desc}</div>
                     </button>
                   ))}
                 </div>
-              )}
 
-              {mode === 'self_retest' && (
-                <div className="flex flex-wrap gap-3 rounded-xl border border-indigo-200 bg-indigo-50/50 p-3 text-sm">
-                  <span className="font-semibold text-indigo-950">翻新策略：</span>
-                  {[
-                    ['same_product_new_angle', '同品换切口（换进入视角与案例）'],
-                    ['new_case_same_frame', '换案例留框架（保留钩子机制换新故事）'],
-                  ].map(([val, label]) => (
-                    <label key={val} className="flex items-center gap-1.5 cursor-pointer">
-                      <input
-                        type="radio"
-                        name="retest-strategy"
-                        checked={(brief.retest_strategy || 'same_product_new_angle') === val}
-                        onChange={() => updateBrief({ retest_strategy: val })}
-                        className="accent-indigo-600"
-                      />
-                      <span>{label}</span>
-                    </label>
-                  ))}
-                </div>
-              )}
-
-              {mode === 'transfer' && (
-                <label className="block space-y-1 rounded-xl border border-indigo-200 bg-indigo-50/50 p-3">
-                  <span className="text-sm font-semibold text-indigo-950">要换成的书名 / 人物 / 新案例（必填）</span>
-                  <input
-                    className="wb-input min-h-[44px] w-full text-base"
-                    disabled={off}
-                    maxLength={300}
-                    placeholder="例如：换成《曾国藩家书》里给子女写信教分寸的案例"
-                    value={brief.transfer_target || ''}
-                    onChange={(e) => updateBrief({ transfer_target: e.target.value })}
-                  />
-                </label>
-              )}
-
-              {mode === 'recreate' && (
-                <div className="flex flex-wrap items-center gap-3 rounded-xl border border-slate-200 bg-slate-50/80 px-3.5 py-2.5 text-xs">
-                  <span className="font-semibold text-slate-800">分集位置：</span>
-                  {[
-                    ['', '自动识别'],
-                    ['single', '单集完整'],
-                    ['part1', '上集（末尾留悬念）'],
-                    ['part2', '下集（钩子+前情桥）'],
-                  ].map(([val, label]) => (
-                    <label key={val || 'auto'} className="flex items-center gap-1.5 cursor-pointer text-slate-700">
-                      <input
-                        type="radio"
-                        name="episode-position"
-                        checked={(brief.episode_position || '') === val}
-                        onChange={() => updateBrief({ episode_position: val })}
-                        className="accent-indigo-600"
-                      />
-                      <span>{label}</span>
-                    </label>
-                  ))}
-                  {!(brief.episode_position || '') && (
-                    <span className="ml-auto rounded-full bg-indigo-50 border border-indigo-200 px-2.5 py-0.5 text-[11px] font-semibold text-indigo-700">
-                      当前自动识别：{(
-                        /上集(?:说到|讲到|提到)|接着上集|接上集|上一集(?:说到|讲到)/.test((source || '').trim().slice(0, 160))
-                        || /(?:[-—_·\s]下|[（(]下集?[）)]|下集)$/.test((project.title || '').trim())
-                      ) ? '下集（将保留前情桥）' : (
-                        /下集(?:再说|接着|继续|分解|咱们|见)|看下集|下回分解/.test((source || '').trim().slice(-180))
-                        || /(?:[-—_·\s]上|[（(]上集?[）)]|上集)$/.test((project.title || '').trim())
-                      ) ? '上集（末尾留悬念）' : '单集完整'}
-                    </span>
-                  )}
-                </div>
-              )}
-
-              {mode === 'series' && (
-                <div className="flex flex-wrap items-center gap-4 rounded-xl border border-indigo-200 bg-indigo-50/50 p-3 text-sm">
-                  <span className="font-semibold text-indigo-950">系列集数：</span>
-                  {[['2', '上下两集'], ['3', '上中下三集']].map(([val, label]) => (
-                    <label key={val} className="flex items-center gap-1.5 cursor-pointer">
-                      <input
-                        type="radio"
-                        name="series-episodes"
-                        checked={(brief.series_episodes || '2') === val}
-                        onChange={() => updateBrief({ series_episodes: val })}
-                        className="accent-indigo-600"
-                      />
-                      <span>{label}</span>
-                    </label>
-                  ))}
-                </div>
-              )}
-
-              {mode === 'iterate' && (
-                <div className="grid gap-2.5 rounded-xl border border-indigo-200 bg-indigo-50/50 p-3 sm:grid-cols-3">
-                  {[
-                    ['views', '播放量', '如：1.2万'],
-                    ['three_second_retention', '3秒停留率', '如：38%'],
-                    ['completion_rate', '完播率', '如：12%'],
-                    ['product_clicks', '商品点击', '如：180次'],
-                    ['orders', '成交单数', '如：3单'],
-                    ['violation_feedback', '违规反馈（选填）', '如：无 / 提示医疗夸大'],
-                  ].map(([k, lbl, ph]) => (
-                    <label key={k} className="block space-y-1 text-xs">
-                      <span className="font-semibold text-indigo-950">{lbl}</span>
-                      <input
-                        className="wb-input min-h-[40px] w-full text-sm"
+                {(showMoreModes || MORE_MODES.some((m) => m.value === mode)) && (
+                  <div className="grid grid-cols-2 gap-1.5 rounded-lg border border-slate-200 bg-white p-1.5">
+                    {MORE_MODES.map((m) => (
+                      <button
+                        key={m.value}
+                        type="button"
+                        title={m.desc}
                         disabled={off}
-                        placeholder={ph}
-                        value={publishData[k] || ''}
-                        onChange={(e) => setPublishData((prev) => ({ ...prev, [k]: e.target.value }))}
+                        onClick={() => { setMode(m.value); markFieldChanged(); }}
+                        className={`rounded-lg border px-2 py-1 text-left transition ${
+                          mode === m.value
+                            ? 'border-indigo-500 bg-indigo-50/80 ring-1 ring-indigo-500 text-indigo-900'
+                            : 'border-slate-200 bg-white text-slate-800 hover:border-slate-300'
+                        }`}
+                      >
+                        <div className="text-xs font-bold truncate">{m.title}</div>
+                        <div className="mt-0.5 text-[10px] text-slate-500 truncate">{m.desc}</div>
+                      </button>
+                    ))}
+                  </div>
+                )}
+
+                {mode === 'self_retest' && (
+                  <div className="flex flex-wrap gap-3 rounded-xl border border-indigo-200 bg-indigo-50/50 p-3 text-sm">
+                    <span className="font-semibold text-indigo-950">翻新策略：</span>
+                    {[
+                      ['same_product_new_angle', '同品换切口（换进入视角与案例）'],
+                      ['new_case_same_frame', '换案例留框架（保留钩子机制换新故事）'],
+                    ].map(([val, label]) => (
+                      <label key={val} className="flex items-center gap-1.5 cursor-pointer">
+                        <input
+                          type="radio"
+                          name="retest-strategy"
+                          checked={(brief.retest_strategy || 'same_product_new_angle') === val}
+                          onChange={() => updateBrief({ retest_strategy: val })}
+                          className="accent-indigo-600"
+                        />
+                        <span>{label}</span>
+                      </label>
+                    ))}
+                  </div>
+                )}
+
+                {mode === 'transfer' && (
+                  <label className="block space-y-1 rounded-xl border border-indigo-200 bg-indigo-50/50 p-3">
+                    <span className="text-sm font-semibold text-indigo-950">要换成的书名 / 人物 / 新案例（必填）</span>
+                    <input
+                      className="wb-input min-h-[44px] w-full text-base"
+                      disabled={off}
+                      maxLength={300}
+                      placeholder="例如：换成《曾国藩家书》里给子女写信教分寸的案例"
+                      value={brief.transfer_target || ''}
+                      onChange={(e) => updateBrief({ transfer_target: e.target.value })}
+                    />
+                  </label>
+                )}
+
+                {mode === 'recreate' && (
+                  <div className="flex flex-wrap items-center gap-3 rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs">
+                    <span className="font-semibold text-slate-800">分集位置：</span>
+                    {[
+                      ['', '自动识别'],
+                      ['single', '单集完整'],
+                      ['part1', '上集（末尾留悬念）'],
+                      ['part2', '下集（钩子+前情桥）'],
+                    ].map(([val, label]) => (
+                      <label key={val || 'auto'} className="flex items-center gap-1.5 cursor-pointer text-slate-700">
+                        <input
+                          type="radio"
+                          name="episode-position"
+                          checked={(brief.episode_position || '') === val}
+                          onChange={() => updateBrief({ episode_position: val })}
+                          className="accent-indigo-600"
+                        />
+                        <span>{label}</span>
+                      </label>
+                    ))}
+                    {!(brief.episode_position || '') && (
+                      <span className="ml-auto rounded-full bg-indigo-50 border border-indigo-200 px-2.5 py-0.5 text-[11px] font-semibold text-indigo-700">
+                        当前自动识别：{(
+                          /上集(?:说到|讲到|提到)|接着上集|接上集|上一集(?:说到|讲到)/.test((source || '').trim().slice(0, 160))
+                          || /(?:[-—_·\s]下|[（(]下集?[）)]|下集)$/.test((project.title || '').trim())
+                        ) ? '下集（将保留前情桥）' : (
+                          /下集(?:再说|接着|继续|分解|咱们|见)|看下集|下回分解/.test((source || '').trim().slice(-180))
+                          || /(?:[-—_·\s]上|[（(]上集?[）)]|上集)$/.test((project.title || '').trim())
+                        ) ? '上集（末尾留悬念）' : '单集完整'}
+                      </span>
+                    )}
+                  </div>
+                )}
+
+                {mode === 'series' && (
+                  <div className="flex flex-wrap items-center gap-4 rounded-xl border border-indigo-200 bg-indigo-50/50 p-3 text-sm">
+                    <span className="font-semibold text-indigo-950">系列集数：</span>
+                    {[['2', '上下两集'], ['3', '上中下三集']].map(([val, label]) => (
+                      <label key={val} className="flex items-center gap-1.5 cursor-pointer">
+                        <input
+                          type="radio"
+                          name="series-episodes"
+                          checked={(brief.series_episodes || '2') === val}
+                          onChange={() => updateBrief({ series_episodes: val })}
+                          className="accent-indigo-600"
+                        />
+                        <span>{label}</span>
+                      </label>
+                    ))}
+                  </div>
+                )}
+
+                {mode === 'iterate' && (
+                  <div className="grid gap-2.5 rounded-xl border border-indigo-200 bg-indigo-50/50 p-3 sm:grid-cols-2">
+                    {[
+                      ['views', '播放量', '如：1.2万'],
+                      ['three_second_retention', '3秒停留率', '如：38%'],
+                      ['completion_rate', '完播率', '如：12%'],
+                      ['product_clicks', '商品点击', '如：180次'],
+                      ['orders', '成交单数', '如：3单'],
+                      ['violation_feedback', '违规反馈（选填）', '如：无 / 提示医疗夸大'],
+                    ].map(([k, lbl, ph]) => (
+                      <label key={k} className="block space-y-1 text-xs">
+                        <span className="font-semibold text-indigo-950">{lbl}</span>
+                        <input
+                          className="wb-input min-h-[36px] w-full text-xs"
+                          disabled={off}
+                          placeholder={ph}
+                          value={publishData[k] || ''}
+                          onChange={(e) => setPublishData((prev) => ({ ...prev, [k]: e.target.value }))}
+                        />
+                      </label>
+                    ))}
+                  </div>
+                )}
+
+                {/* Opening like/save hook toggle (1A) */}
+                {['recreate', 'variants', 'series', 'self_retest', 'transfer'].includes(mode) && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs">
+                    <label className="inline-flex items-center gap-2 cursor-pointer font-medium text-slate-700">
+                      <input
+                        type="checkbox"
+                        checked={(brief.opening_like_hook || 'on') !== 'off'}
+                        disabled={off}
+                        onChange={(e) => updateBrief({ opening_like_hook: e.target.checked ? 'on' : 'off' })}
+                        className="rounded border-slate-300 text-emerald-600"
                       />
+                      <span>开头融入点赞/收藏软引导</span>
                     </label>
-                  ))}
-                </div>
-              )}
+                    <span className="text-[11px] text-slate-500">结尾自动带评论与入口钩子</span>
+                  </div>
+                )}
 
-            </div>
+                {sourceReview?.hook_suggestions && (sourceReview.hook_suggestions.opening_like_hook || sourceReview.hook_suggestions.closing_hook) && (
+                  <div className="rounded-lg border border-indigo-200/80 bg-indigo-50/50 px-3 py-2 text-[11px] text-indigo-950 space-y-1">
+                    <div className="font-semibold text-indigo-900">原文检查推荐互动钩子（生成时自动带入）</div>
+                    {sourceReview.hook_suggestions.opening_like_hook && (
+                      <div><span className="font-medium text-indigo-700">开头收藏引导：</span>{sourceReview.hook_suggestions.opening_like_hook}</div>
+                    )}
+                    {sourceReview.hook_suggestions.closing_hook && (
+                      <div><span className="font-medium text-indigo-700">结尾评论/入口：</span>{sourceReview.hook_suggestions.closing_hook}</div>
+                    )}
+                  </div>
+                )}
 
-            {/* Step 3: Big emerald CTA + focused action bar */}
-            <div className="pt-1 space-y-2">
-              <button
-                type="button"
-                disabled={
-                  off
-                  || (mode === 'iterate'
-                    ? !source?.trim() && !Object.values(publishData).some((v) => String(v || '').trim())
-                    : !source?.trim())
-                  || (mode === 'transfer' && !brief.transfer_target?.trim())
-                }
-                onClick={() => run('auto', Boolean(outcome))}
-                className="flex min-h-[46px] w-full items-center justify-center rounded-xl bg-emerald-600 px-6 py-2.5 text-sm font-bold text-white shadow-sm transition hover:bg-emerald-700 disabled:cursor-not-allowed disabled:opacity-50"
-              >
-                {busy
-                  ? `${stage || '正在生成中…'} (${Math.round(taskProgress.percent || 0)}%)`
-                  : (mode === 'recreate' && outcome?.draft ? '换新提纲重新改写' : (MODE_CTA_LABEL[mode] || '一键帮我改写成爆款'))}
-              </button>
-              {mode === 'recreate' && outcome && (
-                <div className="flex flex-wrap items-center gap-2 text-xs">
-                  {outcome.outline && (
+                {/* Step 3: Post-generation secondary actions */}
+                {mode === 'recreate' && outcome && (
+                  <div className="flex flex-wrap items-center gap-2 pt-0.5 text-xs">
+                    {outcome.outline && (
+                      <button
+                        type="button"
+                        disabled={off}
+                        onClick={() => run('auto', true, null, '', { reuse_outline: true })}
+                        className="wb-btn-secondary flex-1 min-w-[88px] py-1 text-xs"
+                      >
+                        仅重写正文
+                      </button>
+                    )}
+                    {outcome.draft && (
+                      <button
+                        type="button"
+                        disabled={off}
+                        onClick={() => run('draft_review', true)}
+                        className="wb-btn-secondary flex-1 min-w-[88px] py-1 text-xs"
+                      >
+                        仅复查体检
+                      </button>
+                    )}
                     <button
                       type="button"
-                      disabled={off}
-                      onClick={() => run('auto', true, null, '', { reuse_outline: true })}
-                      className="wb-btn-secondary flex-1 min-w-[110px] py-1.5 text-xs"
+                      disabled={off || !source?.trim()}
+                      onClick={() => run('source_review', true)}
+                      className="wb-btn-secondary flex-1 min-w-[84px] py-1 text-xs"
                     >
-                      仅重写正文
+                      重查原稿
                     </button>
-                  )}
-                  {outcome.draft && (
-                    <button
-                      type="button"
-                      disabled={off}
-                      onClick={() => run('draft_review', true)}
-                      className="wb-btn-secondary flex-1 min-w-[110px] py-1.5 text-xs"
-                    >
-                      仅复查体检
-                    </button>
-                  )}
+                  </div>
+                )}
+              </div>
+            </fieldset>
+
+            {/* Right Column: Results & Direct Adopt Workspace */}
+            <div className="space-y-5 xl:col-span-7">
+            {!savedSimple && !draft && !(mode === 'check' && sourceReview) && !(mode === 'diagnose' && analysis) && !(mode === 'iterate' && outcome?.iteration_diagnosis) && (
+              <div className="flex flex-col items-center justify-center gap-3 rounded-xl border border-dashed border-slate-200 bg-slate-50/60 p-8 text-center">
+                <p className="text-sm font-semibold text-slate-700">右侧将实时展示二创结果、开头选择、封面标题与合规体检</p>
+                <p className="text-xs text-slate-500">在左侧粘贴原稿并选择处理方式后点击生成；如果你当前原稿或工作稿已可直接用，也可跳过二创直接保存并进入视频制作。</p>
+                {Boolean(source?.trim() || project.draft_text?.trim()) && onReturnDraft && (
                   <button
                     type="button"
-                    disabled={off || !source?.trim()}
-                    onClick={() => run('source_review', true)}
-                    className="wb-btn-secondary flex-1 min-w-[100px] py-1.5 text-xs"
+                    disabled={off}
+                    onClick={() => adopt(true)}
+                    className="wb-btn-primary min-h-[40px] px-4 text-xs font-semibold"
                   >
-                    重查原稿
+                    直接采用进制作 →
                   </button>
-                </div>
-              )}
-            </div>
+                )}
+              </div>
+            )}
 
             {/* Check-only result */}
             {mode === 'check' && sourceReview && (
@@ -2370,7 +3219,7 @@ export default function BookRecreationPanel({
                     onClick={() => { setMode('recreate'); run('auto', true); }}
                     className="wb-btn-primary min-h-[38px] text-xs"
                   >
-                    直接拿这份拆解去改写 →
+                    用此拆解改写 →
                   </button>
                 </div>
                 <AnalysisCardGrid analysis={analysis} />
@@ -2395,7 +3244,7 @@ export default function BookRecreationPanel({
                       }}
                       className="wb-btn-primary min-h-[38px] text-xs"
                     >
-                      按此建议一键改写下一版 →
+                      按建议改写下一版 →
                     </button>
                   )}
                 </div>
@@ -2460,43 +3309,8 @@ export default function BookRecreationPanel({
             )}
 
             {/* Recreate result in simple mode */}
-            {['recreate', 'variants', 'series', 'self_retest', 'transfer'].includes(mode) && draft && !editor && renderResultWorkspace()}
-            {['recreate', 'variants', 'series', 'self_retest', 'transfer'].includes(mode) && editor && (
-              <form onSubmit={reviewEdits} className="space-y-4">
-                <fieldset disabled={off} className="space-y-4">
-                  {editor.hooks.map((hook, index) => (
-                    <label key={index} className="block space-y-1">
-                      <span className="font-semibold">开头候选 {index + 1}</span>
-                      <textarea
-                        className="wb-input w-full resize-y"
-                        rows={2}
-                        maxLength={220}
-                        required
-                        value={hook}
-                        onChange={(e) => changeCandidateItem('hooks', index, e.target.value)}
-                      />
-                    </label>
-                  ))}
-                  <label className="block space-y-1">
-                    <span className="font-semibold">候选正文（每个自然段另起一行）</span>
-                    <textarea
-                      className="wb-input h-[52vh] max-h-[540px] min-h-[280px] w-full overflow-y-auto text-base leading-relaxed"
-                      required
-                      value={editor.body}
-                      onChange={(e) => setEditor((cur) => ({ ...cur, body: e.target.value }))}
-                    />
-                  </label>
-                </fieldset>
-                <div className="flex flex-wrap justify-end gap-2">
-                  <button type="button" className="wb-btn-secondary min-h-[44px]" disabled={off} onClick={() => setEditor(null)}>
-                    取消修改
-                  </button>
-                  <button type="submit" className="wb-btn-primary min-h-[44px]" disabled={off}>
-                    复查修改后的候选
-                  </button>
-                </div>
-              </form>
-            )}
+            {['recreate', 'variants', 'series', 'self_retest', 'transfer'].includes(mode) && renderResultWorkspace()}
+
             </div>
           </div>
         )}
@@ -2552,10 +3366,10 @@ export default function BookRecreationPanel({
                     />
                     {(brief.content_goal || '') === 'pure_content' ? (
                       <div className="shrink-0 rounded-xl border border-teal-200 bg-teal-50/70 px-3 py-2 text-xs text-teal-900">
-                        当前为「纯内容（不带货）」模式：不引入书籍与购买入口，体检与改写不再纠结书目和来源。
+                        纯内容稿无需填写购买入口。检查原稿后可查看识别出的书名、作者和书籍看点。
                       </div>
                     ) : (
-                    <div className="shrink-0 rounded-xl border border-slate-200 bg-slate-50/50 p-3 space-y-2">
+                    <div className="shrink-0 rounded-xl border border-slate-200 bg-slate-50/50 p-2.5 space-y-1.5">
                       <div className="flex flex-wrap items-center justify-between gap-2">
                         <span className="text-xs font-bold text-slate-800">补充卖点、购买入口与出处</span>
                         {(() => {
@@ -2571,7 +3385,7 @@ export default function BookRecreationPanel({
                                 if (needBook) editProject({ book_name: detected.book });
                                 if (needAuthor) updateBrief({ author: detected.author });
                               }}
-                              className="rounded-full border border-indigo-200 bg-indigo-50 px-2.5 py-0.5 text-[11px] font-semibold text-indigo-700 hover:bg-indigo-100"
+                              className="rounded-full border border-indigo-200 bg-indigo-50 px-2 py-0.5 text-[11px] font-semibold text-indigo-700 hover:bg-indigo-100"
                             >
                               识别填入：{needBook ? `《${detected.book}》` : ''}{needAuthor ? ` · ${detected.author}` : ''}
                             </button>
@@ -2579,14 +3393,14 @@ export default function BookRecreationPanel({
                         })()}
                       </div>
                       <div className="flex flex-wrap items-center gap-1.5">
-                        <span className="text-xs text-slate-600">入口：</span>
+                        <span className="text-[11px] text-slate-600 shrink-0">入口：</span>
                         {PURCHASE_ENTRY_PRESETS.map((preset) => (
                           <button
                             key={preset}
                             type="button"
                             disabled={off}
                             onClick={() => updateBrief({ purchase_entry: preset })}
-                            className={`rounded-md border px-2 py-0.5 text-xs font-medium ${
+                            className={`rounded-md border px-2 py-0.5 text-[11px] font-medium ${
                               brief.purchase_entry === preset
                                 ? 'border-indigo-500 bg-indigo-50 text-indigo-800'
                                 : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-50'
@@ -2596,7 +3410,7 @@ export default function BookRecreationPanel({
                           </button>
                         ))}
                         <input
-                          className="wb-input min-h-[30px] flex-1 min-w-[140px] py-0.5 text-xs"
+                          className="wb-input h-[28px] flex-1 min-w-[130px] py-0.5 text-xs"
                           maxLength={500}
                           disabled={off}
                           placeholder="或输入购买入口"
@@ -2604,12 +3418,12 @@ export default function BookRecreationPanel({
                           onChange={(e) => updateBrief({ purchase_entry: e.target.value })}
                         />
                       </div>
-                      <div className="grid gap-2 sm:grid-cols-2">
+                      <div className="grid gap-1.5 sm:grid-cols-2">
                         {BRIEF_EXTRA_FIELDS.map(([key, label, limit]) => (
-                          <label key={key} className="block space-y-0.5 text-xs">
-                            <span className="text-slate-600">{label}</span>
+                          <label key={key} className="flex items-center gap-1.5 text-xs">
+                            <span className="text-[11px] text-slate-600 shrink-0">{label}</span>
                             <input
-                              className="wb-input min-h-[30px] w-full py-0.5 text-xs"
+                              className="wb-input h-[28px] min-w-0 flex-1 py-0.5 text-xs"
                               disabled={off}
                               value={brief[key] || ''}
                               maxLength={limit}
@@ -2618,25 +3432,25 @@ export default function BookRecreationPanel({
                           </label>
                         ))}
                       </div>
-                      <div className="grid gap-2 sm:grid-cols-2">
-                        <label className="block space-y-0.5 text-xs">
-                          <span className="text-slate-600">已核实卖点（留空自动提炼）</span>
-                          <textarea
-                            className="wb-input w-full text-xs"
-                            rows={2}
+                      <div className="grid gap-1.5 sm:grid-cols-2">
+                        <label className="flex items-center gap-1.5 text-xs">
+                          <span className="text-[11px] text-slate-600 shrink-0">卖点</span>
+                          <input
+                            className="wb-input h-[28px] min-w-0 flex-1 py-0.5 text-xs"
                             maxLength={1200}
                             disabled={off}
+                            placeholder="留空自动提炼"
                             value={brief.selling_points || ''}
                             onChange={(e) => updateBrief({ selling_points: e.target.value })}
                           />
                         </label>
-                        <label className="block space-y-0.5 text-xs">
-                          <span className="text-slate-600">出处或商品页依据（选填）</span>
-                          <textarea
-                            className="wb-input w-full text-xs"
-                            rows={2}
+                        <label className="flex items-center gap-1.5 text-xs">
+                          <span className="text-[11px] text-slate-600 shrink-0">依据</span>
+                          <input
+                            className="wb-input h-[28px] min-w-0 flex-1 py-0.5 text-xs"
                             maxLength={1500}
                             disabled={off}
+                            placeholder="出处或商品页依据（选填）"
                             value={brief.evidence || ''}
                             onChange={(e) => updateBrief({ evidence: e.target.value })}
                           />
@@ -2646,17 +3460,27 @@ export default function BookRecreationPanel({
                     )}
                   </div>
                   <div className="flex shrink-0 flex-wrap justify-end gap-2 border-t border-slate-100 pt-2.5">
+                    {Boolean(source?.trim() || project.draft_text?.trim()) && onReturnDraft && (
+                      <button
+                        type="button"
+                        className="wb-btn-secondary min-h-[38px] text-xs font-semibold mr-auto"
+                        disabled={off}
+                        onClick={() => adopt(true)}
+                      >
+                        采用进制作 →
+                      </button>
+                    )}
                     <button
                       type="button"
                       className={sourceReview && mode === 'recreate' ? 'wb-btn-secondary min-h-[38px] text-xs' : 'wb-btn-primary min-h-[38px] text-xs'}
                       disabled={off || !source?.trim()}
                       onClick={() => run('source_review', Boolean(sourceReview))}
                     >
-                      {sourceReview ? '重新检查原稿' : '第 1 步：开始检查原稿'}
+                      {sourceReview ? '重新检查原稿' : '检查原稿'}
                     </button>
                     {sourceReview && mode === 'recreate' && (
                       <button type="button" className="wb-btn-primary min-h-[38px] text-xs" onClick={() => goTo(1)}>
-                        下一步：拆解原稿 →
+                        下一步：拆解 →
                       </button>
                     )}
                   </div>
@@ -2753,12 +3577,12 @@ export default function BookRecreationPanel({
                           className={analysis ? 'wb-btn-primary min-h-[38px] text-xs' : 'wb-btn-secondary min-h-[38px] text-xs'}
                           onClick={() => goTo(2)}
                         >
-                          {analysis ? '下一步：设计提纲 →' : '跳过拆解，设计提纲 →'}
+                          {analysis ? '下一步：提纲 →' : '跳过，去提纲 →'}
                         </button>
                       )}
                       {!sourceReview && analysis && (
                         <button type="button" className="wb-btn-primary min-h-[38px] text-xs" onClick={() => goTo(0)}>
-                          先完成第 1 步原稿检查
+                          请先检查原稿
                         </button>
                       )}
                     </div>
@@ -2853,7 +3677,7 @@ export default function BookRecreationPanel({
                       </button>
                       {outline && (
                         <button type="button" className="wb-btn-primary min-h-[38px] text-xs" onClick={() => goTo(3)}>
-                          确认提纲，生成候选 →
+                          生成候选 →
                         </button>
                       )}
                     </div>
@@ -2907,7 +3731,12 @@ export default function BookRecreationPanel({
                       )}
                       {draft && (
                         <button type="button" className="wb-btn-primary min-h-[38px] text-xs" onClick={() => goTo(4)}>
-                          下一步：复查成稿 →
+                          下一步：复查 →
+                        </button>
+                      )}
+                      {draft && onReturnDraft && (
+                        <button type="button" className="wb-btn-secondary min-h-[38px] text-xs font-semibold" disabled={off} onClick={() => adopt(true)}>
+                          采用进制作 →
                         </button>
                       )}
                     </div>
@@ -2928,7 +3757,8 @@ export default function BookRecreationPanel({
             {view === 4 && prerequisite === null && (
               <div className="grid gap-4 xl:grid-cols-12 items-stretch">
                 <div className="xl:col-span-6 flex flex-col gap-2.5 xl:h-[calc(100vh-245px)] xl:min-h-[480px] xl:max-h-[700px]">
-                  <ShotTextBox fillHeight text={candidateText} largeText={largeText} onToggleLarge={() => setLargeText((v) => !v)} />
+                  <ShotTextBox fillHeight text={candidateText} largeText={largeText}
+                    onToggleLarge={() => setLargeText((v) => !v)} navigation={paragraphNavigation} />
                   <div className="flex shrink-0 flex-wrap justify-between gap-2">
                     <button type="button" className="wb-btn-secondary min-h-[38px] text-xs" onClick={() => goTo(3)}>
                       ← 上一步
@@ -2941,7 +3771,7 @@ export default function BookRecreationPanel({
                       )}
                       {reviewed ? (
                         <button type="button" className="wb-btn-primary min-h-[38px] text-xs" onClick={() => goTo(5)}>
-                          下一步：改编定稿与采用 →
+                          下一步：预览 →
                         </button>
                       ) : draftReview?.blocked && outline ? (
                         <button type="button" className="wb-btn-primary min-h-[38px] text-xs" disabled={off} onClick={() => run('write_draft', true)}>
@@ -2957,15 +3787,48 @@ export default function BookRecreationPanel({
                           {draftReview ? '重新复查' : '开始复查'}
                         </button>
                       )}
+                      {draft && onReturnDraft && (
+                        <button type="button" className="wb-btn-secondary min-h-[38px] text-xs font-semibold" disabled={off} onClick={() => adopt(true)}>
+                          采用进制作 →
+                        </button>
+                      )}
                     </div>
                   </div>
                 </div>
                 <div className="xl:col-span-6 flex flex-col xl:h-[calc(100vh-245px)] xl:min-h-[480px] xl:max-h-[700px]">
                   {draftReview ? (
                     <div className={`flex-1 min-h-0 flex flex-col rounded-xl border p-3.5 gap-2.5 ${trafficLight.tone}`}>
-                      <div className="flex shrink-0 items-center justify-between text-xs font-semibold">
+                      <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 text-xs font-semibold">
                         <span>{reviewed ? '复查已完成' : '待修订的问题'}</span>
-                        <span>{metrics.chars} 字 · 约 {metrics.estSeconds} 秒</span>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          {reviewDecision ? (
+                            <button
+                              type="button"
+                              onClick={handleResetReviewDecision}
+                              className="rounded border border-slate-300 bg-white px-2 py-0.5 text-[11px] font-medium text-slate-700 hover:bg-slate-50"
+                            >
+                              恢复提醒
+                            </button>
+                          ) : (
+                            <>
+                              <button
+                                type="button"
+                                onClick={handleIgnoreAllReview}
+                                className="rounded border border-slate-300 bg-white px-2 py-0.5 text-[11px] font-semibold text-slate-700 hover:bg-slate-50"
+                              >
+                                一键忽略
+                              </button>
+                              <button
+                                type="button"
+                                onClick={handleConfirmAllReview}
+                                className="rounded border border-emerald-300 bg-emerald-50 px-2 py-0.5 text-[11px] font-semibold text-emerald-800 hover:bg-emerald-100"
+                              >
+                                一键确认
+                              </button>
+                            </>
+                          )}
+                          <span>{metrics.chars} 字 · 约 {metrics.estSeconds} 秒</span>
+                        </div>
                       </div>
                       {pendingFixes.length > 0 && (
                         <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 rounded-lg border border-indigo-300 bg-indigo-50 px-2.5 py-2 text-xs">
@@ -2978,13 +3841,40 @@ export default function BookRecreationPanel({
                           </div>
                         </div>
                       )}
-                      <div className="flex-1 min-h-0 overflow-y-auto pr-1">
+                      {unmatchedParagraph ? <p role="status" className="text-xs">第 {unmatchedParagraph} 段没有可定位的体检记录。</p> : null}
+                      <div data-review-scroll className="flex-1 min-h-0 overflow-y-auto pr-1 space-y-2">
+                        {((draftReview.findings?.length || 0) + (draftReview.questions?.length || 0)) > 2 && (
+                          <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                            {[
+                              ['all', `全部 (${(draftReview.findings?.length || 0) + (draftReview.questions?.length || 0)})`],
+                              ['findings', `需修改 (${draftReview.findings?.length || 0})`],
+                              ['questions', `待核实 (${draftReview.questions?.length || 0})`],
+                            ].map(([k, lbl]) => (
+                              <button
+                                key={k}
+                                type="button"
+                                onClick={() => setReviewFilter(k)}
+                                className={`rounded-md border px-2 py-0.5 font-medium transition ${
+                                  reviewFilter === k
+                                    ? 'border-indigo-500 bg-indigo-50 text-indigo-800'
+                                    : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50'
+                                }`}
+                              >
+                                {lbl}
+                              </button>
+                            ))}
+                          </div>
+                        )}
                         <ReviewDetails
                           review={draftReview}
                           pendingFixes={pendingFixes}
                           onToggleQueueFix={toggleQueueFix}
                           acked={ackedFindings}
                           onToggleAck={toggleFindingAck}
+                          onAckAll={ackAllQuestions}
+                          onQueueAll={queueAllQuestions}
+                          filterMode={reviewFilter}
+                          navigation={reviewNavigation}
                         />
                       </div>
                     </div>
@@ -3065,7 +3955,7 @@ export default function BookRecreationPanel({
                 {renderResultWorkspace()}
                 <div className="pt-1">
                   <button type="button" className="wb-btn-secondary min-h-[38px] text-xs" onClick={() => goTo(4)}>
-                    ← 返回第 5 步复查成稿
+                    ← 返回复查
                   </button>
                 </div>
               </div>

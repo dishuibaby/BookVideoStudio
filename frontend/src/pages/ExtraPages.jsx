@@ -465,7 +465,7 @@ export function AudioLabPage({ audioModels = [], voiceOptions = [], notify }) {
   };
 
   return (
-    <div className="mx-auto max-w-5xl space-y-4">
+    <div className="mx-auto w-full max-w-5xl space-y-4">
       <div className="wb-card p-5 space-y-4">
         <div>
           <h1 className="text-lg font-bold text-slate-800">独立配音 (AI TTS)</h1>
@@ -699,7 +699,7 @@ export function PromptsPage({ prompts = [], visionModels = [], onReload, notify 
   };
 
   return (
-    <div className="mx-auto max-w-6xl space-y-4">
+    <div className="mx-auto w-full max-w-6xl space-y-4">
       <div className="wb-card flex flex-wrap items-center justify-between gap-3 px-5 py-4">
         <div>
           <h1 className="text-lg font-bold text-slate-800">内置提示词与画风库</h1>
@@ -978,7 +978,7 @@ export function RecordsPage({ notify, onOpenProject }) {
   const interruptedTasks = tasks.filter((task) => task.status === 'interrupted');
 
   return (
-    <div className="mx-auto max-w-6xl space-y-4">
+    <div className="mx-auto w-full max-w-6xl space-y-4">
       <div className="wb-card flex flex-wrap items-center justify-between gap-3 px-5 py-4">
         <div>
           <h1 className="text-lg font-bold text-slate-800">运行任务与近期记录</h1>

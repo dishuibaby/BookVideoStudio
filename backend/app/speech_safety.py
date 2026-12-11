@@ -57,36 +57,32 @@ def neutralize_for_tts_review(text: str, *, strict: bool = False) -> str:
 BUILTIN_HOMOPHONE_HINTS: dict[str, str] = {
     "土坯": "土披",
     "含辛茹苦": "含辛如苦",
-    "揣着": "踹着",
-    "踮着": "电着",
-    "攥着": "钻着",
     "屏住": "丙住",
-    "咽回": "燕回",
-    "咽下": "燕下",
-    "模样": "模养",
     "攒钱": "咱钱",
     "供养": "共养",
-    "着落": "招落",
     "血泊": "血坡",
-    "倔强": "绝将",
     "单薄": "单博",
-    "勉强": "勉抢",
-    "作坊": "左坊",
     "露脸": "路脸",
     "落枕": "烙枕",
     "折腾": "遮腾",
-    "角色": "决色",
-    "处方": "楚方",
-    "省亲": "醒亲",
-    "重担": "中担",
-    "行当": "航当",
-    "长辈": "掌辈",
     "骨碌": "古路",
     "哄骗": "轰骗",
     "挑剔": "挑替",
     "殷勤": "音勤",
     "调理": "条理",
 }
+
+_TWO_BEFORE_MEASURE_RE = re.compile(
+    r"(?<![0-9第.])2(?=(?:个|张|只|条|本|位|次|遍|趟|声|句|段|步|家|户|口|间|套|件|双|对|副|把|根|颗|粒|块|片|页|篇|章|节|分钟|小时|天|周|年|岁|元|角|分|斤|克|米|里|公里|吨|辆|架|艘|座|栋|层|箱|袋|瓶|碗|杯|盘|桌|床|扇|盏|台|部|支|枝|朵|棵|株|头|匹|群|批|排|行|列|组|份|封|通|场|回|顿|阵|番|轮|项|笔|款|种|类|样))"
+)
+
+
+def normalize_tts_text(text: str) -> str:
+    """Normalize written Arabic numbers like '2张' into spoken Chinese '两张'."""
+    value = str(text or "")
+    if not value:
+        return value
+    return _TWO_BEFORE_MEASURE_RE.sub("两", value)
 
 
 def normalize_pronunciation_map(value: Any) -> dict[str, str]:
@@ -139,7 +135,7 @@ def extract_pronunciation_map(
 
 
 def apply_pronunciation_map(text: str, pmap: dict[str, str] | None) -> str:
-    value = str(text or "")
+    value = normalize_tts_text(str(text or ""))
     if not value or not pmap:
         return value
     clean = normalize_pronunciation_map(pmap)

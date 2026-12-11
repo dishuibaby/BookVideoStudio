@@ -78,13 +78,18 @@ def _work_area_rect() -> tuple[int, int, int, int]:
         return 0, 0, 1920, 1080
 
 
-def _default_window_geometry() -> tuple[int, int, int, int, bool]:
-    left, top, work_w, work_h = _work_area_rect()
-    win_w = min(1800, work_w)
-    win_h = work_h if work_w <= 1800 else min(1100, work_h)
+def _default_window_geometry() -> tuple[int, int, int, int]:
+    left, top, work_w, win_h = _work_area_rect()
+    win_w = min(2166, work_w)
+    try:
+        screen_height = ctypes.windll.user32.GetSystemMetrics(1)
+        if screen_height > 0:
+            win_h = screen_height
+            top = 0
+    except (AttributeError, OSError):
+        pass
     pos_x = left + max(0, (work_w - win_w) // 2)
-    pos_y = top + max(0, (work_h - win_h) // 2)
-    return pos_x, pos_y, win_w, win_h, work_w <= 1800
+    return pos_x, top, win_w, win_h
 
 
 def desktop_app_url():
@@ -104,10 +109,8 @@ def open_desktop_window():
     ]
     edge = next((p for p in edge_candidates if p and Path(p).is_file()), None)
     if edge:
-        pos_x, pos_y, win_w, win_h, maximize = _default_window_geometry()
+        pos_x, pos_y, win_w, win_h = _default_window_geometry()
         args = [edge, f"--app={url}", f"--window-position={pos_x},{pos_y}", f"--window-size={win_w},{win_h}"]
-        if maximize:
-            args.append("--start-maximized")
         subprocess.Popen(args, close_fds=True)
     else:
         webbrowser.open(url)

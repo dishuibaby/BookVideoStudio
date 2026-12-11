@@ -1,4 +1,5 @@
-import React, { useEffect, useState } from 'react';
+import { useConfirm } from '../components/ConfirmDialog';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Check,
   CheckCircle2,
@@ -16,18 +17,29 @@ import {
   Cpu,
   Server,
   Sliders,
+  Palette,
+  Image as ImageIcon,
+  Sparkles,
   X,
   Download,
+  ArrowLeft,
+  ArrowRight,
+  ArrowUpToLine,
+  Eye,
+  EyeOff,
 } from 'lucide-react';
-import { api } from '../api';
-import { modelsWithCapability } from '../providerModels';
+import { api, downloadTextFile, mediaUrl } from '../api';
+import { modelsWithCapability, providerModelOptions } from '../providerModels';
+import ModelCostSettings from '../components/ModelCostSettings';
 import { jianyingOptions } from '../jianyingOptions';
 import { SegGroup } from '../components/UiKit';
+import coverPresets from '../../../assets/cover-presets.json';
 
 const TABS = [
   { value: 'models', label: '模型设置', icon: <Cpu className="h-3.5 w-3.5" /> },
   { value: 'providers', label: '供应商设置', icon: <Server className="h-3.5 w-3.5" /> },
   { value: 'jianying', label: '剪映配置', icon: <Sliders className="h-3.5 w-3.5" /> },
+  { value: 'styles', label: '画风与封面风格', icon: <Palette className="h-3.5 w-3.5" /> },
   { value: 'comment_guides', label: '评论区引导文案', icon: <MessageSquareText className="h-3.5 w-3.5" /> },
   { value: 'paths', label: '本地路径与其他', icon: <FolderCog className="h-3.5 w-3.5" /> },
 ];
@@ -46,6 +58,7 @@ const LLM_ROWS = [
   { kind: 'llm', title: '文案 LLM', desc: '改写、检查、分段和提取封面文案（未单配二创分步模型时兜底）', pKey: 'copy_llm_provider_id', mKey: 'copy_llm_model' },
   { kind: 'llm', title: '二创·检查与复查 LLM（1/2/5步）', desc: '检查原稿、拆解原稿、复查成稿与发后诊断（推荐 DeepSeek 等高性价比模型）', pKey: 'recreation_review_llm_provider_id', mKey: 'recreation_review_llm_model' },
   { kind: 'llm', title: '二创·提纲与成稿 LLM（3/4步）', desc: '设计提纲、生成候选正文/多版本/上下集（推荐 Claude / Gemini 高级模型）', pKey: 'recreation_write_llm_provider_id', mKey: 'recreation_write_llm_model' },
+  { kind: 'llm', title: '常规轻任务 LLM', desc: '评论引导生成、辅助提取等轻量任务（留空自动沿用二创检查模型）', pKey: 'routine_llm_provider_id', mKey: 'routine_llm_model' },
   { kind: 'llm', title: '分镜 LLM', desc: '拆分分镜和生成绘图提示词', pKey: 'storyboard_llm_provider_id', mKey: 'storyboard_llm_model' },
   { kind: 'llm', title: '校准 LLM', desc: '校准转写文案和字幕', pKey: 'calibration_llm_provider_id', mKey: 'calibration_llm_model' },
 ];
@@ -59,14 +72,458 @@ const COPY_REWRITE_ROUND_ROWS = [
 
 const ALL_LLM_ROWS = [...LLM_ROWS, ...COPY_REWRITE_ROUND_ROWS];
 
+function WhisperConnection({ form, setForm, presets }) {
+  const [discovered, setDiscovered] = useState([]);
+  const [checking, setChecking] = useState(false);
+  const [status, setStatus] = useState('');
+  const [custom, setCustom] = useState(false);
+  const options = new Map(presets.map(({ value, label }) => [value, label]));
+  for (const model of [...discovered, form.whisper_model].filter(Boolean)) {
+    if (!options.has(model)) options.set(model, model);
+  }
+  const setValue = (key, value) => {
+    setStatus('');
+    setForm((current) => ({ ...current, [key]: value }));
+  };
+  const detect = async () => {
+    setChecking(true);
+    setStatus('');
+    setDiscovered([]);
+    try {
+      const result = await api.post('/api/whisper/health', {
+        whisper_url: form.whisper_url,
+        whisper_models_path: form.whisper_models_path,
+      });
+      const models = result.models || [];
+      setDiscovered(models);
+      setStatus(models.length ? `找到 ${models.length} 个模型` : result.ok ? '服务已连通，没有返回模型列表' : result.error || '无法读取模型列表');
+    } catch (error) {
+      setStatus(error.message || '无法连接 Whisper');
+    } finally {
+      setChecking(false);
+    }
+  };
+  return (
+    <div className="space-y-2 rounded-lg border border-slate-200 p-2.5 text-xs">
+      <div className="grid gap-2 sm:grid-cols-2">
+        {[
+          ['whisper_url', 'Whisper 服务地址', 'http://127.0.0.1:8000'],
+          ['whisper_transcription_path', '转写接口路径', '/v1/audio/transcriptions'],
+          ['whisper_models_path', '模型列表路径', '/v1/models'],
+        ].map(([key, label, placeholder]) => (
+          <label key={key} className="space-y-1 font-medium text-slate-700">
+            <span>{label}</span>
+            <input className="wb-input w-full text-xs" value={form[key]} placeholder={placeholder} disabled={checking}
+              onChange={(e) => setValue(key, e.target.value)} />
+          </label>
+        ))}
+        <div className="space-y-1">
+          <label htmlFor="whisper-model-choice" className="font-medium text-slate-700">Whisper 默认模型</label>
+          <div className="flex gap-1.5">
+            {custom ? (
+              <input id="whisper-model-choice" className="wb-input min-w-0 flex-1 text-xs" value={form.whisper_model}
+                onChange={(e) => setValue('whisper_model', e.target.value)} />
+            ) : (
+              <select id="whisper-model-choice" className="wb-select min-w-0 flex-1 text-xs" value={form.whisper_model}
+                onChange={(e) => setValue('whisper_model', e.target.value)}>
+                {[...options].map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+              </select>
+            )}
+            <button type="button" className="wb-btn-secondary shrink-0 px-2 py-1 text-xs" onClick={() => setCustom(!custom)}>
+              {custom ? '从列表选择' : '自定义模型'}
+            </button>
+          </div>
+        </div>
+      </div>
+      <div className="flex flex-wrap items-center gap-2">
+        <button type="button" disabled={checking} onClick={detect} className="wb-btn-secondary px-2 py-1 text-xs">
+          {checking ? '检测中…' : '测试并读取模型'}
+        </button>
+        {status && <p role="status" className="break-words text-slate-600">{status}</p>}
+      </div>
+    </div>
+  );
+}
+
+function visualDemo(style) {
+  if (!style) return '';
+  return style.preview_image ? mediaUrl(style.preview_image)
+    : (style.id && !String(style.id).startsWith('custom_') ? `/demos/visual-styles/${style.id}.png?v=2` : '');
+}
+
+function coverDemo(style) {
+  if (!style) return '';
+  return style.preview_image ? mediaUrl(style.preview_image)
+    : style.demo_url || (style.key && !String(style.key).startsWith('custom_') ? `/demos/cover-styles/${style.key}.png?v=3` : '');
+}
+
+function titleDemo(style) {
+  if (!style) return '';
+  return style.demo_url || (style.key === 'legacy' ? '/demos/cover-styles/paper_ink.png'
+    : /^t[1-8]$/.test(style.key) ? `/demos/cover-presets/${style.key}.png` : '');
+}
+
+function StyleDemo({ src, alt = '', fit = 'object-cover', emptyLabel = '暂无示例' }) {
+  const [failedSource, setFailedSource] = useState(null);
+  return src && failedSource !== src ? (
+    <img src={src} alt={alt} className={`block h-full w-full ${fit}`} loading="lazy" decoding="async"
+      onError={() => setFailedSource(src)} />
+  ) : (
+    <span className="flex h-full w-full flex-col items-center justify-center gap-2 text-xs text-slate-600">
+      <ImageIcon aria-hidden="true" className="h-5 w-5" />{emptyLabel}
+    </span>
+  );
+}
+
+function StyleGallery({ items, kind, selectedKey, onSelect, onDelete, onMove, onToggleHidden, busy, compact }) {
+  const storyboard = kind === 'visual';
+  const demo = storyboard ? visualDemo : kind === 'title' ? titleDemo : coverDemo;
+  if (!items.length) return <p className="rounded-xl border border-dashed border-slate-300 p-8 text-center text-sm text-slate-600">没有匹配的风格</p>;
+  return (
+    <ul className={storyboard
+      ? 'grid list-none grid-cols-[repeat(auto-fill,minmax(min(100%,162px),1fr))] gap-3'
+      : compact
+        ? 'grid list-none grid-cols-2 gap-2.5 sm:grid-cols-3 2xl:grid-cols-4'
+        : kind === 'title' && selectedKey
+        ? 'grid list-none grid-cols-2 gap-3 sm:grid-cols-3 md:grid-cols-4'
+        : 'grid list-none grid-cols-2 gap-3 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 2xl:grid-cols-7'}>
+      {items.map((item, index) => {
+        const key = storyboard ? item.id : item.key;
+        const selected = selectedKey === key;
+        const description = storyboard ? item.tag || item.shortName : item.summary;
+        const hidden = kind === 'cover' && Boolean(item.hidden);
+        const canReorder = kind === 'cover' && typeof onMove === 'function' && items.length > 1;
+        const canToggleHidden = kind === 'cover' && typeof onToggleHidden === 'function';
+        const hasFooter = canReorder || canToggleHidden;
+        return (
+          <li key={key} className="group relative flex min-w-0 flex-col">
+            <button type="button" aria-pressed={selected} onClick={() => onSelect(item)}
+              className={`block w-full flex-1 overflow-hidden text-left transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-teal-700 ${
+                hasFooter ? 'rounded-t-xl border border-b-0' : 'h-full rounded-xl border'
+              } ${
+                selected ? 'border-teal-700 bg-teal-50' : 'border-slate-200 bg-white hover:border-slate-400'
+              }`}>
+              <span data-style-demo={kind} className={`relative block w-full overflow-hidden bg-slate-100 ${storyboard ? 'aspect-[4/3]' : 'aspect-[3/4]'} ${hidden ? 'opacity-55' : ''}`}>
+                <StyleDemo src={demo(item)} />
+                {selected && <span aria-hidden="true" className="absolute left-2 top-2 grid h-6 w-6 place-items-center rounded-full bg-teal-700 text-white"><Check className="h-4 w-4" /></span>}
+                {hidden && (
+                  <span className={`absolute top-2 rounded bg-slate-900/75 px-1.5 py-0.5 text-[10px] font-medium text-white ${selected ? 'left-9' : 'left-2'}`}>
+                    不显示
+                  </span>
+                )}
+              </span>
+              <span className={`block px-3 py-2.5 ${hidden ? 'opacity-60' : ''}`}>
+                <span className="block truncate text-sm font-semibold text-slate-900" title={item.name}>{item.name}</span>
+                {description && <span className="mt-0.5 block truncate text-xs text-slate-600" title={description}>{description}</span>}
+              </span>
+            </button>
+            {hasFooter && (
+              <div className={`flex items-center justify-between gap-1 rounded-b-xl border px-2 py-1.5 text-[11px] ${
+                selected ? 'border-teal-700 bg-teal-50/60' : 'border-slate-200 bg-slate-50/70'
+              }`}>
+                {canToggleHidden ? (
+                  <button
+                    type="button"
+                    title={hidden ? '点击恢复显示' : '点击设为不显示'}
+                    aria-label={hidden ? `显示 ${item.name}` : `隐藏 ${item.name}`}
+                    aria-pressed={!hidden}
+                    disabled={busy}
+                    onClick={(e) => { e.stopPropagation(); onToggleHidden(item); }}
+                    className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 font-medium transition disabled:cursor-not-allowed disabled:opacity-40 ${
+                      hidden
+                        ? 'border border-slate-200 bg-white text-slate-500 hover:text-slate-800'
+                        : 'border border-teal-200 bg-teal-50 text-teal-800 hover:bg-teal-100'
+                    }`}
+                  >
+                    {hidden ? <EyeOff className="h-3 w-3" /> : <Eye className="h-3 w-3" />}
+                    {hidden ? '不显示' : '显示'}
+                  </button>
+                ) : <span />}
+                {canReorder && (
+                  <div className="flex items-center gap-0.5">
+                    <button
+                      type="button"
+                      title="置顶"
+                      aria-label={`置顶 ${item.name}`}
+                      disabled={busy || index === 0}
+                      onClick={(e) => { e.stopPropagation(); onMove(key, 'top'); }}
+                      className="inline-flex items-center gap-0.5 rounded px-1 py-0.5 text-slate-600 hover:bg-white hover:text-slate-900 disabled:cursor-not-allowed disabled:opacity-35"
+                    >
+                      <ArrowUpToLine className="h-3 w-3" />置顶
+                    </button>
+                    <button
+                      type="button"
+                      title="前移"
+                      aria-label={`前移 ${item.name}`}
+                      disabled={busy || index === 0}
+                      onClick={(e) => { e.stopPropagation(); onMove(key, 'prev'); }}
+                      className="rounded p-1 text-slate-600 hover:bg-white hover:text-slate-900 disabled:cursor-not-allowed disabled:opacity-35"
+                    >
+                      <ArrowLeft className="h-3.5 w-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      title="后移"
+                      aria-label={`后移 ${item.name}`}
+                      disabled={busy || index === items.length - 1}
+                      onClick={(e) => { e.stopPropagation(); onMove(key, 'next'); }}
+                      className="rounded p-1 text-slate-600 hover:bg-white hover:text-slate-900 disabled:cursor-not-allowed disabled:opacity-35"
+                    >
+                      <ArrowRight className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
+            {onDelete && (!storyboard || item.is_custom || String(item.id).startsWith('custom_')) && (
+              <button type="button" aria-label={`删除 ${item.name}`} disabled={busy} onClick={() => onDelete(item)}
+                className="absolute right-2 top-2 rounded-md border border-slate-200 bg-white p-1.5 text-slate-700 focus-visible:outline focus-visible:outline-2 hover:text-rose-700">
+                <Trash2 className="h-4 w-4" />
+              </button>
+            )}
+          </li>
+        );
+      })}
+    </ul>
+  );
+}
+
+const TITLE_MIXES = {
+  t1: [[1, '怀旧年代剧照']], t2: [[2, '古风工笔绘卷']], t4: [[4, '极简留白水墨']],
+  t5: [[5, '禅意山水']], t6: [[3, '纪实老照片'], [6, '壮丽航拍']],
+  t7: [['t7', '壮丽航拍']], t8: [['t8', '壮丽航拍']],
+};
+
+function TitleStyleDetails({ style, onClose, panelRef }) {
+  const demo = titleDemo(style);
+  return (
+    <aside ref={panelRef} aria-label="标题样式详情" className="space-y-4 border-t border-slate-200 pt-4 xl:border-l xl:border-t-0 xl:pl-5 xl:pt-0">
+      <div className="flex items-center justify-between gap-2">
+        <h3 className="text-base font-semibold text-slate-900">{style.name}</h3>
+        <button type="button" aria-label="关闭标题样式详情" className="wb-btn-secondary p-1.5" onClick={onClose}><X className="h-4 w-4" /></button>
+      </div>
+      {demo && <a href={demo} target="_blank" rel="noreferrer" className="mx-auto block aspect-[3/4] max-w-52 overflow-hidden rounded-lg bg-slate-100" aria-label="查看原尺寸标题示例">
+        <StyleDemo src={demo} alt={style.name} />
+      </a>}
+      <p className="text-sm leading-relaxed text-slate-700">{style.prompt || '随封面画风使用预设排版。上图以撕纸书卷为例。'}</p>
+      {TITLE_MIXES[style.key] && (
+        <div className="space-y-2 border-t border-slate-200 pt-3">
+          <h4 className="text-sm font-semibold text-slate-800">混搭示例</h4>
+          <div className="grid grid-cols-2 gap-2">
+            {TITLE_MIXES[style.key].map(([number, name]) => {
+              const src = `/demos/cover-presets/mix-${number}.png`;
+              return (
+                <a href={src} target="_blank" rel="noreferrer" key={number} className="block text-xs font-medium text-teal-800 hover:underline">
+                  <span className="mb-1 block aspect-[3/4] overflow-hidden rounded-lg bg-slate-100"><StyleDemo src={src} alt={name} /></span>
+                  {name}
+                </a>
+              );
+            })}
+          </div>
+        </div>
+      )}
+    </aside>
+  );
+}
+
+function CoverBackgroundManager() {
+  const confirm = useConfirm();
+  const [items, setItems] = useState(null);
+  const [editing, setEditing] = useState(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  useEffect(() => {
+    const controller = new AbortController();
+    api.get('/api/cover-backgrounds', { signal: controller.signal })
+      .then(({ backgrounds }) => { if (!controller.signal.aborted) setItems(backgrounds); })
+      .catch((reason) => { if (!controller.signal.aborted) setError(reason.message); });
+    return () => controller.abort();
+  }, []);
+
+  async function rename(event) {
+    event.preventDefault();
+    setBusy(true);
+    setError('');
+    try {
+      const { background } = await api.put(`/api/cover-backgrounds/${editing.id}`, { name: editing.name });
+      setItems((current) => current.map((item) => item.id === background.id ? background : item));
+      setEditing(null);
+    } catch (reason) {
+      setError(reason.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function remove(item) {
+    if (!await confirm(`从图库删除「${item.name}」？已生成的封面会保留。`)) return;
+    setBusy(true);
+    setError('');
+    try {
+      await api.del(`/api/cover-backgrounds/${item.id}`);
+      setItems((current) => current.filter((background) => background.id !== item.id));
+      setEditing(null);
+    } catch (reason) {
+      setError(reason.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <section aria-label="底图管理" className="space-y-4">
+      <h3 className="text-sm font-semibold text-slate-900">已上传的封面底图{items && <span className="ml-2 text-xs font-normal text-slate-600">{items.length} 张</span>}</h3>
+      {error && <p role="alert" className="rounded-lg bg-red-50 px-3 py-2 text-sm text-red-800">{error}</p>}
+      {!items && !error && <p role="status" className="text-sm text-slate-600">正在读取底图…</p>}
+      {items?.length === 0 && <p className="rounded-lg border border-dashed border-slate-300 px-4 py-8 text-center text-sm text-slate-600">图库还没有底图。可在生成封面窗口选择固定底图模式并上传。</p>}
+      {items?.length > 0 && (
+        <ul className="grid list-none grid-cols-[repeat(auto-fill,minmax(min(100%,168px),1fr))] gap-3">
+          {items.map((item) => (
+            <li key={item.id} className="min-w-0 overflow-hidden rounded-xl border border-slate-200 bg-white">
+              <a href={item.url} target="_blank" rel="noreferrer" aria-label={`查看原图 ${item.name}`}
+                className="block aspect-[4/3] bg-slate-100">
+                <StyleDemo src={item.url} alt={item.name} fit="object-contain" />
+              </a>
+              <div className="space-y-2 p-2.5">
+                {editing?.id === item.id ? (
+                  <form onSubmit={rename} className="space-y-2">
+                    <input autoFocus required maxLength={120} aria-label="底图名称" className="wb-input w-full text-xs"
+                      value={editing.name} disabled={busy} onChange={(event) => setEditing({ ...editing, name: event.target.value })} />
+                    <div className="flex flex-wrap gap-2">
+                      <button type="submit" className="wb-btn-primary px-2 py-1 text-xs" disabled={busy || !editing.name.trim()}>保存名称</button>
+                      <button type="button" className="wb-btn-secondary px-2 py-1 text-xs" disabled={busy} onClick={() => setEditing(null)}>取消</button>
+                    </div>
+                  </form>
+                ) : (
+                  <>
+                    <p className="truncate text-sm font-medium text-slate-900" title={item.name}>{item.name}</p>
+                    <p className="text-xs tabular-nums text-slate-600">{item.width} × {item.height}</p>
+                    <div className="flex flex-wrap gap-2">
+                      <button type="button" className="wb-btn-secondary px-2 py-1 text-xs" disabled={busy}
+                        aria-label={`改名 ${item.name}`} onClick={() => { setError(''); setEditing({ id: item.id, name: item.name }); }}>
+                        改名
+                      </button>
+                      <button type="button" className="wb-btn-secondary px-2 py-1 text-xs text-red-700" disabled={busy}
+                        aria-label={`删除 ${item.name}`} onClick={() => remove(item)}>
+                        删除
+                      </button>
+                    </div>
+                  </>
+                )}
+              </div>
+            </li>
+          ))}
+        </ul>
+      )}
+    </section>
+  );
+}
+
+function CoverStylePools({ settings, onSaved, notify }) {
+  const [pools, setPools] = useState(settings?.cover_style_pools || {});
+  const [track, setTrack] = useState('');
+  const [saving, setSaving] = useState(false);
+  const current = (track ? pools.tracks?.[track] : pools.default) || {};
+  const titles = settings?.cover_title_styles || [];
+  const visuals = settings?.cover_styles || [];
+  const shownVisuals = visuals.filter((item) => !item.hidden);
+  const selectableVisuals = shownVisuals.length ? shownVisuals : visuals;
+  const toggle = (kind, key) => {
+    const prior = current[kind] || [];
+    const next = { ...current, [kind]: prior.includes(key) ? prior.filter((item) => item !== key) : [...prior, key] };
+    setPools(track ? { ...pools, tracks: { ...pools.tracks, [track]: next } } : { ...pools, default: next });
+  };
+  const selectAllKind = (kind, options) => {
+    const allKeys = options.map((item) => item.key);
+    const allSelected = allKeys.length > 0 && allKeys.every((key) => (current[kind] || []).includes(key));
+    const next = { ...current, [kind]: allSelected ? [] : allKeys };
+    setPools(track ? { ...pools, tracks: { ...pools.tracks, [track]: next } } : { ...pools, default: next });
+  };
+  const save = async () => {
+    setSaving(true);
+    try {
+      const valid = (rule) => ({
+        visual: (rule?.visual || []).filter((key) => visuals.some((style) => style.key === key)),
+        title: (rule?.title || []).filter((key) => titles.some((style) => style.key === key)),
+      });
+      const result = await api.put('/api/cover-styles/pools', {
+        default: valid(pools.default),
+        tracks: Object.fromEntries(Object.entries(pools.tracks || {}).map(([key, rule]) => [key, valid(rule)])),
+      });
+      setPools(result.cover_style_pools);
+      await onSaved?.();
+      notify?.('封面默认风格已保存', 'success');
+    } catch (error) {
+      notify?.(error.message, 'error');
+    } finally {
+      setSaving(false);
+    }
+  };
+  return (
+    <section className="space-y-5" aria-label="赛道封面默认风格">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <h2 className="text-base font-semibold text-slate-900">赛道封面默认风格</h2>
+      </div>
+      <div role="group" aria-label="配置赛道" className="flex flex-wrap gap-2">
+        {[{ key: '', name: '全局默认' }, ...(settings?.cover_style_tracks || [])].map(({ key, name }) => (
+          <button key={key} type="button" onClick={() => setTrack(key)} aria-pressed={key === track}
+            className={`rounded-lg border px-3 py-1.5 text-xs font-medium ${key === track
+              ? 'border-teal-700 bg-teal-50 text-teal-900' : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-100'}`}>
+            {name}
+          </button>
+        ))}
+      </div>
+          <fieldset className="min-w-0 border-t border-slate-200 pt-3">
+            <legend className="pr-2 text-sm font-semibold text-slate-900">封面风格</legend>
+            <div className="mb-2 flex items-center justify-end">
+              <button
+                type="button"
+                onClick={() => selectAllKind('visual', selectableVisuals)}
+                className="rounded border border-slate-200 bg-white px-2 py-0.5 text-[11px] text-slate-600 hover:bg-slate-50"
+              >
+                {selectableVisuals.length > 0 && selectableVisuals.every((item) => (current.visual || []).includes(item.key)) ? '清空' : '全选'}
+              </button>
+            </div>
+            <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
+              {selectableVisuals.map((item) => (
+                <label className="flex cursor-pointer items-center gap-2 rounded-lg border border-slate-200 px-2 py-1.5 text-xs text-slate-800 hover:border-slate-400 has-[:checked]:border-teal-700 has-[:checked]:bg-teal-50" key={item.key}>
+                  <input className="h-4 w-4 shrink-0 accent-teal-700" type="checkbox" checked={(current.visual || []).includes(item.key)} onChange={() => toggle('visual', item.key)} />
+                  <span className="h-10 w-[30px] shrink-0 overflow-hidden rounded bg-slate-100">
+                    <StyleDemo src={coverDemo(item)} emptyLabel="" />
+                  </span>
+                  <span>{item.name}</span>
+                </label>
+              ))}
+            </div>
+          </fieldset>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <p className="text-xs text-slate-600">{track ? '留空沿用全局默认。' : '多选时，每个项目随机抽一种封面风格。'}同一系列共用一套。</p>
+        <button type="button" className="wb-btn-primary text-xs" onClick={save} disabled={saving}>保存默认风格</button>
+      </div>
+    </section>
+  );
+}
+
 export default function SettingsPage({
   settings,
   providers = [],
   commentTemplates = [],
+  artStyles = [],
   onReloadAll,
   notify,
 }) {
+  const confirm = useConfirm();
   const [tab, setTab] = useState('models');
+  const [styleSection, setStyleSection] = useState('cover');
+  const [styleQuery, setStyleQuery] = useState('');
+  const [styleEditor, setStyleEditor] = useState('');
+  const [showLegacyTitleStyles, setShowLegacyTitleStyles] = useState(false);
+  const [coverVisibilityFilter, setCoverVisibilityFilter] = useState('all');
+  const [titleStyleKey, setTitleStyleKey] = useState('');
+  const [titleForm, setTitleForm] = useState({ name: '', prompt: '', typeset_preset: 't7', demo_ref: '' });
+  const [styleImport, setStyleImport] = useState(null);
+  const [importingStyles, setImportingStyles] = useState(false);
+  const styleDetailsRef = useRef(null);
   const [saving, setSaving] = useState(false);
 
   // Tab 1: Active model settings
@@ -74,8 +531,18 @@ export default function SettingsPage({
     ...Object.fromEntries(ALL_LLM_ROWS.flatMap(({ pKey, mKey }) => [[pKey, ''], [mKey, '']])),
     copy_rewrite_rounds: 3,
     copy_strict_wenpp_gate: false,
+    text_concurrency: 2,
     image_concurrency: 2,
     tts_concurrency: 1,
+    storyboard_min_shots: '',
+    storyboard_max_shots: '',
+    default_asr_engine: 'local_whisper',
+    whisper_model: '',
+    whisper_url: '',
+    whisper_transcription_path: '/v1/audio/transcriptions',
+    whisper_models_path: '/v1/models',
+    intake_vision_model: '',
+    intake_ai_calibrate: true,
     llm_provider_id: '',
     llm_model: '',
     image_provider_id: '',
@@ -92,7 +559,8 @@ export default function SettingsPage({
   const [manualModel, setManualModel] = useState('');
 
   // Tab 3: Comment guide templates CRUD
-  const [editingTpl, setEditingTpl] = useState({ id: '', name: '', content: '' });
+  const [editingTpl, setEditingTpl] = useState({ id: '', category: 'attached_cart', name: '', content: '' });
+  const [tplCategoryFilter, setTplCategoryFilter] = useState('all');
 
   // Tab 3.5: Jianying Presets CRUD & Visible Animation Options
   const [jyPresets, setJyPresets] = useState([]);
@@ -108,6 +576,26 @@ export default function SettingsPage({
   const [savingVisOpts, setSavingVisOpts] = useState(false);
   const { subtitleFonts, animationOptions, motionOptions } = jianyingOptions(settings);
 
+  // Styles tab state
+  const EMPTY_VISUAL_STYLE = {
+    name: '', shortName: '', tag: '自定义', description: '', prefix: '', suffix: '', negativePrompt: '', preview_image: '',
+  };
+  const EMPTY_COVER_STYLE = {
+    name: '', summary: '', description: '', preview_image: '',
+    typography: '', negative_prompt: '', title_wrap: 'auto', title_max_lines: 2, inherit_project_style: true,
+  };
+  const [editingVisualId, setEditingVisualId] = useState(null);
+  const [visualForm, setVisualForm] = useState(EMPTY_VISUAL_STYLE);
+  const [editingCoverKey, setEditingCoverKey] = useState(null);
+  const [coverForm, setCoverForm] = useState(EMPTY_COVER_STYLE);
+  useEffect(() => {
+    if (tab === 'styles' && !window.matchMedia('(min-width: 1280px)').matches) {
+      styleDetailsRef.current?.scrollIntoView({ block: 'start' });
+    }
+  }, [tab, styleSection, styleEditor, titleStyleKey, editingVisualId, editingCoverKey]);
+  const [styleBusy, setStyleBusy] = useState(false);
+  const [demoBusyKind, setDemoBusyKind] = useState('');
+
   // Tab 4: Paths & keys
   const [importingKeys, setImportingKeys] = useState(false);
   const [storage, setStorage] = useState(null);
@@ -117,7 +605,6 @@ export default function SettingsPage({
   const [pathForm, setPathForm] = useState({
     jianying_draft_root: '',
     archive_root: '',
-    whisper_url: 'http://127.0.0.1:8000',
     henghengmao_api_key: '',
     henghengmao_base_url: '',
     doubao_asr_token: '',
@@ -131,8 +618,18 @@ export default function SettingsPage({
         ...Object.fromEntries(ALL_LLM_ROWS.flatMap(({ pKey, mKey }) => [[pKey, settings[pKey] || ''], [mKey, settings[mKey] || '']])),
         copy_rewrite_rounds: settings.copy_rewrite_rounds === 4 ? 4 : 3,
         copy_strict_wenpp_gate: Boolean(settings.copy_strict_wenpp_gate),
+        text_concurrency: settings.text_concurrency ?? 2,
         image_concurrency: settings.image_concurrency ?? 2,
         tts_concurrency: settings.tts_concurrency ?? 1,
+        storyboard_min_shots: settings.storyboard_min_shots ?? '',
+        storyboard_max_shots: settings.storyboard_max_shots ?? '',
+        default_asr_engine: settings.default_asr_engine || 'local_whisper',
+        whisper_model: settings.whisper_model || '',
+        whisper_url: settings.whisper_url || 'http://127.0.0.1:8000',
+        whisper_transcription_path: settings.whisper_transcription_path || '/v1/audio/transcriptions',
+        whisper_models_path: settings.whisper_models_path || '/v1/models',
+        intake_vision_model: settings.intake_vision_model || '',
+        intake_ai_calibrate: settings.intake_ai_calibrate !== false,
         llm_provider_id: settings.llm_provider_id || '',
         llm_model: settings.llm_model || '',
         image_provider_id: settings.image_provider_id || '',
@@ -143,7 +640,6 @@ export default function SettingsPage({
       setPathForm({
         jianying_draft_root: settings.jianying_draft_root || settings.draft_root || '',
         archive_root: settings.archive_root || '',
-        whisper_url: settings.whisper_url || 'http://127.0.0.1:8000',
         henghengmao_api_key: '',
         henghengmao_base_url: settings.henghengmao_base_url || intake.hhm_endpoint || '',
         doubao_asr_token: '',
@@ -344,7 +840,7 @@ export default function SettingsPage({
   };
 
   const handleDeleteProvider = async (id) => {
-    if (!window.confirm('确定删除该供应商？')) return;
+    if (!await confirm('确定删除该供应商？')) return;
     try {
       await api.del(`/api/providers/${id}`);
       if (editingProvider?.id === id) {
@@ -370,7 +866,7 @@ export default function SettingsPage({
       } else {
         await api.post('/api/comment-guide/templates', editingTpl);
       }
-      setEditingTpl({ id: '', name: '', content: '' });
+      setEditingTpl({ id: '', category: tplCategoryFilter === 'all' ? 'attached_cart' : tplCategoryFilter, name: '', content: '' });
       await onReloadAll?.();
       notify?.('引导文案模板已保存', 'success');
     } catch (err) {
@@ -381,7 +877,7 @@ export default function SettingsPage({
   };
 
   const handleDeleteTemplate = async (id) => {
-    if (!window.confirm('确定删除该评论区引导文案模板？')) return;
+    if (!await confirm('确定删除该评论区引导文案模板？')) return;
     try {
       await api.del(`/api/comment-guide/templates/${id}`);
       await onReloadAll?.();
@@ -420,7 +916,7 @@ export default function SettingsPage({
   };
 
   const handleDeleteJianyingPreset = async (id) => {
-    if (!window.confirm('确定删除该剪映预设配置？')) return;
+    if (!await confirm('确定删除该剪映预设配置？')) return;
     const next = jyPresets.filter((p) => p.id !== id);
     try {
       const res = await api.put('/api/settings/jianying-presets', { presets: next });
@@ -492,6 +988,7 @@ export default function SettingsPage({
   const copyRow = LLM_ROWS.find((r) => r.pKey === 'copy_llm_provider_id');
   const recReviewRow = LLM_ROWS.find((r) => r.pKey === 'recreation_review_llm_provider_id');
   const recWriteRow = LLM_ROWS.find((r) => r.pKey === 'recreation_write_llm_provider_id');
+  const routineRow = LLM_ROWS.find((r) => r.pKey === 'routine_llm_provider_id');
   const storyboardRow = LLM_ROWS.find((r) => r.pKey === 'storyboard_llm_provider_id');
   const calibrationRow = LLM_ROWS.find((r) => r.pKey === 'calibration_llm_provider_id');
   const generalRow = { kind: 'llm', title: '通用兜底 LLM', desc: '文案、分镜或校准未单独选择时使用', pKey: 'llm_provider_id', mKey: 'llm_model' };
@@ -519,7 +1016,7 @@ export default function SettingsPage({
               <p className="text-[11px] text-slate-500">按业务阶段分组配置，修改后点击右侧保存立即生效</p>
             </div>
             <div className="flex flex-wrap items-center gap-2.5">
-              {[['image_concurrency', '生图并发'], ['tts_concurrency', '配音并发']].map(([key, label]) => (
+              {[['text_concurrency', '文本并发'], ['image_concurrency', '生图并发'], ['tts_concurrency', '配音并发']].map(([key, label]) => (
                 <label key={key} className="inline-flex items-center gap-1.5 rounded-lg border border-[#DCE2EE] bg-[#F8FAFC] px-2.5 py-1 text-xs font-semibold text-slate-700">
                   <span>{label}</span>
                   <input
@@ -540,16 +1037,18 @@ export default function SettingsPage({
                 className="wb-btn-primary py-1.5 px-3.5 text-xs"
               >
                 {saving ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Save className="h-3.5 w-3.5" />}
-                保存模型和并发设置
+                保存模型设置
               </button>
             </div>
           </div>
 
+          <ModelCostSettings providers={providers} doubaoResource={settings?.doubao_asr_resource_id} notify={notify} />
+
           {/* Group 1: 图书二创与文案模型 */}
           <div className="space-y-2">
             <div className="text-xs font-bold text-slate-700">一、图书二创与文案模型</div>
-            <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
-              {[recReviewRow, recWriteRow, copyRow].filter(Boolean).map((row) => renderModelCard(row, '跟随通用设置'))}
+            <div className="grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-4">
+              {[recReviewRow, recWriteRow, copyRow, routineRow].filter(Boolean).map((row) => renderModelCard(row, '跟随通用设置'))}
             </div>
           </div>
 
@@ -558,10 +1057,59 @@ export default function SettingsPage({
             <div className="text-xs font-bold text-slate-700">二、视频制作与媒体模型</div>
             <div className="grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-4">
               {renderModelCard(storyboardRow, '跟随通用设置')}
-              {renderModelCard(calibrationRow, '跟随通用设置')}
               {renderModelCard(imageRow, '请选择供应商')}
               {renderModelCard(audioRow, '请选择供应商')}
             </div>
+          </div>
+
+          <section aria-label="视频抓取与转写" className="space-y-2.5 rounded-xl border border-slate-200 bg-white p-3.5">
+            <h3 className="text-xs font-bold text-slate-800">视频抓取与转写</h3>
+            <div className="grid gap-2 sm:grid-cols-2 xl:grid-cols-3">
+              <label className="space-y-1 text-xs font-medium text-slate-700">
+                <span>默认转写引擎</span>
+                <select value={modelForm.default_asr_engine} className="wb-select w-full text-xs"
+                  onChange={(e) => setModelForm((p) => ({ ...p, default_asr_engine: e.target.value }))}>
+                  <option value="local_whisper">本地 / 自建 Whisper</option>
+                  <option value="doubao">豆包云端语音识别</option>
+                </select>
+              </label>
+              <label className="space-y-1 text-xs font-medium text-slate-700">
+                <span>封面文字识别模型</span>
+                <select value={modelForm.intake_vision_model} className="wb-select w-full text-xs"
+                  onChange={(e) => setModelForm((p) => ({ ...p, intake_vision_model: e.target.value }))}>
+                  <option value="">不自动识别</option>
+                  {modelForm.intake_vision_model && !providerModelOptions(providers, 'vision').some(({ value }) => value === modelForm.intake_vision_model) && (
+                    <option value={modelForm.intake_vision_model}>当前模型已停用，请重新选择</option>
+                  )}
+                  {providerModelOptions(providers, 'vision').map(({ value, label }) => <option key={value} value={value}>{label}</option>)}
+                </select>
+              </label>
+            </div>
+            <WhisperConnection form={modelForm} setForm={setModelForm} presets={settings?.whisper_models || []} />
+            <button type="button" className="text-xs font-medium text-indigo-700 hover:underline" onClick={() => setTab('paths')}>
+              配置哼哼猫和豆包接口
+            </button>
+            <div className="grid gap-2 sm:grid-cols-2">
+              {renderModelCard(calibrationRow, '跟随通用设置')}
+              <label className="flex items-center gap-1.5 text-xs text-slate-700">
+                <input type="checkbox" checked={modelForm.intake_ai_calibrate}
+                  onChange={(e) => setModelForm((p) => ({ ...p, intake_ai_calibrate: e.target.checked }))} />
+                一键转写后自动用 AI 校准
+              </label>
+            </div>
+          </section>
+
+          <div className="flex flex-wrap items-center gap-x-4 gap-y-2 rounded-xl border border-slate-200 bg-white px-3.5 py-2.5 text-xs">
+            <span className="font-semibold text-slate-800">AI 分镜默认镜数</span>
+            {[['storyboard_min_shots', '最少'], ['storyboard_max_shots', '最多']].map(([key, label]) => (
+              <label key={key} className="inline-flex items-center gap-1.5 text-slate-700">
+                {label}
+                <input type="number" min={1} max={100} step={1} placeholder="自动"
+                  value={modelForm[key]} className="wb-input w-16 py-1 text-xs"
+                  onChange={(event) => setModelForm((previous) => ({ ...previous, [key]: event.target.value }))} />
+              </label>
+            ))}
+            <span className="text-[11px] text-slate-500">留空时按文案长度计算</span>
           </div>
 
           {/* Group 3: 通用兜底 LLM (Single compact row) */}
@@ -1434,33 +1982,63 @@ export default function SettingsPage({
       ) : null}
 
       {/* TAB 3: 评论区引导文案 */}
-      {tab === 'comment_guides' ? (
+      {tab === 'comment_guides' ? (() => {
+        const guideCats = Array.isArray(settings?.comment_guide_categories) ? settings.comment_guide_categories : [];
+        const filteredTpls = tplCategoryFilter === 'all'
+          ? commentTemplates
+          : commentTemplates.filter((t) => (t.category || 'showcase_no_cart') === tplCategoryFilter);
+        return (
         <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
           <div className="wb-card p-4 space-y-2.5 lg:col-span-5">
             <div className="flex items-center justify-between">
-              <span className="text-sm font-bold text-slate-800">本地模板列表 ({commentTemplates.length})</span>
+              <span className="text-sm font-bold text-slate-800">实战模板库 ({filteredTpls.length}/{commentTemplates.length})</span>
               <button
                 type="button"
-                onClick={() => setEditingTpl({ id: '', name: '', content: '' })}
+                onClick={() => setEditingTpl({ id: '', category: tplCategoryFilter === 'all' ? 'attached_cart' : tplCategoryFilter, name: '', content: '' })}
                 className="wb-btn-primary py-1.5 text-xs"
               >
                 <Plus className="h-3.5 w-3.5" />
                 新建模板
               </button>
             </div>
-            <div className="space-y-2">
-              {commentTemplates.map((tpl) => (
+            {guideCats.length > 0 && (
+              <div className="flex flex-wrap gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => setTplCategoryFilter('all')}
+                  className={`rounded-md border px-2 py-0.5 text-[11px] font-medium ${
+                    tplCategoryFilter === 'all' ? 'border-indigo-500 bg-indigo-50 text-indigo-800' : 'border-slate-200 bg-white text-slate-600'
+                  }`}
+                >
+                  全部
+                </button>
+                {guideCats.map((cat) => (
+                  <button
+                    key={cat.key}
+                    type="button"
+                    onClick={() => setTplCategoryFilter(cat.key)}
+                    className={`rounded-md border px-2 py-0.5 text-[11px] font-medium ${
+                      tplCategoryFilter === cat.key ? 'border-indigo-500 bg-indigo-50 text-indigo-800' : 'border-slate-200 bg-white text-slate-600'
+                    }`}
+                  >
+                    {cat.label}
+                  </button>
+                ))}
+              </div>
+            )}
+            <div className="max-h-[60vh] overflow-y-auto space-y-2 pr-1">
+              {filteredTpls.map((tpl) => (
                 <div
                   key={tpl.id}
-                  onClick={() => setEditingTpl({ ...tpl })}
+                  onClick={() => setEditingTpl({ category: 'showcase_no_cart', ...tpl })}
                   className={`cursor-pointer rounded-xl border p-3 transition ${
                     editingTpl.id === tpl.id
                       ? 'bg-[#EEF2FF] border-[#6366F1]'
                       : 'bg-white border-[#E5E9F2] hover:bg-slate-50'
                   }`}
                 >
-                  <div className="flex items-center justify-between">
-                    <span className="text-sm font-semibold text-slate-800">{tpl.name}</span>
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-semibold text-slate-800 truncate">{tpl.name}</span>
                     <button
                       type="button"
                       onClick={(e) => {
@@ -1482,15 +2060,29 @@ export default function SettingsPage({
             <h2 className="text-sm font-bold text-slate-800">
               {editingTpl.id ? '编辑评论区引导文案模板' : '新建评论区引导文案模板'}
             </h2>
-            <div>
-              <label className="mb-1 block text-xs font-semibold text-slate-600">模板名称</label>
-              <input
-                type="text"
-                value={editingTpl.name}
-                onChange={(e) => setEditingTpl((t) => ({ ...t, name: e.target.value }))}
-                placeholder="例如：书单置顶引流 / 人物故事互动"
-                className="wb-input"
-              />
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <div>
+                <label className="mb-1 block text-xs font-semibold text-slate-600">模板名称</label>
+                <input
+                  type="text"
+                  value={editingTpl.name}
+                  onChange={(e) => setEditingTpl((t) => ({ ...t, name: e.target.value }))}
+                  placeholder="例如：书单置顶引流 / 人物故事互动"
+                  className="wb-input"
+                />
+              </div>
+              <div>
+                <label className="mb-1 block text-xs font-semibold text-slate-600">适用场景</label>
+                <select
+                  value={editingTpl.category || 'showcase_no_cart'}
+                  onChange={(e) => setEditingTpl((t) => ({ ...t, category: e.target.value }))}
+                  className="wb-select w-full text-xs"
+                >
+                  {(guideCats.length ? guideCats : [{ key: 'showcase_no_cart', label: '未挂车 · 主页橱窗' }]).map((cat) => (
+                    <option key={cat.key} value={cat.key}>{cat.label}</option>
+                  ))}
+                </select>
+              </div>
             </div>
             <div>
               <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2">
@@ -1498,10 +2090,11 @@ export default function SettingsPage({
                 <div className="flex flex-wrap items-center gap-1.5">
                   {[
                     { tok: '{book_name}', lbl: '书名' },
-                    { tok: '{book_name_dot}', lbl: '书·名' },
-                    { tok: '{book_name_dash}', lbl: '书-名' },
-                    { tok: '{title}', lbl: '标题' },
+                    { tok: '{author}', lbl: '作者' },
+                    { tok: '{edition}', lbl: '版本' },
+                    { tok: '{publisher}', lbl: '出版社' },
                     { tok: '{person_name}', lbl: '人物' },
+                    { tok: '{episode_title}', lbl: '上下集标题' },
                   ].map((v) => (
                     <button
                       key={v.tok}
@@ -1530,7 +2123,8 @@ export default function SettingsPage({
             </div>
           </div>
         </div>
-      ) : null}
+        );
+      })() : null}
 
       {/* TAB 4: 本地路径与其他 */}
       {tab === 'paths' ? (
@@ -1571,17 +2165,8 @@ export default function SettingsPage({
                 className="wb-input font-mono text-xs"
               />
             </div>
-            <div>
-              <label className="mb-1 block text-xs font-semibold text-slate-600">本地 Whisper 服务地址</label>
-              <input
-                type="text"
-                value={pathForm.whisper_url}
-                onChange={(e) => setPathForm((p) => ({ ...p, whisper_url: e.target.value }))}
-                placeholder="http://127.0.0.1:8000"
-                className="wb-input font-mono text-xs"
-              />
-            </div>
           </div>
+
 
           <div className="border-t border-[#E5E9F2] pt-4">
             <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
@@ -1693,6 +2278,680 @@ export default function SettingsPage({
           </div>
         </div>
       ) : null}
+
+      {tab === 'styles' ? (() => {
+        const labels = { cover: '封面风格', visual: '分镜画风', defaults: '赛道默认', backgrounds: '底图管理' };
+        const catalog = styleSection === 'cover' ? (settings?.cover_styles || [])
+          : artStyles;
+        const query = styleQuery.trim().toLocaleLowerCase();
+        const filterStyles = (items) => query ? items.filter((item) => [item.name, item.tag, item.summary, item.shortName]
+          .some((value) => value?.toLocaleLowerCase().includes(query))) : items;
+        const baseVisibleStyles = filterStyles(catalog);
+        const visibleStyles = styleSection === 'cover'
+          ? baseVisibleStyles.filter((item) => (
+            coverVisibilityFilter === 'visible' ? !item.hidden
+              : coverVisibilityFilter === 'hidden' ? Boolean(item.hidden)
+                : true
+          ))
+          : baseVisibleStyles;
+        const coverTotalCount = (settings?.cover_styles || []).length;
+        const coverVisibleCount = (settings?.cover_styles || []).filter((item) => !item.hidden).length;
+        const titleStyles = settings?.cover_title_styles || [];
+        const titleStyle = styleSection === 'cover' && showLegacyTitleStyles && titleStyles.find((item) => item.key === titleStyleKey);
+        const visualPreviewSrc = visualForm.preview_image ? mediaUrl(visualForm.preview_image)
+          : visualDemo(artStyles.find((item) => item.id === editingVisualId));
+        const coverPreviewSrc = coverForm.preview_image ? mediaUrl(coverForm.preview_image)
+          : coverDemo((settings?.cover_styles || []).find((item) => item.key === editingCoverKey));
+        const isVisual = styleSection === 'visual';
+        const canEdit = isVisual || styleSection === 'cover';
+        const showEditor = canEdit && styleEditor === styleSection;
+        const showTitleEditor = styleSection === 'cover' && showLegacyTitleStyles && styleEditor === 'title';
+        const showDetails = showEditor || showTitleEditor || Boolean(titleStyle);
+
+        const STYLE_IMPORT_TEMPLATES = {
+          cover: {
+            filename: 'cover-style-template.json',
+            label: '封面画风模板',
+            payload: {
+              schema_version: 1,
+              cover_styles: [
+                {
+                  key: 'river-dusk-still',
+                  name: '江岸暮色',
+                  summary: '夕照江岸、朦胧远山与暗部留白',
+                  description: '以一眼可辨的江岸或水路为主体，参考温暖夕照、冷暖互补的云雾与电影质感，保持前后景层次。顺着场景的光向保留一块干净的标题空间。',
+                  negative_prompt: '杂乱背景、过度锐化、遮挡主体、水印、播放按钮',
+                  title_wrap: 'auto',
+                  title_max_lines: 2,
+                  inherit_project_style: false,
+                  demo_ref: 'v5',
+                },
+              ],
+            },
+          },
+          title: {
+            filename: 'title-style-template.json',
+            label: '标题风格模板',
+            payload: {
+              schema_version: 1,
+              title_styles: [
+                {
+                  key: 'ink-gold-keywords',
+                  name: '暖白墨字 · 金色着重',
+                  prompt: '以有笔势的暖白字为主，配适量深色轮廓和跟随场景光向的投影，从当前标题选一个值得强调的短词，以浅金、浅黄或更醒目的字号提亮。主副标的行数和位置根据主体、留白和横竖构图调整，有集数时可加小红签。',
+                  typeset_preset: 't7',
+                  demo_ref: 't7',
+                },
+              ],
+            },
+          },
+        };
+
+        function downloadStyleTemplate(kind) {
+          const template = STYLE_IMPORT_TEMPLATES[kind];
+          if (!template) return;
+          downloadTextFile(
+            template.filename,
+            JSON.stringify(template.payload, null, 2) + '\n',
+            'application/json;charset=utf-8',
+          );
+          notify?.(`已导出${template.label}（${template.filename}）`, 'success');
+        }
+
+        async function importStyles(event) {
+          const file = event.target.files?.[0];
+          event.target.value = '';
+          if (!file) return;
+          setImportingStyles(true);
+          setStyleImport(null);
+          try {
+            if (file.size > 600_000) throw new Error('导入文件不能超过 600 KB');
+            let payload;
+            try {
+              payload = JSON.parse((await file.text()).replace(/^\uFEFF/, ''));
+            } catch {
+              throw new Error('文件不是有效的 JSON。请按模板修正后重新导入。');
+            }
+            const { summary } = await api.post('/api/cover-styles/import', payload);
+            setStyleImport({ summary });
+            await onReloadAll?.();
+          } catch (error) {
+            setStyleImport({ error: error.message });
+          } finally {
+            setImportingStyles(false);
+          }
+        }
+
+        async function saveTitleStyle(event) {
+          event.preventDefault();
+          setStyleBusy(true);
+          try {
+            const result = await api.post('/api/cover-title-styles', titleForm);
+            setStyleEditor('');
+            setTitleStyleKey(result.cover_title_styles.at(-1)?.key || '');
+            await onReloadAll?.();
+            notify?.('标题风格已新增', 'success');
+          } catch (error) {
+            notify?.(error.message || '保存标题风格失败', 'error');
+          } finally {
+            setStyleBusy(false);
+          }
+        }
+
+        function selectStyle(item) {
+          setTitleStyleKey('');
+          setStyleEditor(styleSection);
+          if (isVisual) {
+            setEditingVisualId(item.id);
+            setVisualForm({
+              name: item.name || '', shortName: item.shortName || '', tag: item.tag || '自定义',
+              description: item.description || '', prefix: item.prefix || item.positivePrompt || '',
+              suffix: item.suffix || '', negativePrompt: item.negativePrompt || '', preview_image: item.preview_image || '',
+            });
+          } else {
+            setEditingCoverKey(item.key);
+            setCoverForm({
+              name: item.name || '', summary: item.summary || '', description: item.description || '',
+              typography: item.typography || '',
+              preview_image: item.preview_image || '', negative_prompt: item.negative_prompt || '',
+              title_wrap: item.title_wrap || 'legacy', title_max_lines: item.title_max_lines || 2,
+              inherit_project_style: item.inherit_project_style !== false,
+            });
+          }
+        }
+
+        function createStyle() {
+          setTitleStyleKey('');
+          setStyleEditor(styleSection);
+          if (isVisual) {
+            setEditingVisualId(null);
+            setVisualForm(EMPTY_VISUAL_STYLE);
+          } else {
+            setEditingCoverKey(null);
+            setCoverForm(EMPTY_COVER_STYLE);
+          }
+        }
+
+        async function toggleCoverStyleHidden(item) {
+          const nextHidden = !item.hidden;
+          setStyleBusy(true);
+          try {
+            await api.put(`/api/cover-styles/${encodeURIComponent(item.key)}/visibility`, { hidden: nextHidden });
+            await onReloadAll?.();
+            notify?.(nextHidden ? `已隐藏「${item.name}」` : `已显示「${item.name}」`, 'success');
+          } catch (error) {
+            notify?.(error.message || '切换封面风格显示状态失败', 'error');
+          } finally {
+            setStyleBusy(false);
+          }
+        }
+
+        async function moveCoverStyle(key, action) {
+          const keys = (settings?.cover_styles || []).map((item) => item.key);
+          const idx = keys.indexOf(key);
+          if (idx < 0) return;
+          const next = [...keys];
+          if (action === 'top') {
+            if (idx === 0) return;
+            next.splice(idx, 1);
+            next.unshift(key);
+          } else if (action === 'prev') {
+            if (idx === 0) return;
+            [next[idx - 1], next[idx]] = [next[idx], next[idx - 1]];
+          } else if (action === 'next') {
+            if (idx >= next.length - 1) return;
+            [next[idx], next[idx + 1]] = [next[idx + 1], next[idx]];
+          } else {
+            return;
+          }
+          setStyleBusy(true);
+          try {
+            await api.put('/api/cover-styles/order', { keys: next });
+            await onReloadAll?.();
+          } catch (error) {
+            notify?.(error.message || '保存封面风格排序失败', 'error');
+          } finally {
+            setStyleBusy(false);
+          }
+        }
+
+        async function deleteStyle(item, kind = styleSection) {
+          const storyboard = kind === 'visual';
+          const title = kind === 'title';
+          if (!storyboard && !await confirm(`删除「${item.name}」？已生成的封面会保留。`, {
+            danger: true, confirmLabel: '删除',
+          })) return;
+          setStyleBusy(true);
+          try {
+            const endpoint = storyboard ? 'styles' : title ? 'cover-title-styles' : 'cover-styles';
+            await api.del(`/api/${endpoint}/${encodeURIComponent(storyboard ? item.id : item.key)}`);
+            if (title && titleStyleKey === item.key) setTitleStyleKey('');
+            if ((!title && showEditor) && (storyboard ? editingVisualId === item.id : editingCoverKey === item.key)) {
+              setStyleEditor('');
+            }
+            await onReloadAll?.();
+            notify?.(`已删除「${item.name}」`, 'success');
+          } catch (error) {
+            notify?.(error.message || '删除风格失败', 'error');
+          } finally {
+            setStyleBusy(false);
+          }
+        }
+
+        return (
+          <section aria-label="画风与封面风格" className="wb-card overflow-hidden">
+            <div className="flex flex-wrap items-center justify-between gap-x-5 gap-y-3 px-4 pb-2 pt-4 sm:px-5">
+              <h2 className="text-base font-semibold text-slate-900">风格库</h2>
+              <div role="group" aria-label="风格库分类" className="flex flex-wrap items-center gap-1">
+                {Object.entries(labels).map(([key, label]) => (
+                  <button type="button" key={key} aria-pressed={key === styleSection}
+                    onClick={() => { setStyleSection(key); setStyleQuery(''); }}
+                    className={`rounded-lg px-3 py-2 text-sm font-medium focus-visible:outline focus-visible:outline-2 focus-visible:outline-teal-700 ${
+                      key === styleSection ? 'bg-teal-50 text-teal-800' : 'text-slate-700 hover:bg-slate-100'
+                    }`}>
+                    {label}
+                  </button>
+                ))}
+              </div>
+            </div>
+            <div className="border-t border-slate-200 p-4 sm:p-5">
+              <div hidden={styleSection !== 'defaults'}>
+                <CoverStylePools settings={settings} onSaved={onReloadAll} notify={notify} />
+              </div>
+              {styleSection === 'backgrounds' && <CoverBackgroundManager />}
+              {canEdit && (
+                <div className={`grid items-start gap-5 ${showDetails ? 'xl:grid-cols-[minmax(0,1fr)_22rem]' : ''}`}>
+                  <div className="min-w-0 space-y-4">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-baseline gap-2">
+                        <h3 className="text-sm font-semibold text-slate-900">{isVisual ? '分镜画风' : '封面风格预览'}</h3>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2">
+                        {!isVisual && (
+                          <label className="wb-btn-secondary cursor-pointer px-2.5 py-1.5 text-xs focus-within:outline focus-within:outline-2">
+                            {importingStyles ? '导入中…' : '一键导入风格'}
+                            <input type="file" accept=".json,application/json" aria-label="一键导入风格"
+                              className="sr-only" disabled={importingStyles || styleBusy} onChange={importStyles} />
+                          </label>
+                        )}
+                        <label className="relative block w-44 max-w-full sm:w-52">
+                          <Search className="pointer-events-none absolute left-2.5 top-2.5 h-4 w-4 text-slate-500" />
+                          <input type="search" aria-label="搜索风格" placeholder="搜索风格"
+                            value={styleQuery} onChange={(event) => setStyleQuery(event.target.value)}
+                            className="wb-input w-full pl-8 text-sm" />
+                        </label>
+                        {canEdit && (
+                          <button type="button" disabled={styleBusy || Boolean(demoBusyKind)}
+                            className="wb-btn-secondary px-2.5 py-1.5 text-xs" onClick={createStyle}>
+                            <Plus className="h-4 w-4" />新增{isVisual ? '分镜画风' : '封面画风'}
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                    {!isVisual && styleImport && (
+                      <p role={styleImport.error ? 'alert' : 'status'} className={`rounded-lg px-3 py-2 text-xs ${styleImport.error ? 'bg-rose-50 text-rose-800' : 'bg-teal-50 text-teal-900'}`}>
+                        {styleImport.error || `已新增封面画风 ${styleImport.summary.cover_styles.added} 项、标题风格 ${styleImport.summary.title_styles.added} 项，跳过 ${styleImport.summary.cover_styles.unchanged + styleImport.summary.title_styles.unchanged} 项重复配置。`}
+                      </p>
+                    )}
+                    <div className={styleSection === 'cover' && showLegacyTitleStyles ? 'grid items-start gap-5 md:grid-cols-2' : ''}>
+                      <div className="min-w-0 space-y-2">
+                        {!isVisual && (
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <h4 className="text-sm font-semibold text-slate-800">封面画风</h4>
+                              <span className="rounded-md bg-slate-100 px-2 py-0.5 text-[11px] font-medium text-slate-600">
+                                显示中 {coverVisibleCount} / {coverTotalCount}
+                              </span>
+                              <div role="group" aria-label="显示状态筛选" className="inline-flex rounded-lg border border-slate-200 bg-white p-0.5 text-[11px]">
+                                {[
+                                  ['all', '全部'],
+                                  ['visible', '显示中'],
+                                  ['hidden', '已隐藏'],
+                                ].map(([value, label]) => (
+                                  <button
+                                    key={value}
+                                    type="button"
+                                    aria-pressed={coverVisibilityFilter === value}
+                                    onClick={() => setCoverVisibilityFilter(value)}
+                                    className={`rounded-md px-2 py-0.5 font-medium transition ${
+                                      coverVisibilityFilter === value
+                                        ? 'bg-teal-700 text-white'
+                                        : 'text-slate-600 hover:text-slate-900'
+                                    }`}
+                                  >
+                                    {label}
+                                  </button>
+                                ))}
+                              </div>
+                            </div>
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <button
+                                type="button"
+                                aria-pressed={showLegacyTitleStyles}
+                                onClick={() => {
+                                  const next = !showLegacyTitleStyles;
+                                  setShowLegacyTitleStyles(next);
+                                  if (!next) {
+                                    setTitleStyleKey('');
+                                    if (styleEditor === 'title') setStyleEditor('');
+                                  }
+                                }}
+                                className={`rounded-lg border px-2.5 py-1 text-xs font-medium transition ${
+                                  showLegacyTitleStyles
+                                    ? 'border-teal-700 bg-teal-50 text-teal-800'
+                                    : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50'
+                                }`}
+                              >
+                                {showLegacyTitleStyles ? '收起旧版标题风格库' : '旧版标题风格库（默认关闭）'}
+                              </button>
+                              <button type="button" className="wb-btn-secondary px-2 py-1 text-xs"
+                                onClick={() => downloadStyleTemplate('cover')}>
+                                <Download className="h-3.5 w-3.5" />下载封面模板
+                              </button>
+                            </div>
+                          </div>
+                        )}
+                        <StyleGallery items={visibleStyles} kind={styleSection} compact={!isVisual && showLegacyTitleStyles}
+                          selectedKey={showEditor ? (isVisual ? editingVisualId : editingCoverKey) : ''}
+                          onSelect={selectStyle} onDelete={canEdit ? deleteStyle : undefined}
+                          onMove={!isVisual && !query && coverVisibilityFilter === 'all' ? moveCoverStyle : undefined}
+                          onToggleHidden={!isVisual ? toggleCoverStyleHidden : undefined}
+                          busy={styleBusy || Boolean(demoBusyKind)} />
+                      </div>
+                      {styleSection === 'cover' && showLegacyTitleStyles && (
+                        <div className="min-w-0 space-y-2 md:border-l md:border-slate-200 md:pl-4">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <h4 className="text-sm font-semibold text-slate-800">旧版标题风格库</h4>
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <button type="button" className="wb-btn-secondary px-2 py-1 text-xs"
+                                onClick={() => downloadStyleTemplate('title')}>
+                                <Download className="h-3.5 w-3.5" />下载标题模板
+                              </button>
+                              <button type="button" className="wb-btn-secondary px-2 py-1 text-xs" disabled={styleBusy || importingStyles}
+                                onClick={() => {
+                                  setTitleStyleKey('');
+                                  setTitleForm({ name: '', prompt: '', typeset_preset: 't7', demo_ref: '' });
+                                  setStyleEditor('title');
+                                }}>
+                                <Plus className="h-4 w-4" />新增标题风格
+                              </button>
+                            </div>
+                          </div>
+                          <StyleGallery items={filterStyles(titleStyles)} kind="title" compact selectedKey={titleStyleKey}
+                            onSelect={(item) => { setTitleStyleKey(item.key); setStyleEditor(''); }}
+                            onDelete={(item) => deleteStyle(item, 'title')} busy={styleBusy || Boolean(demoBusyKind)} />
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                  {titleStyle && <TitleStyleDetails style={titleStyle} panelRef={styleDetailsRef} onClose={() => setTitleStyleKey('')} />}
+                  {showTitleEditor && (
+                    <aside ref={styleDetailsRef} aria-label="新增标题风格" className="space-y-4 border-t border-slate-200 pt-4 xl:border-l xl:border-t-0 xl:pl-5 xl:pt-0">
+                      <div className="flex items-center justify-between gap-2">
+                        <h3 className="text-sm font-semibold text-slate-900">新增标题风格</h3>
+                        <button type="button" aria-label="关闭标题风格编辑" className="wb-btn-secondary p-1.5"
+                          onClick={() => setStyleEditor('')}><X className="h-4 w-4" /></button>
+                      </div>
+                      <form className="space-y-3 text-xs" onSubmit={saveTitleStyle}>
+                        <label className="block space-y-1">
+                          <span>风格名称</span>
+                          <input required maxLength={32} className="wb-input w-full"
+                            value={titleForm.name} onChange={(event) => setTitleForm({ ...titleForm, name: event.target.value })} />
+                        </label>
+                        <label className="block space-y-1">
+                          <span>标题风格提示词</span>
+                          <textarea required maxLength={1200} rows={5} className="wb-input w-full"
+                            value={titleForm.prompt} onChange={(event) => setTitleForm({ ...titleForm, prompt: event.target.value })} />
+                        </label>
+                        <label className="block space-y-1">
+                          <span>本地排字参考</span>
+                          <select className="wb-select w-full" value={titleForm.typeset_preset}
+                            onChange={(event) => setTitleForm({ ...titleForm, typeset_preset: event.target.value })}>
+                            {coverPresets.title.map((item) =>
+                              <option key={item.key} value={item.key}>{item.name}</option>)}
+                          </select>
+                        </label>
+                        <label className="block space-y-1">
+                          <span>使用内置示例（可选）</span>
+                          <select className="wb-select w-full" value={titleForm.demo_ref}
+                            onChange={(event) => setTitleForm({ ...titleForm, demo_ref: event.target.value })}>
+                            <option value="">无示例</option>
+                            {coverPresets.title.map((item) =>
+                              <option key={item.key} value={item.key}>{item.name}</option>)}
+                          </select>
+                        </label>
+                        <button type="submit" className="wb-btn-primary px-3 py-1.5" disabled={styleBusy}>保存标题风格</button>
+                      </form>
+                    </aside>
+                  )}
+                  {showEditor && (
+                    <aside ref={styleDetailsRef} aria-label="风格详情与编辑" className="space-y-4 border-t border-slate-200 pt-4 xl:border-l xl:border-t-0 xl:pl-5 xl:pt-0">
+                      <div className="flex items-center justify-between gap-2">
+                        <h3 className="text-sm font-semibold text-slate-900">{isVisual
+                          ? (editingVisualId ? visualForm.name || '画风详情' : '新增分镜画风')
+                          : (editingCoverKey ? coverForm.name || '画风详情' : '新增封面画风')}</h3>
+                        <button type="button" aria-label="关闭风格编辑" className="wb-btn-secondary p-1.5"
+                          onClick={() => setStyleEditor('')}><X className="h-4 w-4" /></button>
+                      </div>
+                      {isVisual ? (
+            <form
+              className="min-w-0 space-y-4 text-xs"
+              onSubmit={async (e) => {
+                e.preventDefault();
+                if (!visualForm.name.trim() || !visualForm.prefix.trim()) return;
+                setStyleBusy(true);
+                try {
+                  if (editingVisualId) {
+                    await api.put(`/api/styles/${editingVisualId}`, visualForm);
+                    notify?.(`已保存画风「${visualForm.name}」`, 'success');
+                  } else {
+                    await api.post('/api/styles', visualForm);
+                    setVisualForm(EMPTY_VISUAL_STYLE);
+                    notify?.('已新增视觉画风', 'success');
+                  }
+                  await onReloadAll?.();
+                } catch (err) {
+                  notify?.(err.message || '保存视觉画风失败', 'error');
+                } finally {
+                  setStyleBusy(false);
+                }
+              }}
+            >
+              {/* Detail Card Preview */}
+              <div className="flex items-start gap-3 border-b border-slate-200 pb-3">
+                <div className="w-28 shrink-0">
+                  <div className="aspect-[4/3] w-full overflow-hidden rounded-md bg-slate-100">
+                    <StyleDemo src={visualPreviewSrc} alt={visualForm.name || '画风示例'} />
+                  </div>
+                </div>
+                <div className="min-w-0 space-y-2">
+                  <p className="text-xs leading-relaxed text-slate-700">{visualForm.description || '可在下方生成示例图。'}</p>
+                  {visualPreviewSrc && (
+                    <a href={visualPreviewSrc} target="_blank" rel="noreferrer" className="text-xs font-medium text-teal-800 hover:underline">
+                      查看原图
+                    </a>
+                  )}
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                <input
+                  className="wb-input text-xs"
+                  required
+                  placeholder="画风名称 *（如：宋代工笔花鸟）"
+                  value={visualForm.name}
+                  onChange={(e) => setVisualForm((v) => ({ ...v, name: e.target.value }))}
+                />
+                <input
+                  className="wb-input text-xs"
+                  placeholder="标签（如：国风插画）"
+                  value={visualForm.tag}
+                  onChange={(e) => setVisualForm((v) => ({ ...v, tag: e.target.value }))}
+                />
+              </div>
+              <input
+                className="wb-input text-xs"
+                placeholder="画风简介（选填）"
+                value={visualForm.description}
+                onChange={(e) => setVisualForm((v) => ({ ...v, description: e.target.value }))}
+              />
+              <textarea
+                className="wb-input text-xs"
+                rows={2}
+                required
+                placeholder="正向提示词前缀 prefix *（如：Chinese Song dynasty meticulous ink-wash painting, soft mineral colors...）"
+                value={visualForm.prefix}
+                onChange={(e) => setVisualForm((v) => ({ ...v, prefix: e.target.value }))}
+              />
+              <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                <input
+                  className="wb-input text-xs"
+                  placeholder="正向提示词后缀 suffix（选填）"
+                  value={visualForm.suffix}
+                  onChange={(e) => setVisualForm((v) => ({ ...v, suffix: e.target.value }))}
+                />
+                <input
+                  className="wb-input text-xs"
+                  placeholder="负向提示词 negativePrompt（选填）"
+                  value={visualForm.negativePrompt}
+                  onChange={(e) => setVisualForm((v) => ({ ...v, negativePrompt: e.target.value }))}
+                />
+              </div>
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                <button
+                  type="button"
+                  disabled={demoBusyKind !== '' || styleBusy || !visualForm.prefix.trim()}
+                  onClick={async () => {
+                    setDemoBusyKind('visual');
+                    try {
+                      const res = await api.post('/api/styles/demo-image', { kind: 'visual', ...visualForm });
+                      if (res?.path) {
+                        setVisualForm((v) => ({ ...v, preview_image: res.path }));
+                        notify?.('Demo 图已生成，点击右侧保存即可持久化', 'success');
+                      }
+                    } catch (err) {
+                      notify?.(err.message || '生成 Demo 图失败', 'error');
+                    } finally {
+                      setDemoBusyKind('');
+                    }
+                  }}
+                  className="wb-btn-secondary py-1.5 px-2.5 text-xs"
+                >
+                  {demoBusyKind === 'visual' ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Sparkles className="h-3.5 w-3.5 text-indigo-600" />}
+                  {demoBusyKind === 'visual' ? '生成中…' : '生成 Demo 图'}
+                </button>
+                <button type="submit" disabled={styleBusy || demoBusyKind !== ''} className="wb-btn-primary py-1.5 px-3 text-xs">
+                  <Save className="h-3.5 w-3.5" />{editingVisualId ? '保存修改' : '添加视觉画风'}
+                </button>
+              </div>
+            </form>
+                      ) : (
+            <form
+              className="min-w-0 space-y-4 text-xs"
+              onSubmit={async (e) => {
+                e.preventDefault();
+                if (!coverForm.name.trim() || !coverForm.description.trim()) return;
+                setStyleBusy(true);
+                try {
+                  if (editingCoverKey) {
+                    await api.put(`/api/cover-styles/${editingCoverKey}`, coverForm);
+                    notify?.(`已保存封面风格「${coverForm.name}」`, 'success');
+                  } else {
+                    await api.post('/api/cover-styles', coverForm);
+                    setCoverForm(EMPTY_COVER_STYLE);
+                    notify?.('已新增封面风格', 'success');
+                  }
+                  await onReloadAll?.();
+                } catch (err) {
+                  notify?.(err.message || '保存封面风格失败', 'error');
+                } finally {
+                  setStyleBusy(false);
+                }
+              }}
+            >
+              <div className="flex items-start gap-3 border-b border-slate-200 pb-3">
+                <div className="w-28 shrink-0">
+                  <div className="aspect-[3/4] w-full overflow-hidden rounded-md bg-slate-100">
+                    <StyleDemo src={coverPreviewSrc} alt={coverForm.name || '画风示例'} />
+                  </div>
+                </div>
+                <div className="min-w-0 space-y-2">
+                  <p className="text-xs leading-relaxed text-slate-700">{coverForm.summary || coverForm.description || '可在下方生成示例图。'}</p>
+                  {coverPreviewSrc && (
+                    <a href={coverPreviewSrc} target="_blank" rel="noreferrer" className="text-xs font-medium text-teal-800 hover:underline">
+                      查看原图
+                    </a>
+                  )}
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                <input
+                  className="wb-input text-xs"
+                  required
+                  placeholder="风格名称 *（如：极简白底黑字）"
+                  value={coverForm.name}
+                  onChange={(e) => setCoverForm((v) => ({ ...v, name: e.target.value }))}
+                />
+                <input
+                  className="wb-input text-xs"
+                  placeholder="一句话简介（如：高留白杂志感排版）"
+                  value={coverForm.summary}
+                  onChange={(e) => setCoverForm((v) => ({ ...v, summary: e.target.value }))}
+                />
+              </div>
+              <textarea
+                className="wb-input text-xs"
+                rows={3}
+                required
+                aria-label="画面提示词"
+                placeholder="画面提示词（构图、光线、配色和留白）"
+                value={coverForm.description}
+                onChange={(e) => setCoverForm((v) => ({ ...v, description: e.target.value }))}
+              />
+              <textarea className="wb-input text-xs" rows={2} aria-label="字体与排版提示词" placeholder="字体与排版提示词（选填）"
+                value={coverForm.typography} onChange={(e) => setCoverForm((v) => ({ ...v, typography: e.target.value }))} />
+              <textarea className="wb-input text-xs" rows={2} placeholder="反向提示词（例如荧光色、杂乱背景、文字挡脸）"
+                value={coverForm.negative_prompt}
+                onChange={(e) => setCoverForm((v) => ({ ...v, negative_prompt: e.target.value }))} />
+              <div className="flex flex-wrap items-center gap-2 text-xs">
+                <label className="flex items-center gap-1">
+                  标题换行
+                  <select className="wb-select w-auto text-xs" value={coverForm.title_wrap}
+                    onChange={(e) => setCoverForm((v) => ({ ...v, title_wrap: e.target.value }))}>
+                    <option value="auto">自动换行</option>
+                    <option value="preserve">保留输入行</option>
+                    <option value="legacy">风格原有规则</option>
+                  </select>
+                </label>
+                <label className="flex items-center gap-1">
+                  横排最多
+                  <select className="wb-select w-auto text-xs" value={coverForm.title_max_lines}
+                    onChange={(e) => setCoverForm((v) => ({ ...v, title_max_lines: Number(e.target.value) }))}>
+                    <option value={2}>2 行</option><option value={3}>3 行</option>
+                  </select>
+                </label>
+                <label className="flex items-center gap-1">
+                  <input type="checkbox" checked={coverForm.inherit_project_style}
+                    onChange={(e) => setCoverForm((v) => ({ ...v, inherit_project_style: e.target.checked }))} />
+                  继承项目画风
+                </label>
+                {editingCoverKey && (
+                  <button type="button" className="wb-btn-secondary px-2 py-1 text-xs"
+                    disabled={styleBusy || settings?.default_cover_style === editingCoverKey}
+                    onClick={async () => {
+                      setStyleBusy(true);
+                      try {
+                        await api.put('/api/cover-styles/default', { key: editingCoverKey });
+                        await onReloadAll?.();
+                        notify?.('已设为全局兜底画风', 'success');
+                      } catch (error) {
+                        notify?.(error.message || '设置默认失败', 'error');
+                      } finally {
+                        setStyleBusy(false);
+                      }
+                    }}>
+                    {settings?.default_cover_style === editingCoverKey ? '当前全局兜底' : '设为全局兜底'}
+                  </button>
+                )}
+              </div>
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                <button
+                  type="button"
+                  disabled={demoBusyKind !== '' || styleBusy || !coverForm.description.trim()}
+                  onClick={async () => {
+                    setDemoBusyKind('cover');
+                    try {
+                      const res = await api.post('/api/styles/demo-image', { kind: 'cover', key: editingCoverKey, ...coverForm });
+                      if (res?.path) {
+                        setCoverForm((v) => ({ ...v, preview_image: res.path }));
+                        notify?.('封面 Demo 图已生成，点击右侧保存即可持久化', 'success');
+                      }
+                    } catch (err) {
+                      notify?.(err.message || '生成 Demo 图失败', 'error');
+                    } finally {
+                      setDemoBusyKind('');
+                    }
+                  }}
+                  className="wb-btn-secondary py-1.5 px-2.5 text-xs"
+                >
+                  {demoBusyKind === 'cover' ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Sparkles className="h-3.5 w-3.5 text-indigo-600" />}
+                  {demoBusyKind === 'cover' ? '生成中…' : '生成 Demo 图'}
+                </button>
+                <button type="submit" disabled={styleBusy || demoBusyKind !== ''} className="wb-btn-primary py-1.5 px-3 text-xs">
+                  <Save className="h-3.5 w-3.5" />{editingCoverKey ? '保存修改' : '添加封面风格'}
+                </button>
+              </div>
+            </form>
+                      )}
+                    </aside>
+                  )}
+                </div>
+              )}
+            </div>
+          </section>
+        );
+      })() : null}
     </div>
   );
 }

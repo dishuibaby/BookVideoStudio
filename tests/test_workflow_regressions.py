@@ -4,6 +4,7 @@ import json
 import asyncio
 import base64
 import hashlib
+import io
 import os
 import shutil
 import sys
@@ -11,6 +12,7 @@ import tempfile
 import time
 import threading
 import wave
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
@@ -24,6 +26,7 @@ import httpx
 from app.core import Secrets
 from app.storyboard_state import require_current_storyboard
 from fastapi.testclient import TestClient
+from PIL import Image
 
 
 def block(*args, **kwargs):
@@ -200,7 +203,7 @@ with TestClient(server.app, base_url="http://127.0.0.1") as client:
     asset.touch()
     cover_path = fixtures / "cover" / "cover.png"
     cover_path.parent.mkdir()
-    cover_path.touch()
+    Image.new("RGB", (900, 1600), "#416865").save(cover_path)
     listed_project.shots[0].image = str(asset)
     server.store.save(listed_project)
     server.store.set_setting("studio_cover:" + listed_project.id, {"first_frame": True})
@@ -213,11 +216,46 @@ with TestClient(server.app, base_url="http://127.0.0.1") as client:
     listed = listed_row()
     assert listed["img_done"] == 1 and listed["audio_done"] == 0 and listed["shot_count"] == 1
     assert listed["export_blockers"] == ["第 1 镜缺少配音、字幕"]
+    fast_rows = client.get("/api/projects/page?include_preflight=false").raise_for_status().json()["projects"]
+    fast_row = next(row for row in fast_rows if row["id"] == listed_project.id)
+    assert fast_row["cover_thumbnail_url"] == listed["cover_thumbnail_url"]
+    thumb = client.get(listed["cover_thumbnail_url"]).raise_for_status()
+    assert thumb.headers["content-type"] == "image/jpeg"
+    with Image.open(io.BytesIO(thumb.content)) as image:
+        assert image.height == 288 and image.width == 162
+    assert client.get(listed["cover_thumbnail_url"], headers={"If-None-Match": thumb.headers["etag"]}).status_code == 304
+    original_cover = client.get(listed["cover_thumbnail_url"].removesuffix("&thumbnail=true")).raise_for_status()
+    assert original_cover.content == cover_path.read_bytes() and original_cover.headers["etag"] != thumb.headers["etag"]
     asset.rename(fixtures / "moved-image.png")
     cover_path.rename(cover_path.with_name("moved-cover.png"))
     listed = listed_row()
     assert listed["img_done"] == 0
+    assert not listed["cover_thumbnail_url"]
     assert listed["export_blockers"] == ["第 1 镜缺少图片、配音、字幕", "选作首帧的封面已丢失，请重新选择或关闭首帧"]
+    captured_cover = fixtures / "source" / "captured.jpg"
+    captured_cover.parent.mkdir(exist_ok=True)
+    Image.new("RGB", (120, 80), "#8b5344").save(captured_cover)
+    listed_project.intake_info = {"cover_local_path": str(captured_cover)}
+    server.store.save(listed_project)
+    assert "captured.jpg" in listed_row()["cover_thumbnail_url"]
+    selected_cover = cover_path.with_name("selected-cover.png")
+    Image.new("RGB", (320, 480), "#56797e").save(selected_cover)
+    server.store.set_setting("studio_cover:" + listed_project.id, {
+        "active": "selected", "first_frame": False, "history": [{"id": "selected", "path": str(selected_cover)}],
+    })
+    chosen_url = listed_row()["cover_thumbnail_url"]
+    assert "selected-cover.png" in chosen_url
+    stat = selected_cover.stat()
+    os.utime(selected_cover, ns=(stat.st_atime_ns, stat.st_mtime_ns + 100_000_000))
+    assert listed_row()["cover_thumbnail_url"] != chosen_url
+    description = "这是从原视频抓取出来的一段用于核对首页展示的简介。"
+    listed_project.title = "新项目名称"
+    listed_project.intake_info["description"] = description
+    listed_project.video_description = "这是当前项目的发布简介"
+    server.store.save(listed_project)
+    listed = listed_row()
+    assert listed["title"] == "新项目名称"
+    assert listed["source_description_preview"] == description[:20] + "…"
     print("PASS: project list keeps export preflight and rechecks moved files on refresh")
     assert client.get("/api/projects", headers={"Origin": "https://audit.example"}).status_code == 403
     assert client.get("/api/projects", headers={"Host": "audit.example"}).status_code == 403
@@ -277,6 +315,60 @@ with TestClient(server.app, base_url="http://127.0.0.1") as client:
     client.put("/api/settings", json={"storyboard_llm_provider_id": "", "storyboard_llm_model": ""}).raise_for_status()
     print("PASS: preferences, templates, project and default model resolution")
 
+    # Batch metadata fetches are independent. Editing a project during provider work preserves the edit.
+    release_fetch = threading.Event()
+
+    async def batch_fetch(_store, url, *args, **kwargs):
+        assert await asyncio.to_thread(release_fetch.wait, 6)
+        return {"title": "抓取结果 " + url.rsplit("/", 1)[-1],
+                "description": "视频简介", "tags": ["图书"], "video_url": "https://sample.example/media"}
+
+    with patch.object(server, "extract_video_via_hhm", batch_fetch):
+        batch = client.post("/api/projects/batch-intake", json={"links":
+            "一条分享文案 https://sample.example/one\n\n无链接\nhttps://sample.example/two\n"
+            "https://sample.example/three\nhttps://sample.example/four"}).raise_for_status().json()["rows"]
+        assert [row["line"] for row in batch] == [1, 3, 4, 5, 6]
+        assert "error" in batch[1] and "project_id" not in batch[1]
+        valid = [row for row in batch if "project_id" in row]
+        assert len({row["project_id"] for row in valid}) == 4
+        assert [row["status"] for row in valid] == ["running", "running", "running", "queued"]
+        project_path = "/api/projects/" + valid[0]["project_id"]
+        client.put(project_path, json={"title": "手工改名", "working_text": "手工编写"}).raise_for_status()
+        changed_path = "/api/projects/" + valid[1]["project_id"]
+        client.put(changed_path, json={"source_url": "https://sample.example/replacement"}).raise_for_status()
+        release_fetch.set()
+        jobs = []
+        for row in valid:
+            deadline = time.monotonic() + 8
+            while time.monotonic() < deadline:
+                job = client.get("/api/tasks/" + row["task_id"]).raise_for_status().json()
+                if job["status"] not in ("queued", "running", "cancelling"):
+                    jobs.append(job)
+                    break
+                time.sleep(.02)
+        assert [job["status"] for job in jobs] == ["succeeded", "failed", "succeeded", "succeeded"]
+        assert "视频链接已更换" in jobs[1]["error"]
+        assert client.get(changed_path).json()["project"]["intake"] == {}
+        updated = client.get(project_path).json()["project"]
+        assert updated["title"] == "手工改名" and updated["working_text"] == "手工编写"
+        assert updated["intake"]["description"] == "视频简介" and updated["intake"]["tags"] == ["图书"]
+        assert jobs[-1]["result"]["project"]["title"] == "抓取结果 four"
+        assert not jobs[-1]["result"]["project"]["original_text"]
+    print("PASS: batch creates separate projects, queues overflow, collects metadata, and preserves concurrent edits")
+
+    source = "https://sample.example/first-confirm"
+    first_intake = create(client, {"source_url": source,
+        "intake_info": {"share_url": source, "pending_transcript": "这是首次待确认的转写文案。"}})
+    first_intake_url = f"/api/projects/{first_intake['id']}"
+    assert client.post(first_intake_url + "/copy-library/send", json={"updated": first_intake["updated"]}).status_code == 409
+    assert client.post(first_intake_url + "/intake/apply", json={"updated": "older"}).status_code == 409
+    accepted = client.post(first_intake_url + "/intake/apply", json={"updated": first_intake["updated"]}).raise_for_status().json()["project"]
+    assert accepted["source_text"] == accepted["draft_text"] == "这是首次待确认的转写文案。"
+    sent = client.post(first_intake_url + "/copy-library/send", json={"updated": accepted["updated"]}).raise_for_status().json()
+    library_copy = client.get(f"/api/projects/{sent['document_id']}").raise_for_status().json()["project"]
+    assert library_copy["source_text"] == accepted["source_text"]
+    print("PASS: first transcription requires explicit adoption and carries its source into book recreation")
+
     # New link uses new metadata and existing draft waits for confirmation.
     project = create(client, {"original_text": "旧原文", "working_text": "人工工作稿", "shots": [{"text": "人工工作稿"}]})
     uri = f"/api/projects/{project['id']}"
@@ -323,6 +415,52 @@ with TestClient(server.app, base_url="http://127.0.0.1") as client:
     assert latest == {"path": export["result"]["export_path"], "exists": True, "stale": False}
     out = Path(latest["path"])
     assert (out / "draft_content.json").is_file()
+    assert imported["timeline_speed"] == 1 and all(shot["timeline_speed"] == 1 for shot in imported["shots"])
+    assert client.put(uri, json={"timeline_speed": 1.03}).status_code == 400
+    first_shot = imported["shots"][0]
+    shot_uri = f"{uri}/shots/{first_shot['id']}"
+    assert client.put(shot_uri, json={"timeline_speed": 0}).status_code == 400
+    client.put(shot_uri, json={"timeline_speed": 0.90}).raise_for_status()
+    adjusted = client.put(uri, json={"timeline_speed": 1.25, "person_name": "片头", "bgm_mode": "auto_reference"}).raise_for_status().json()["project"]
+    assert adjusted["latest_export"]["stale"] and adjusted["shots"][0]["timeline_speed"] == 0.90
+    sped_job = result(client, client.post(uri + "/export/jianying", json={"draft_root": str(root / "speed-draft")}))
+    sped_path = Path(sped_job["result"]["export_path"]) / "draft_content.json"
+    sped = json.loads(sped_path.read_text(encoding="utf-8"))
+    sped_tracks = {track["name"]: track["segments"] for track in sped["tracks"]}
+    expected_lengths = [round(shot["duration_us"] / (1.25 * shot["timeline_speed"])) for shot in adjusted["shots"]]
+    assert sped["duration"] == sum(expected_lengths)
+    assert [segment["target_timerange"]["duration"] for segment in sped_tracks["配音"]] == expected_lengths
+    assert [segment["source_timerange"]["duration"] for segment in sped_tracks["配音"]] == [
+        shot["duration_us"] for shot in adjusted["shots"]
+    ]
+    assert abs(sped_tracks["配音"][0]["speed"] - 1.125) < 0.00001
+    assert sped_tracks["配音"][0]["is_tone_modify"] is False
+    assert sum(segment["target_timerange"]["duration"] for segment in sped_tracks["画面"]) == sped["duration"]
+    assert sped_tracks["背景音乐"][0]["target_timerange"]["duration"] == sped["duration"]
+    assert abs(sped_tracks["背景音乐"][0]["speed"] - 1.25) < 0.00001
+    assert sped_tracks["开场人物名称"][0]["target_timerange"]["duration"] == round(2_000_000 / 1.125)
+    subtitle_end = sped_tracks["字幕"][-1]["target_timerange"]
+    assert subtitle_end["start"] + subtitle_end["duration"] <= sped["duration"]
+    after_speed = client.get(uri).raise_for_status().json()["project"]
+    assert after_speed["shots"][0]["subtitles"] == first_shot["subtitles"]
+    assert after_speed["shots"][0]["audio"] == first_shot["audio"]
+    from app.draft import frame_boundary
+
+    mixed = server.store.load(imported["id"])
+    mixed.shots.append(replace(mixed.shots[0], id=server.uid(), timeline_speed=1.0))
+    mixed_draft = server.build_draft(mixed, root / "mixed-speed")
+    mixed_content = json.loads((Path(mixed_draft["path"]) / "draft_content.json").read_text(encoding="utf-8"))
+    mixed_tracks = {track["name"]: track["segments"] for track in mixed_content["tracks"]}
+    first_duration = expected_lengths[0]
+    second_duration = round(mixed.shots[-1].duration_us / 1.25)
+    assert mixed_tracks["配音"][-1]["target_timerange"] == {"start": first_duration, "duration": second_duration}
+    assert mixed_tracks["画面"][-1]["target_timerange"]["start"] == frame_boundary(first_duration, mixed.fps)
+    first_cue = server.layout_subtitles(mixed, mixed.shots[-1].subtitles)[0]
+    second_caption_start = frame_boundary(first_duration + round(first_cue["start_us"] / 1.25), mixed.fps)
+    assert any(segment["target_timerange"]["start"] == second_caption_start for segment in mixed_tracks["字幕"])
+    client.put(shot_uri, json={"timeline_speed": 1}).raise_for_status()
+    client.put(uri, json={"timeline_speed": 1}).raise_for_status()
+    print("PASS: whole-project and shot speed share narration, image, subtitle, title and music timing")
     client.put(uri, json={"bgm_mode": "auto_reference", "bgm_volume": 0}).raise_for_status()
     failed = result(client, client.post(uri + "/export/jianying", json={"draft_root": str(root / "zero-bgm")}), "failed")
     assert "配乐增益为 0" in failed["error"] and not (root / "zero-bgm").exists()
@@ -594,6 +732,13 @@ with TestClient(server.app, base_url="http://127.0.0.1") as client:
             expected_dir = server.store.project_dir(server.store.load(concurrent["id"])) / "audio" / "imported" / "full"
             assert archived.parent == expected_dir.resolve() and archived.name.endswith("_sample.wav")
             assert archived.read_bytes() == sample_wav.read_bytes()
+            pending_url = parallel_path + "/audio/pending-alignment"
+            with patch.object(server, "tasks", server.bridge.TaskManager(server.tasks._journal_dir)):
+                recovered = client.get(pending_url).raise_for_status().json()["alignment"]
+                assert recovered["task_id"] == job["id"] and recovered["alignments"] == output["alignments"]
+                assert client.get(pending_url, params={"task_id": job["id"]}).json()["alignment"] == recovered
+                other_path = f"/api/projects/{matched['id']}/audio/pending-alignment"
+                assert client.get(other_path, params={"task_id": job["id"]}).json()["alignment"] is None
             unrelated = client.post(f"/api/projects/{matched['id']}/audio/apply-alignment", json={
                 "session_id": str(archived), "alignments": output["alignments"],
             })
@@ -614,6 +759,9 @@ with TestClient(server.app, base_url="http://127.0.0.1") as client:
         assert applied_task["work"] == {"completed": 3, "total": 3, "unit": "镜"}
         applied_project = applied_task["result"]["project"]
         assert all(shot["audio"] and shot["subtitles"] for shot in applied_project["shots"])
+        assert client.get(parallel_path + "/audio/pending-alignment").json()["alignment"] is None
+        queue_rows = client.get("/api/tasks", params={"summary": "true"}).json()["tasks"]
+        assert next(row for row in queue_rows if row["id"] == alignment["preview_task_id"])["alignment_pending"] is False
         assert applied_project["shots"][0]["image"]
         assert not any(force for _, force in starts)
 
@@ -630,6 +778,7 @@ with TestClient(server.app, base_url="http://127.0.0.1") as client:
 
         alignment = preview()
         client.put(f"{parallel_path}/shots/{shot_ids[1]}", json={"narration": "这里是修改过的镜头文案。"}).raise_for_status()
+        assert client.get(parallel_path + "/audio/pending-alignment").json()["alignment"] is None
         assert client.post(parallel_path + "/audio/apply-alignment", json=alignment).status_code == 409
     print("PASS: live image writes and WAV alignment coexist, preview survives image writes, targeted FIFO/dedup/cancel and stale narration rejection")
 

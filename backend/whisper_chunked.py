@@ -12,6 +12,7 @@ from app.jobs import Cancelled
 from app.media import audio_duration, executable
 from app.whisper_asr import (
     DEFAULT_WHISPER_MODEL,
+    DEFAULT_WHISPER_TRANSCRIPTION_PATH,
     DEFAULT_WHISPER_URL,
     extract_audio_for_asr,
     transcribe_local_whisper,
@@ -107,6 +108,7 @@ async def transcribe_local_whisper_chunked(
     src_path: str | Path,
     *,
     base_url: str = DEFAULT_WHISPER_URL,
+    transcription_path: str = DEFAULT_WHISPER_TRANSCRIPTION_PATH,
     model: str = DEFAULT_WHISPER_MODEL,
     language: str = "zh",
     token: Any = None,
@@ -143,6 +145,7 @@ async def transcribe_local_whisper_chunked(
             return await transcribe_local_whisper(
                 full_wav,
                 base_url=base_url,
+                transcription_path=transcription_path,
                 model=model,
                 language=language,
                 token=token,
@@ -182,6 +185,7 @@ async def transcribe_local_whisper_chunked(
                     chunk_res = await transcribe_local_whisper(
                         chunk_wav,
                         base_url=base_url,
+                        transcription_path=transcription_path,
                         model=model,
                         language=language,
                         token=token,

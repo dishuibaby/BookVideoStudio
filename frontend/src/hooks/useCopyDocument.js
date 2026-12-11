@@ -14,18 +14,23 @@ function sameValue(a, b) {
 
 export function useCopyDocument(initialProject, onProjectUpdated, notify) {
   const [state, setState] = useState(() => ({ base: initialProject || null, local: initialProject || null }));
-  const [saving, setSaving] = useState(false);
+  const [savingIds, setSavingIds] = useState(() => new Set());
   const stateRef = useRef(state);
   stateRef.current = state;
-  const inFlightRef = useRef(null);
+  const inFlightRef = useRef(new Map());
 
   const receiveDocument = useCallback((fresh, sent = null) => {
     if (!fresh?.id) return;
     setState((prev) => {
-      if (!prev.base || prev.base.id !== fresh.id) return { base: fresh, local: fresh };
-      if (!isCurrentProjectSnapshot(fresh, prev.base)) return prev;
-      const rebased = rebaseProjectEdit({ base: prev.base, local: prev.local, conflicts: [] }, fresh, sent);
-      return { base: rebased.base, local: rebased.local };
+      let next = prev;
+      if (!prev.base || prev.base.id !== fresh.id) {
+        next = { base: fresh, local: fresh };
+      } else if (isCurrentProjectSnapshot(fresh, prev.base)) {
+        const rebased = rebaseProjectEdit({ base: prev.base, local: prev.local, conflicts: [] }, fresh, sent);
+        next = { base: rebased.base, local: rebased.local };
+      }
+      stateRef.current = next;
+      return next;
     });
   }, []);
 
@@ -57,7 +62,7 @@ export function useCopyDocument(initialProject, onProjectUpdated, notify) {
     if (!id) return null;
     const res = await api.get(`/api/projects/${id}`, { signal });
     const fresh = res?.project || res;
-    if (!signal?.aborted && fresh?.id) {
+    if (!signal?.aborted && fresh?.id && stateRef.current.local?.id === id) {
       receiveDocument(fresh);
       onProjectUpdated?.(fresh);
     }
@@ -71,35 +76,46 @@ export function useCopyDocument(initialProject, onProjectUpdated, notify) {
     const resolvedPatch = typeof patchOverride === 'function' ? patchOverride(current) : patchOverride;
     const nextDoc = resolvedPatch ? { ...current, ...resolvedPatch } : current;
     if (resolvedPatch) setState((prev) => (prev.local?.id === current.id ? { ...prev, local: nextDoc } : prev));
-    if (silent && !resolvedPatch && sameValue(nextDoc, savedDoc)) return savedDoc;
-    if (inFlightRef.current) return inFlightRef.current;
+    const previous = inFlightRef.current.get(current.id);
+    if (previous && !resolvedPatch) return previous;
+    if (!previous && silent && !resolvedPatch && sameValue(nextDoc, savedDoc)) return savedDoc;
 
-    setSaving(true);
+    setSavingIds((ids) => new Set(ids).add(current.id));
     const run = (async () => {
       try {
+        const base = await (previous || Promise.resolve(savedDoc));
+        if (previous && !base) return null;
+        const live = stateRef.current.local;
+        const sent = previous && live?.id === current.id ? { ...live, ...resolvedPatch } : nextDoc;
         const res = await api.put(`/api/projects/${current.id}`, {
-          ...nextDoc,
-          updated: savedDoc?.updated ?? nextDoc.updated,
+          ...sent,
+          updated: base?.updated ?? sent.updated,
         });
-        const saved = res?.project || res || nextDoc;
-        receiveDocument(saved, nextDoc);
+        const saved = res?.project || res || sent;
+        if (stateRef.current.local?.id === current.id) receiveDocument(saved, sent);
         onProjectUpdated?.(saved);
         if (!silent) notify?.('文案已保存', 'success');
         return saved;
       } catch (err) {
         if (err?.status === 409) {
-          await refreshDocument().catch(() => {});
+          if (stateRef.current.local?.id === current.id) await refreshDocument().catch(() => {});
           notify?.(err.message || '文案已被其他操作更新，已刷新最新内容', 'error');
         } else {
           notify?.(err?.message || '保存失败', 'error');
         }
         return null;
       } finally {
-        inFlightRef.current = null;
-        setSaving(false);
+        if (inFlightRef.current.get(current.id) === run) {
+          inFlightRef.current.delete(current.id);
+          setSavingIds((ids) => {
+            const next = new Set(ids);
+            next.delete(current.id);
+            return next;
+          });
+        }
       }
     })();
-    inFlightRef.current = run;
+    inFlightRef.current.set(current.id, run);
     return run;
   }, [notify, onProjectUpdated, receiveDocument, refreshDocument]);
 
@@ -109,7 +125,7 @@ export function useCopyDocument(initialProject, onProjectUpdated, notify) {
     doc: state.local,
     savedDoc: state.base,
     dirty,
-    saving,
+    saving: savingIds.has(state.local?.id),
     updateField,
     saveDocument,
     receiveDocument,

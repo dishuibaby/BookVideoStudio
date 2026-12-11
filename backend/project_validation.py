@@ -4,6 +4,7 @@ import math
 from app.core import Project, Shot, digest
 from app.dynamics import normalize_dynamics
 from app.subtitle_style import validate_subtitle_style
+from app.timeline import valid_timeline_speed
 
 
 class ProjectDataError(ValueError):
@@ -89,6 +90,8 @@ def project_issues(project):
             issues.append(f"{field} 超出有效范围")
     if project.bgm_mode not in ("auto_reference", "custom", "none"):
         issues.append("bgm_mode 配乐模式无效")
+    if not valid_timeline_speed(project.timeline_speed):
+        issues.append("整体速度须为 0.50～2.00 倍，步长为 0.05")
     if not isinstance(project.bgm, str):
         issues.append("bgm 路径必须为文本")
     if type(project.title_template_version) is not int or project.title_template_version not in (0, 1):
@@ -106,6 +109,8 @@ def project_issues(project):
             ids.add(shot.id)
         if type(shot.duration_us) is not int or shot.duration_us <= 0:
             issues.append(f"{prefix}.duration_us 必须是正整数微秒")
+        if not valid_timeline_speed(shot.timeline_speed):
+            issues.append(f"{prefix} 单镜速度须为 0.50～2.00 倍，步长为 0.05")
         for field in ("scale", "x", "y"):
             value = getattr(shot, field)
             if not _number(value) or (field == "scale" and value <= 0):

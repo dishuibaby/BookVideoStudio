@@ -13,8 +13,9 @@
     "windows": [
       {
         "title": "BingVBox · AI 图书带货工作台",
-        "width": 1180,
-        "height": 760,
+        "width": 1890,
+        "visible": false,
+        "height": 1392,
         "minWidth": 960,
         "minHeight": 620,
         "resizable": true,

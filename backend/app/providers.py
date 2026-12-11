@@ -696,6 +696,8 @@ class API:
                 "POST", "chat/completions", json=body,
                 timeout=httpx.Timeout(600, connect=20, write=60, pool=20),
             )
+            if isinstance(data.get("usage"), dict) and data["usage"]:
+                self.store.update_attempt(aid,"running",billing_confirmed=True,usage=data["usage"])
             text=data["choices"][0]["message"]["content"]
             if not isinstance(text,str) or not text.strip():raise ProviderError("模型没有返回正文")
             self.llm_finish_reason=data['choices'][0].get('finish_reason')
@@ -814,9 +816,10 @@ class API:
                     if not remote:raise ProviderError("魔搭没有返回任务 ID")
                     self.store.update_attempt(aid,"waiting_remote",remote_id=remote)
                 data=await self.poll_image(remote,aid)
-                self.store.update_attempt(aid,"waiting_remote",media_url=data["output_images"][0],phase="download")
-                media=await self.download_image_asset(data["output_images"][0])
                 usage=data.get("usage")
+                self.store.update_attempt(aid,"waiting_remote",media_url=data["output_images"][0],phase="download",
+                                          usage=usage,billing_confirmed=True,billing_usage={"images":len(data["output_images"])})
+                media=await self.download_image_asset(data["output_images"][0])
             elif provider=="ark":
                 if resume:raise ProviderError("Seedream 同步请求不能通过此入口查询")
                 body={"model":self.config["model"],"prompt":prompt+("\n避免："+negative if negative else ""),
@@ -831,7 +834,9 @@ class API:
                 if item.get("error"):
                     if _content_review_text(item["error"]):raise _content_review_failure(item["error"],self.key)
                     raise ProviderError(sanitize(item["error"],self.key))
-                if item.get("url"):self.store.update_attempt(aid,"running",media_url=item["url"],phase="download")
+                if item.get("url") or item.get("b64_json"):
+                    self.store.update_attempt(aid,"running",usage=data.get("usage"),billing_confirmed=True,
+                                              billing_usage={"images":1},**({"media_url":item["url"],"phase":"download"} if item.get("url") else {}))
                 media=base64.b64decode(item["b64_json"]) if item.get("b64_json") else await self.download_image_asset(item["url"])
                 usage=data.get("usage")
             elif provider=="stepfun":
@@ -861,6 +866,9 @@ class API:
                     if _content_review_text(item.get("finish_reason")):
                         raise _content_review_failure(item,self.key)
                     raise ProviderError("StepFun 图片生成未成功："+sanitize(item.get("finish_reason"),self.key))
+                if item.get("url") or item.get("b64_json"):
+                    self.store.update_attempt(aid,"running",usage=data.get("usage"),billing_confirmed=True,
+                                              billing_usage={"images":1})
                 if item.get("url"):
                     self.store.update_attempt(aid,"running",media_url=item["url"],phase="download")
                     media=await self.download_image_asset(item["url"])
@@ -895,9 +903,10 @@ class API:
                 task=await self.poll_apimart_image(remote,aid)
                 url,expires_at=_apimart_result_image(task)
                 if not url:raise ProviderError("APIMart 任务完成但没有图片地址；已保留任务 ID")
-                self.store.update_attempt(aid,"waiting_remote",media_url=url,phase="download",expires_at=expires_at)
-                media=await self.download_image_asset(url)
                 usage={"cost_usd":task.get("cost"),"credits_cost":task.get("credits_cost"),"remote_id":remote}
+                self.store.update_attempt(aid,"waiting_remote",media_url=url,phase="download",expires_at=expires_at,
+                                          usage=usage,billing_confirmed=True,billing_usage={"images":1})
+                media=await self.download_image_asset(url)
             elif provider=="neko":
                 if resume:raise ProviderError("鑫旺 Neko 同步接口没有可查询的任务 ID；请先核对平台记录，不要重复提交")
                 body={"model":NEKO_MODEL,"prompt":prompt+("\n避免："+negative if negative else ""),
@@ -912,6 +921,9 @@ class API:
                 if item.get("error"):
                     if _content_review_text(item["error"]):raise _content_review_failure(item["error"],self.key)
                     raise ProviderError(sanitize(item["error"],self.key))
+                if item.get("url") or item.get("b64_json"):
+                    self.store.update_attempt(aid,"running",usage=data.get("usage"),billing_confirmed=True,
+                                              billing_usage={"images":1})
                 if item.get("b64_json"):
                     try:media=base64.b64decode(item["b64_json"],validate=True)
                     except (ValueError,TypeError) as error:
@@ -940,6 +952,9 @@ class API:
                 if item.get("error"):
                     if _content_review_text(item["error"]):raise _content_review_failure(item["error"],self.key)
                     raise ProviderError(sanitize(item["error"],self.key))
+                if item.get("url") or item.get("b64_json"):
+                    self.store.update_attempt(aid,"running",usage=data.get("usage"),billing_confirmed=True,
+                                              billing_usage={"images":1})
                 if item.get("b64_json"):
                     try:media=base64.b64decode(item["b64_json"],validate=True)
                     except (ValueError,TypeError) as error:
@@ -959,7 +974,8 @@ class API:
             actual=save_image(media,target)
             require_picture(target)
             info={"path":str(target),"size":actual,"requested_size":size,"input_hash":digest(inputs),"attempt_id":aid,"usage":usage,"created":now(),"config":self.config["id"],"model":self.config["model"]}
-            self.store.update_attempt(aid,"succeeded",result=info,usage=usage)
+            billing_usage={"images":1} if provider=="codex-cli" else {}
+            self.store.update_attempt(aid,"succeeded",result=info,usage=usage,billing_usage=billing_usage)
             return info
         except Exception as e:
             self.record_error(aid,e)
@@ -993,14 +1009,15 @@ class API:
             return {"status":"waiting_remote"}
         url,expires_at=_apimart_result_image(task)
         if not url:raise ProviderError("平台任务已完成，但没有可下载图片；原任务 ID 已保留")
+        usage={"cost_usd":task.get("cost"),"credits_cost":task.get("credits_cost"),"remote_id":remote}
         self.store.update_attempt(aid,"waiting_remote",remote_id=remote,media_url=url,
-                                  phase="download",expires_at=expires_at)
+                                  phase="download",expires_at=expires_at,usage=usage,
+                                  billing_confirmed=True,billing_usage={"images":1})
         target=Path(directory)/(aid+".png");target.parent.mkdir(parents=True,exist_ok=True)
         media=await self.download_image_asset(url)
         actual=save_image(media,target);require_picture(target)
         saved=json.loads(attempt.get("data") or "{}")
         inputs=saved.get("inputs") or {}
-        usage={"cost_usd":task.get("cost"),"credits_cost":task.get("credits_cost"),"remote_id":remote}
         info={"path":str(target),"size":actual,"requested_size":inputs.get("size",""),
               "input_hash":digest(inputs),"attempt_id":aid,"usage":usage,"created":now(),
               "config":self.config["id"],"model":self.config["model"]}
@@ -1145,17 +1162,17 @@ class API:
             if not finished:raise ProviderError("StepFun ASR 音频流未返回完成事件，未采用不完整字幕")
             terminal={"text":done_text,"subtitles":[],"audio_hash":inputs["audio_hash"],"model":model,
                       "remote_terminal":True,"usable":False}
-            self.store.update_attempt(aid,"succeeded",result=terminal,raw_output=done_text,usage=usage,request_id=request_id)
+            self.store.update_attempt(aid,"succeeded",result=terminal,raw_output=done_text,usage=usage,request_id=request_id,billing_usage={"duration_us":duration_us})
             remote_committed=True
             try:
                 if normal_text(done_text)!=normal_text(spoken):raise ValueError("StepFun ASR 全文与配音文案不同，需要人工校对")
                 subtitles=subtitle_from_provider(rows,spoken,duration_us)
             except ValueError as validation_error:
                 terminal["validation_error"]=sanitize(str(validation_error),self.key)
-                self.store.update_attempt(aid,"succeeded",result=terminal,raw_output=done_text,usage=usage,request_id=request_id)
+                self.store.update_attempt(aid,"succeeded",result=terminal,raw_output=done_text,usage=usage,request_id=request_id,billing_usage={"duration_us":duration_us})
                 raise ProviderError("StepFun ASR 已完成，但字幕未通过本地校验；音频已保留且不会自动重复提交："+terminal["validation_error"])
             result={**terminal,"subtitles":subtitles,"usable":True}
-            self.store.update_attempt(aid,"succeeded",result=result,raw_output=done_text,usage=usage,request_id=request_id)
+            self.store.update_attempt(aid,"succeeded",result=result,raw_output=done_text,usage=usage,request_id=request_id,billing_usage={"duration_us":duration_us})
             return subtitles
         except Exception as e:
             if not remote_committed:self.record_error(aid,e)
@@ -1218,6 +1235,7 @@ class API:
                         "subtitle_enable":True,"subtitle_type":"sentence","output_format":"hex"})
                     content=data.get("data") or {}
                     if not content.get("audio"):raise ProviderError("MiniMax 没有返回音频")
+                    self.store.update_attempt(aid,"running",billing_confirmed=True,usage=data.get("extra_info"))
                     audio=bytes.fromhex(content["audio"])
                     rows=None
                     if content.get("subtitle_file"):
@@ -1248,7 +1266,7 @@ class API:
                     if not isinstance(media_url,str) or not media_url.strip():raise ProviderError("Aura Studio 没有返回音频下载链接；请在平台核对本次请求")
                     media_url=media_url.strip()
                     if not media_url.startswith(("https://","http://")):raise ProviderError("Aura Studio 返回的音频下载链接无效，已停止下载")
-                    self.store.update_attempt(aid,"running",media_url=media_url,media_url_received_at=now(),expires_at=expires_at,phase="download")
+                    self.store.update_attempt(aid,"running",media_url=media_url,media_url_received_at=now(),expires_at=expires_at,phase="download",billing_confirmed=True)
                     try:audio=await self.download(media_url)
                     except ProviderError as error:
                         if error.status in (403,404,410):
@@ -1268,8 +1286,10 @@ class API:
                         for key in ("volume","sample_rate","pronunciation_map","markdown_filter","instruction"):
                             if key in self.config and self.config[key] not in (None,""):body[key]=self.config[key]
                         payload=await self.post_media("audio/speech",json=body)
-                    audio=await self.stepfun_audio_bytes(payload,aid);rows=None
                     usage=payload.get("usage") if isinstance(payload,dict) else None
+                    if payload:
+                        self.store.update_attempt(aid,"running",usage=usage,billing_confirmed=True)
+                    audio=await self.stepfun_audio_bytes(payload,aid);rows=None
                 elif provider=="openai":
                     if resume:raise ProviderError("自定义 OpenAI 兼容配音是同步请求，没有可查询的任务 ID；请先核对接口方记录")
                     body={"model":self.config["model"],"input":chunk,"voice":voice,"response_format":"mp3","speed":float(speed)}
@@ -1281,9 +1301,12 @@ class API:
                     if not audio:raise ProviderError("自定义配音接口没有返回音频数据；请在接口方核对本次请求")
                     rows=None;usage=None
                 else:raise ProviderError("不支持的配音协议")
+                if audio:
+                    self.store.update_attempt(aid,"running",usage=usage,billing_confirmed=True)
                 tmp=target.with_suffix(".part.mp3");tmp.write_bytes(audio)
                 duration=audio_duration(tmp)
                 if duration<=0:raise ProviderError("音频时长无效")
+                self.store.update_attempt(aid,"running",billing_usage={"duration_us":duration})
                 os.replace(tmp,target);paths.append(str(target))
                 local=[];chunk_warnings=[]
                 if rows:

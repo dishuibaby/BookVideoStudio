@@ -9,6 +9,8 @@ from .subtitle_style import split_caption_text
 
 DEFAULT_WHISPER_URL = "http://127.0.0.1:8000"
 DEFAULT_WHISPER_MODEL = "Systran/faster-whisper-large-v3"
+DEFAULT_WHISPER_TRANSCRIPTION_PATH = "/v1/audio/transcriptions"
+DEFAULT_WHISPER_MODELS_PATH = "/v1/models"
 WHISPER_MODEL_PRESETS = (
     ("large-v3（最高精度 · 推荐）", "Systran/faster-whisper-large-v3"),
     ("large-v3-turbo（极速高精度）", "deepdml/faster-whisper-large-v3-turbo-ct2"),
@@ -27,7 +29,7 @@ def _clean_chars(text: str) -> str:
     return re.sub(r"[^\u4e00-\u9fffA-Za-z0-9]", "", str(text or "")).lower()
 
 
-async def check_whisper_server(base_url: str = DEFAULT_WHISPER_URL) -> dict:
+async def check_whisper_server(base_url: str = DEFAULT_WHISPER_URL, models_path: str = DEFAULT_WHISPER_MODELS_PATH) -> dict:
     base = _norm_base_url(base_url)
     def _sync_check():
         with httpx.Client(timeout=8.0, trust_env=False) as client:
@@ -38,13 +40,13 @@ async def check_whisper_server(base_url: str = DEFAULT_WHISPER_URL) -> dict:
                 raise ValueError(f"无法连接本地 Whisper 服务（{base}）：{e}") from e
             models = []
             try:
-                mr = client.get(f"{base}/v1/models")
+                mr = client.get(f"{base}{models_path}")
                 if mr.status_code == 200:
                     data = mr.json()
                     models = [str(m.get("id", "")) for m in data.get("data", []) if isinstance(m, dict) and m.get("id")]
             except Exception:
                 pass
-            return {"ok": health_ok, "url": base, "models": models}
+            return {"ok": health_ok or bool(models), "url": base, "models": models}
     return await asyncio.to_thread(_sync_check)
 
 
@@ -82,6 +84,7 @@ async def transcribe_local_whisper(
     src_path: str | Path,
     *,
     base_url: str = DEFAULT_WHISPER_URL,
+    transcription_path: str = DEFAULT_WHISPER_TRANSCRIPTION_PATH,
     model: str = DEFAULT_WHISPER_MODEL,
     language: str = "zh",
     token=None,
@@ -115,7 +118,7 @@ async def transcribe_local_whisper(
         dur_fmt = f"{int(dur_sec//60):02d}:{dur_sec%60:05.2f}"
         if token:
             token.check()
-        _emit(1, 20, f"② 音轨已就绪（时长 {dur_fmt}），正在通过 RTX 3060 ({model.split('/')[-1]}) 识别语音与字级时间戳…")
+        _emit(1, 20, f"② 音轨已就绪（时长 {dur_fmt}），正在通过 Whisper ({model.split('/')[-1]}) 识别语音与字级时间戳…")
 
         data_fields: dict[str, object] = {
             "model": model,
@@ -130,7 +133,7 @@ async def transcribe_local_whisper(
             with httpx.Client(timeout=httpx.Timeout(600.0, connect=15.0), trust_env=False) as client:
                 with wav_path.open("rb") as fh:
                     files = {"file": ("audio.wav", fh, "audio/wav")}
-                    return client.post(f"{base}/v1/audio/transcriptions", data=data_fields, files=files)
+                    return client.post(f"{base}{transcription_path}", data=data_fields, files=files)
         resp = await asyncio.to_thread(_sync_post)
         if token:
             token.check()

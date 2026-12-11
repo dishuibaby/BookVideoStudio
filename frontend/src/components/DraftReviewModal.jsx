@@ -202,7 +202,7 @@ export default function DraftReviewModal({ open, initialText = '', onClose, onAp
                       <span className="text-slate-500">{pChars} 字</span>
                       {para.deleted ? (
                         <span className="rounded bg-rose-100 px-2 py-0.5 font-semibold text-rose-700">
-                          已标记删除（不会写入成稿）
+                          已标记删除
                         </span>
                       ) : null}
                     </div>
@@ -259,7 +259,7 @@ export default function DraftReviewModal({ open, initialText = '', onClose, onAp
                   <span className="font-bold text-slate-800">逐字删改高亮对比</span>
                   <div className="flex items-center gap-3">
                     <span className="inline-flex items-center gap-1 text-rose-700">
-                      <span className="inline-block h-2.5 w-2.5 rounded bg-rose-200" /> 红色删除线 = 已删除内容
+                      <span className="inline-block h-2.5 w-2.5 rounded bg-rose-200" /> 删除线 = 已删除
                     </span>
                     <span className="inline-flex items-center gap-1 text-emerald-700">
                       <span className="inline-block h-2.5 w-2.5 rounded bg-emerald-200" /> 绿色高亮 = 新增/改写内容
@@ -318,7 +318,7 @@ export default function DraftReviewModal({ open, initialText = '', onClose, onAp
               className="wb-btn-primary py-2 px-5 text-xs"
             >
               <Check className="h-4 w-4" />
-              应用到工作稿
+              应用
             </button>
           </div>
         </footer>

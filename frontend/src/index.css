@@ -6,7 +6,9 @@
   html,
   body,
   #root {
+    width: 100%;
     height: 100%;
+    margin: 0;
     background-color: #F3F5F8;
     color: #0F172A;
     caret-color: #0D9488;

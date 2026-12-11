@@ -1,3 +1,4 @@
+import { useConfirm } from '../components/ConfirmDialog';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
@@ -30,6 +31,7 @@ import {
   Wand2,
   History,
   Link2,
+  MessageSquareText,
   FileAudio,
   Sliders,
   Download,
@@ -52,6 +54,7 @@ import ShotSubtitlePanel from '../components/ShotSubtitlePanel';
 import BookRecreationPanel from '../components/BookRecreationPanel';
 import ProjectCopyPanel from '../components/ProjectCopyPanel';
 import DraftReviewModal from '../components/DraftReviewModal';
+import { ProjectCosts, RecreationCosts } from '../components/CostSummary';
 
 import {
   TaskProgressCard, taskButtonText, uploadTaskProgress,
@@ -68,7 +71,7 @@ const BATCH_AUDIO_TITLE = taskName({ type: 'tts', operation: 'batch' });
 const RECORDING_TRAIL = ['upload', 'prepare_audio', 'recognize', 'audio_process', 'calibrate', 'match', 'confirm', 'cut', 'write'];
 
 const WORKFLOW_STEPS = [
-  { id: 1, label: '1 创建' },
+  { id: 1, label: '1 信息' },
   { id: 2, label: '2 文案' },
   { id: 3, label: '3 分镜' },
   { id: 4, label: '4 剪辑' },
@@ -82,6 +85,20 @@ function audioMatchLabel(shot, stale) {
     return `字幕匹配 ${shot.audio_match_percent}%`;
   }
   return '未校验';
+}
+
+function TimelineSpeedControl({ label, value = 1, onChange }) {
+  const units = Math.round(value * 20);
+  return (
+    <div role="group" aria-label={label} className="inline-flex items-center gap-1.5 text-xs">
+      <span className="font-medium text-slate-700">{label}</span>
+      <button type="button" aria-label={`降低${label}`} disabled={units <= 10}
+        className="wb-btn-secondary min-w-7 justify-center px-1.5 py-1" onClick={() => onChange((units - 1) / 20)}>−</button>
+      <output className="min-w-10 text-center font-semibold tabular-nums text-slate-800">{(units / 20).toFixed(2)}×</output>
+      <button type="button" aria-label={`提高${label}`} disabled={units >= 40}
+        className="wb-btn-secondary min-w-7 justify-center px-1.5 py-1" onClick={() => onChange((units + 1) / 20)}>+</button>
+    </div>
+  );
 }
 
 const TRACK_OPTIONS = [
@@ -110,9 +127,13 @@ const FIELD_LABELS = {
   book_name: '书籍名称',
   video_url: '参考视频链接',
   category: '内容赛道',
+  parent_project_id: '关联项目',
   track: '内容赛道',
   source_text: '原始文案',
+  original_text: '原始文案',
   draft_text: '二创工作稿',
+  working_text: '二创工作稿',
+  video_description: '视频简介',
   comment_guide: '评论区引导文案',
   orientation: '画布方向',
   aspect_ratio: '画面比例',
@@ -134,6 +155,7 @@ const FIELD_LABELS = {
   voice: '配音音色',
   voice_id: '配音音色',
   speed: '配音语速',
+  timeline_speed: '剪辑速度',
   shots: '分镜列表（结构变更）',
   narration: '旁白口播',
   text: '分镜文本',
@@ -170,6 +192,7 @@ const FIELD_LABELS = {
   bgm_volume: '配乐增益',
   bgm_fade: '配乐淡出',
   intake: '抓取信息',
+  intake_info: '抓取信息',
   cover_main_title: '原封面主标题',
   cover_sub_title: '原封面副标题',
   edit_config: '剪辑配置',
@@ -192,7 +215,7 @@ function formatConflictValue(value) {
   if (value === undefined || value === null || value === '') return '（空）';
   if (typeof value === 'boolean') return value ? '已启用' : '未启用';
   if (typeof value === 'number') return String(value);
-  if (typeof value === 'string') return value.length > 160 ? `${value.slice(0, 160)}…` : value;
+  if (typeof value === 'string') return value;
   if (Array.isArray(value)) return `共 ${value.length} 项`;
   try {
     const json = JSON.stringify(value);
@@ -202,9 +225,23 @@ function formatConflictValue(value) {
   }
 }
 
+function matchingPendingTranscript(project) {
+  const intake = project?.intake || project?.intake_info;
+  const link = (project?.video_url || project?.source_url || '').match(/https?:\/\/[^\s，。；）>、,;<>“”"]+/i)?.[0];
+  return link && intake?.share_url === link ? intake.pending_transcript?.trim() || '' : '';
+}
+
+function needsIntakeConfirmation(project) {
+  return Boolean(matchingPendingTranscript(project)
+    && !(project.source_text || project.original_text || '').trim()
+    && !(project.draft_text || project.working_text || '').trim()
+    && !project.shots?.length);
+}
+
 export default function StudioPage({
   project,
   copyWorkspace = false,
+  costRevision = 0,
   onReturnDraft,
   onOpenVersions,
   displayedVersion,
@@ -212,6 +249,7 @@ export default function StudioPage({
   returnedCopy,
   onDismissReturnedCopy,
   initialStep = 1,
+  alignmentRequest,
   onSendCopy,
   onOpenCopyLibrary,
   onProjectUpdated,
@@ -224,11 +262,15 @@ export default function StudioPage({
   rewriteTemplates = [],
   imageModels = [],
   audioModels = [],
-  visionModels = [],
+  onOpenModelSettings,
+  onOpenRelatedProject,
   onReloadConfig,
+  onRefreshPage,
+  refreshingPage = false,
   notify,
 }) {
-  const [step, setStep] = useState(copyWorkspace ? 2 : initialStep);
+  const confirm = useConfirm();
+  const [step, setStep] = useState(() => copyWorkspace ? 2 : needsIntakeConfirmation(project) ? 1 : initialStep);
   const [sharedTracks, setSharedTracks] = useState([]);
   const [musicSearch, setMusicSearch] = useState('');
   useEffect(() => {
@@ -242,25 +284,115 @@ export default function StudioPage({
 
   const [editState, setEditState] = useState({ local: project, base: project, conflicts: [] });
   const { local: localProj, base: savedProject, conflicts } = editState;
+  const [loadedCost, setLoadedCost] = useState(null);
+  useEffect(() => {
+    const controller = new AbortController();
+    const id = savedProject.id;
+    api.get(`/api/costs/projects/${id}`, { signal: controller.signal })
+      .then((cost) => { if (!controller.signal.aborted) setLoadedCost({ id, cost }); })
+      .catch(() => {});
+    return () => controller.abort();
+  }, [savedProject.id, savedProject.cost, costRevision]);
+  const projectCost = loadedCost?.id === savedProject.id ? loadedCost.cost : savedProject.cost;
   const setLocalProj = (update) => setEditState((prev) => updateProjectLocal(
     prev, typeof update === 'function' ? update(prev.local) : update,
   ));
   const receiveProject = (fresh, sent = null) => setEditState((prev) => rebaseProjectEdit(prev, fresh, sent));
   const [saving, setSaving] = useState(false);
   const pendingProjectSaves = useRef(new Map());
+  const conflictPanelRef = useRef(null);
+  const [relatedProjects, setRelatedProjects] = useState([]);
+  useEffect(() => {
+    if (!project?.id || !onOpenRelatedProject || (step !== 1 && step !== 2)) return undefined;
+    const controller = new AbortController();
+    api.get('/api/project-links', { signal: controller.signal })
+      .then(({ projects }) => { if (!controller.signal.aborted) setRelatedProjects(projects || []); })
+      .catch((error) => { if (!controller.signal.aborted) notify?.(error.message || '读取关联项目失败', 'error'); });
+    return () => controller.abort();
+  }, [project?.id, savedProject?.updated, step, onOpenRelatedProject, notify]);
 
   // Step 1: Intake & Comment Guide
   const [intakeLoading, setIntakeLoading] = useState(false);
   const [intakeTask, setIntakeTask] = useState(null);
-  const [asrEngine, setAsrEngine] = useState('local_whisper'); // local_whisper | doubao
-  const [visionModel, setVisionModel] = useState('');
+  const asrEngine = settings?.default_asr_engine || 'local_whisper';
+  const [compactStep3More, setCompactStep3More] = useState(false);
+  const step3ToolbarRef = useRef(null);
+  useEffect(() => {
+    if (step !== 3) return undefined;
+    const el = step3ToolbarRef.current;
+    if (!el || typeof ResizeObserver === 'undefined') return undefined;
+    const update = () => setCompactStep3More(el.clientWidth > 0 && el.clientWidth < 1260);
+    update();
+    const ro = new ResizeObserver(update);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [step]);
   const [intakeCoverPreview, setIntakeCoverPreview] = useState(null);
-  const [aiCalibrate, setAiCalibrate] = useState(true);
+  const commentGuideDialog = useRef(null);
   const [selectedTplId, setSelectedTplId] = useState(commentTemplates[0]?.id || '');
   const [renderingGuide, setRenderingGuide] = useState(false);
+  const [guideCategory, setGuideCategory] = useState('attached_cart');
+  const [guideRandomItems, setGuideRandomItems] = useState([]);
+  const [guideAiPack, setGuideAiPack] = useState(null);
+  const [guideGenerating, setGuideGenerating] = useState('');
+  const [directSendingToCopy, setDirectSendingToCopy] = useState(false);
+
+  const handleGenerateCommentGuides = async (mode = 'random', cat = guideCategory) => {
+    if (!localProj?.id || guideGenerating) return;
+    setGuideGenerating(mode);
+    try {
+      if (mode === 'ai' && !(await saveProject(null, true))) return;
+      const res = await api.post(`/api/projects/${localProj.id}/comment-guide/generate`, {
+        mode,
+        category: cat,
+        count: 4,
+        exclude_ids: mode === 'random' && cat === guideCategory ? guideRandomItems.map((item) => item.id) : [],
+        book_name: localProj.book_name || '',
+        book_author: localProj.book_author || '',
+        title: localProj.title || localProj.name || '',
+        person_name: localProj.person_name || '',
+      });
+      if (mode === 'ai') {
+        setGuideAiPack(res);
+        notify?.('已生成 AI 评论包', 'success');
+      } else {
+        setGuideCategory(cat);
+        setGuideRandomItems(Array.isArray(res?.items) ? res.items : []);
+        if (!res?.items?.length) notify?.('该场景暂无可用模板', 'info');
+      }
+    } catch (err) {
+      notify?.(err.message || '生成评论引导失败', 'error');
+    } finally {
+      setGuideGenerating('');
+    }
+  };
+
+  const handleDirectGoToBookRecreation = async () => {
+    if (!localProj?.id || directSendingToCopy) return;
+    setDirectSendingToCopy(true);
+    try {
+      const saved = await saveForNextStep();
+      if (!saved) return;
+      const res = await api.post(`/api/projects/${saved.id}/copy-library/send`, {
+        updated: saved.updated,
+      });
+      if (res?.project) {
+        receiveProject(res.project);
+        onProjectUpdated?.(res.project);
+      }
+      if (res?.document_id) {
+        onOpenCopyLibrary?.(res.document_id, { returnProjectId: saved.id });
+      }
+    } catch (err) {
+      notify?.(err.message || '跳转图书二创失败', 'error');
+    } finally {
+      setDirectSendingToCopy(false);
+    }
+  };
 
   // Step 2: Copy
   const [copyLoading, setCopyLoading] = useState(false);
+  const [shotFilter, setShotFilter] = useState('all'); // all | no_image | no_audio
   const [formattingParagraphs, setFormattingParagraphs] = useState(false);
   const [copyCheckReport, setCopyCheckReport] = useState('');
   const [slotErrors, setSlotErrors] = useState({ copy: '', storyboard: '', images: '', audio: '' });
@@ -285,12 +417,10 @@ export default function StudioPage({
 
   // Step 3: Shots & Images
   const [rewriteTemplate, setRewriteTemplate] = useState('');
-  const [splitMode, setSplitMode] = useState(() => {
-    if (project?.storyboard_mode === 'paragraph_natural_v1' || project?.rewrite_report?.mode === 'book_recreation') return 'natural';
-    return project?.split_mode === 'paragraph' ? 'paragraph' : 'ai';
-  });
-  const [minShots, setMinShots] = useState('');
-  const [maxShots, setMaxShots] = useState('');
+  const [splitMode, setSplitMode] = useState('paragraph');
+  const [shotLengthMode, setShotLengthMode] = useState(project?.storyboard_shot_min_chars ? 'custom' : 'auto');
+  const [shotMinChars, setShotMinChars] = useState(String(project?.storyboard_shot_min_chars || 50));
+  const [shotMaxChars, setShotMaxChars] = useState(String(project?.storyboard_shot_max_chars || 80));
   const [activeShotIdx, setActiveShotIdx] = useState(0);
   const shotEditorRef = useRef(null);
   const shotButtonsRef = useRef(new Map());
@@ -318,14 +448,43 @@ export default function StudioPage({
   const singleAudioInputRef = useRef(null);
   const uploadTargetShotRef = useRef(null);
   const [pendingAudioFile, setPendingAudioFile] = useState(null);
+  const [uploadTimelineSpeed, setUploadTimelineSpeed] = useState(1);
   const [alignCalibrateModal, setAlignCalibrateModal] = useState(false);
   const [alignCalibrateMode, setAlignCalibrateMode] = useState('local');
   const [alignLlmModel, setAlignLlmModel] = useState('');
-  const [alignConfirmOpen, setAlignConfirmOpen] = useState(false);
-  const [alignPreviewRows, setAlignPreviewRows] = useState([]);
-  const [alignSessionId, setAlignSessionId] = useState('');
-  const [alignSource, setAlignSource] = useState(null);
+  const [pendingAlignment, setPendingAlignment] = useState(null);
+  const [reviewingAlignment, setReviewingAlignment] = useState(null);
+  const handledAlignmentRequest = useRef(null);
   const [applyingAlign, setApplyingAlign] = useState(false);
+  const savedAlignmentProjectId = savedProject?.id;
+  const savedAlignmentProjectUpdated = savedProject?.updated;
+  useEffect(() => {
+    if (copyWorkspace || !savedAlignmentProjectId) return;
+    const controller = new AbortController();
+    const route = `/api/projects/${savedAlignmentProjectId}/audio/pending-alignment`;
+    const taskId = handledAlignmentRequest.current !== alignmentRequest ? alignmentRequest?.taskId : '';
+    const options = { signal: controller.signal };
+    const load = async () => {
+      if (taskId) {
+        const { alignment } = await api.get(`${route}?task_id=${encodeURIComponent(taskId)}`, options);
+        if (controller.signal.aborted) return;
+        handledAlignmentRequest.current = alignmentRequest;
+        setStep(3);
+        if (alignment) {
+          setPendingAlignment(alignment);
+          setReviewingAlignment(alignment);
+          return;
+        }
+        notify?.('该对齐方案已应用或已失效', 'info');
+      }
+      const { alignment } = await api.get(route, options);
+      if (!controller.signal.aborted) setPendingAlignment(alignment);
+    };
+    load().catch((error) => {
+      if (!controller.signal.aborted) notify?.(error.message || '读取待确认的录音对齐方案失败', 'error');
+    });
+    return () => controller.abort();
+  }, [copyWorkspace, savedAlignmentProjectId, savedAlignmentProjectUpdated, alignmentRequest, notify]);
 
   // Step 5: Edit & Live Preview
   const [editTab, setEditTab] = useState('motion');
@@ -334,6 +493,7 @@ export default function StudioPage({
   const previewRequest = useRef(0);
   const previewAbortRef = useRef(null);
   const [exporting, setExporting] = useState(false);
+  const [archivingAssets, setArchivingAssets] = useState(false);
   const [fallbackExportPath, setFallbackExportPath] = useState('');
   const [exportFolder, setExportFolder] = useState('');
   const [overwriteExisting, setOverwriteExisting] = useState(true);
@@ -378,12 +538,12 @@ export default function StudioPage({
   }, [localProj, savedProject, onDirtyChange]);
 
   useEffect(() => {
-    if (!autoSave || !localProj || localProj === savedProject || saving) return undefined;
+    if (!autoSave || !localProj || localProj === savedProject || saving || conflicts.length) return undefined;
     const timer = window.setTimeout(() => {
       saveProject(null, true);
     }, 1200);
     return () => window.clearTimeout(timer);
-  }, [autoSave, localProj, savedProject, saving]);
+  }, [autoSave, localProj, savedProject, saving, conflicts.length]);
 
   useEffect(() => {
     if (!selectedTplId && commentTemplates.length) {
@@ -392,8 +552,13 @@ export default function StudioPage({
   }, [commentTemplates, selectedTplId]);
 
   const shots = useMemo(() => (Array.isArray(localProj?.shots) ? localProj.shots : []), [localProj?.shots]);
+  const timelineSpeed = localProj?.timeline_speed ?? 1;
   const activeShot = shots[activeShotIdx] || shots[0] || null;
   const playingShotIndex = shots.findIndex((shot) => shot.id === playingShotId);
+  const playingSpeed = timelineSpeed * (shots[playingShotIndex]?.timeline_speed ?? 1);
+  useEffect(() => {
+    if (audioPlayerRef.current) audioPlayerRef.current.playbackRate = playingSpeed;
+  }, [playingSpeed]);
   const playingSubtitle = shots[playingShotIndex]?.subtitles?.find(
     (cue) => cue.start_us <= shotAudioTimeUs && shotAudioTimeUs < cue.end_us,
   );
@@ -409,6 +574,8 @@ export default function StudioPage({
   const activeTaskStatus = (type, operation) => remoteTasks.find((task) => task.type === type && task.operation === operation)?.status;
   const imageStatus = (operation) => imageRequests[operation] || activeTaskStatus('images', operation);
   const audioTask = trackedTasks.recording;
+  const remoteIntake = remoteTasks.find((task) => task.type === 'intake');
+  const intakeBusy = intakeLoading || Boolean(remoteIntake);
   const batchAudioTask = trackedTasks['tts-batch'];
   const activeShotImageStatus = imageStatus(activeShot?.id);
   const firstImageStatus = imageStatus(shots[0]?.id);
@@ -510,9 +677,14 @@ export default function StudioPage({
     }));
   };
 
+  const revealProjectConflicts = () => {
+    conflictPanelRef.current?.scrollIntoView({ block: 'start' });
+    conflictPanelRef.current?.focus({ preventScroll: true });
+  };
+
   const saveProject = async (overridePatch = null, silent = false) => {
     if (conflicts.length) {
-      notify?.('请先处理与后台结果冲突的修改', 'error');
+      revealProjectConflicts();
       return null;
     }
     if (silent && !overridePatch && localProj === savedProject) return localProj;
@@ -553,6 +725,17 @@ export default function StudioPage({
 
   const copyText = (text, label) => copyWorkbenchText(text, notify, label);
   const copyButton = (text, label) => <CopyButton text={text} label={label} onCopy={copyText} />;
+  const TWO_BEFORE_MEASURE_RE = /(?<![0-9第.])2(?=(?:个|张|只|条|本|位|次|遍|趟|声|句|段|步|家|户|口|间|套|件|双|对|副|把|根|颗|粒|块|片|页|篇|章|节|分钟|小时|天|周|年|岁|元|角|分|斤|克|米|里|公里|吨|辆|架|艘|座|栋|层|箱|袋|瓶|碗|杯|盘|桌|床|扇|盏|台|部|支|枝|朵|棵|株|头|匹|群|批|排|行|列|组|份|封|通|场|回|顿|阵|番|轮|项|笔|款|种|类|样))/g;
+  const applyPronunciationMap = (text) => {
+    let result = String(text || '').replace(TWO_BEFORE_MEASURE_RE, '两');
+    const pmap = localProj.pronunciation_map || {};
+    Object.keys(pmap)
+      .sort((a, b) => b.length - a.length)
+      .forEach((k) => {
+        if (k && pmap[k]) result = result.split(k).join(pmap[k]);
+      });
+    return result;
+  };
 
   /* --------------------------- STEP 1 ACTIONS --------------------------- */
   const handleIntake = async (stepMode = 'all', forceFetch = false) => {
@@ -580,9 +763,6 @@ export default function StudioPage({
       if (!(await saveProject(null, true))) throw new Error('请先保存项目');
       const res = await api.post(`/api/projects/${localProj.id}/intake`, {
         video_url: (localProj.video_url || '').trim(),
-        asr_engine: asrEngine,
-        vision_model: visionModel,
-        ai_calibrate: aiCalibrate,
         step: stepMode,
         force_fetch: forceFetch,
       });
@@ -617,15 +797,42 @@ export default function StudioPage({
   };
 
   const handleApplyIntake = async () => {
-    if (!window.confirm('将新转写应用到左侧原文？右侧已有工作稿和分镜会保留。')) return;
+    const pending = matchingPendingTranscript(localProj);
+    if (!pending || !await confirm(needsIntakeConfirmation(localProj)
+      ? '应用后，这份转写会作为项目原文，并可用于文案和图书二创。'
+      : '新转写将更新左侧原文。右侧已有工作稿和分镜会保留。', {
+      title: '确认应用转写', confirmLabel: '应用到左侧原文',
+    })) return null;
     try {
-      if (!(await saveProject(null, true))) return;
-      await api.post(`/api/projects/${localProj.id}/intake/apply`);
-      await refreshProject();
+      const saved = await saveProject(null, true);
+      if (!saved) return null;
+      if (matchingPendingTranscript(saved) !== pending) {
+        notify?.('待确认的转写已更新，请重新核对', 'info');
+        return null;
+      }
+      const { project: fresh } = await api.post(`/api/projects/${saved.id}/intake/apply`, { updated: saved.updated });
+      receiveProject(fresh);
+      onProjectUpdated?.(fresh);
       notify?.('已更新原文', 'success');
+      return fresh;
     } catch (err) {
+      if (err.status === 409) await refreshProject().catch(() => {});
       notify?.(err.message || '应用转写失败', 'error');
+      return null;
     }
+  };
+
+  const saveForNextStep = () => needsIntakeConfirmation(localProj) ? handleApplyIntake() : saveProject(null, true);
+
+  const requestStep = async (target, save = false) => {
+    if (target === step) return;
+    if (target > 1 && needsIntakeConfirmation(localProj)) {
+      setStep(1);
+      if (!(await handleApplyIntake())) return;
+    } else if (save && !(await saveProject(null, true))) {
+      return;
+    }
+    setStep(target);
   };
 
   const renderCommentGuideLocal = (tpl) => {
@@ -1019,15 +1226,13 @@ export default function StudioPage({
       notify?.('请先在「2 文案」填写或生成口播文案', 'error');
       return;
     }
-    if (splitMode === 'ai') {
-      if ([minShots, maxShots].some((value) => value && (!/^\d+$/.test(value) || Number(value) < 1 || Number(value) > 100))) {
-        notify?.('镜数须为 1～100 的整数，留空为自动', 'error');
-        return;
-      }
-      if (minShots && maxShots && Number(minShots) > Number(maxShots)) {
-        notify?.('最少镜数不能大于最多镜数', 'error');
-        return;
-      }
+    const customLength = splitMode === 'ai' && shotLengthMode === 'custom';
+    const minimum = Number(shotMinChars);
+    const maximum = Number(shotMaxChars);
+    if (customLength && (!Number.isInteger(minimum) || !Number.isInteger(maximum) ||
+      minimum < 15 || minimum > 180 || maximum < 20 || maximum > 200 || minimum > maximum)) {
+      notify?.('每镜字数须为最少 15～180、最多 20～200，且最少不大于最多', 'error');
+      return;
     }
     const regenerate = Boolean(shots.length);
     setPendingSplit(null);
@@ -1042,10 +1247,13 @@ export default function StudioPage({
       status: 'running',
     });
     try {
-      if (!(await saveProject(null, true))) throw new Error('请先保存项目');
+      const range = splitMode === 'ai' ? {
+        storyboard_shot_min_chars: customLength ? minimum : 0,
+        storyboard_shot_max_chars: customLength ? maximum : 0,
+      } : null;
+      const changedRange = range && Object.keys(range).some((key) => localProj[key] !== range[key]);
+      if (!(await saveProject(changedRange ? range : null, true))) throw new Error('请先保存项目');
       const splitPayload = { mode: splitMode, text, regenerate };
-      if (splitMode === 'ai' && minShots) splitPayload.min_shots = Number(minShots);
-      if (splitMode === 'ai' && maxShots) splitPayload.max_shots = Number(maxShots);
       const res = await api.post(`/api/projects/${localProj.id}/shots/split`, splitPayload);
       if (res?.task_id) {
         const done = await pollTask(res.task_id, (t) => {
@@ -1084,7 +1292,7 @@ export default function StudioPage({
   };
 
   const handleApplySplit = async () => {
-    if (!pendingSplit || !window.confirm(`将当前分镜替换为 ${pendingSplit.count} 个新分镜？`)) return;
+    if (!pendingSplit || !await confirm(`将当前分镜替换为 ${pendingSplit.count} 个新分镜？`)) return;
     try {
       await api.post(`/api/projects/${localProj.id}/shots/apply-split`, { task_id: pendingSplit.id });
       await refreshProject();
@@ -1284,6 +1492,7 @@ export default function StudioPage({
       const { project: fresh } = await api.put(`/api/projects/${localProj.id}/shots/${activeShot.id}`, {
         narration: activeShot.narration,
         image_prompt: activeShot.image_prompt ?? activeShot.prompt,
+        timeline_speed: activeShot.timeline_speed ?? 1,
       });
       receiveProject(fresh);
       onProjectUpdated?.(fresh);
@@ -1330,7 +1539,8 @@ export default function StudioPage({
       alignCalibrateMode === 'none' ? RECORDING_TRAIL.filter((phase) => phase !== 'calibrate') : RECORDING_TRAIL);
 
     try {
-      if (!(await saveProject(null, true))) throw new Error('请先保存项目');
+      const speedPatch = uploadTimelineSpeed === timelineSpeed ? null : { timeline_speed: uploadTimelineSpeed };
+      if (!(await saveProject(speedPatch, true))) throw new Error('请先保存项目');
       const form = new FormData();
       form.append('file', pendingAudioFile);
       form.append('calibrate_mode', alignCalibrateMode);
@@ -1341,15 +1551,9 @@ export default function StudioPage({
       const res = await api.post(`/api/projects/${localProj.id}/audio/align-upload`, form, uploadOptions('recording'));
       const taskId = res?.task_id || res?.id;
       const finalResult = taskId ? (await followTask('recording', res)).result : res;
-      updateTask('recording', {
-        status: 'waiting_confirmation', phase: 'confirm', work: null,
-        message: `已匹配 ${finalResult?.alignments?.length || 0} 镜，确认后继续切分和写入`,
-      });
-      setAlignSessionId(finalResult?.session_id || finalResult?.audio_path || '');
-      setAlignSource({ text: finalResult?.cues?.map((cue) => cue.text).join('\n') || finalResult?.text,
-        updated: finalResult?.project_updated, taskId });
-      setAlignPreviewRows(finalResult?.alignments || []);
-      setAlignConfirmOpen(true);
+      const alignment = { ...finalResult, task_id: taskId };
+      setPendingAlignment(alignment);
+      setReviewingAlignment(alignment);
     } catch (err) {
       failTask('recording', err);
       notify?.(err.message || '录音识别对齐失败', 'error');
@@ -1358,20 +1562,21 @@ export default function StudioPage({
 
   const handleApplyAlignment = async (rows) => {
     setApplyingAlign(true);
-    updateTask('recording', { phase: 'submit', status: 'running', work: null, message: '正在提交切分和写入' });
+    beginTask('recording', '整段录音与分镜对齐', 'submit', '正在提交切分和写入', RECORDING_TRAIL);
     try {
       const res = await api.post(`/api/projects/${localProj.id}/audio/apply-alignment`, {
-        session_id: alignSessionId,
+        session_id: reviewingAlignment.session_id || reviewingAlignment.audio_path,
         alignments: rows,
-        full_text: alignSource?.text,
-        project_updated: alignSource?.updated,
-        preview_task_id: alignSource?.taskId,
+        full_text: reviewingAlignment.cues?.map((cue) => cue.text).join('\n') || reviewingAlignment.text,
+        project_updated: reviewingAlignment.project_updated,
+        preview_task_id: reviewingAlignment.task_id,
       });
       if (res?.status === 'queued') notify?.('录音对齐已排队', 'info');
       if (res?.task_id) await followTask('recording', res);
       else updateTask('recording', { status: 'succeeded', phase: 'write', message: '音频和字幕已写入分镜' });
       await refreshProject();
-      setAlignConfirmOpen(false);
+      setPendingAlignment(null);
+      setReviewingAlignment(null);
       notify?.('已一键切分音频并写入所有分镜字幕！', 'success');
     } catch (err) {
       failTask('recording', err);
@@ -1389,10 +1594,14 @@ export default function StudioPage({
     if (player.getAttribute('src') !== url) {
       player.src = url;
       setShotAudioTimeUs(0);
+    } else if (playingShotId !== shot.id) {
+      player.currentTime = 0;
+      setShotAudioTimeUs(0);
     } else if (!player.paused) {
       player.pause();
       return;
     }
+    player.playbackRate = timelineSpeed * (shot.timeline_speed ?? 1);
     setPlayingShotId(shot.id);
     player.play().catch((error) => {
       if (error.name !== 'AbortError') notify?.('无法播放这段音频', 'error');
@@ -1465,6 +1674,9 @@ export default function StudioPage({
     beginTask(key, taskName({ type: 'audio_import', operation: shotId }, shots), 'upload', '正在准备上传音频');
     setShotAudioBusy(shotId, true);
     try {
+      if ((shots.find((shot) => shot.id === shotId)?.timeline_speed ?? 1)
+        !== (savedProject?.shots?.find((shot) => shot.id === shotId)?.timeline_speed ?? 1)
+        && !(await saveProject(null, true))) throw new Error('请先保存本镜速度');
       const form = new FormData();
       form.append('file', file);
       form.append('background', 'true');
@@ -1645,7 +1857,7 @@ export default function StudioPage({
     const currentList = Array.isArray(settings?.jianying_presets) ? settings.jianying_presets : [];
     const targetPreset = currentList.find((p) => p.id === activePresetId);
     if (!targetPreset) return;
-    if (!window.confirm(`确定删除剪辑预设方案「${targetPreset.name}」吗？`)) return;
+    if (!await confirm(`确定删除剪辑预设方案「${targetPreset.name}」吗？`)) return;
     const nextList = currentList.filter((p) => p.id !== targetPreset.id);
     setSavingPreset(true);
     try {
@@ -1717,6 +1929,36 @@ export default function StudioPage({
   }
 
   const handleExportJianying = async () => {
+    if (!shots.length) {
+      if (await confirm('当前项目尚未拆分分镜，请先前往「3. 分镜」拆分分镜并配音。', {
+        title: '尚未拆分分镜',
+        confirmLabel: '去分镜页',
+        cancelLabel: '知道了',
+      })) {
+        setStep(3);
+      }
+      return;
+    }
+    if (audioCount === 0) {
+      if (await confirm('当前项目尚未上传配音（也未生成 AI 配音），无法导出有声剪映草稿。\n\n请先前往「3. 分镜」上传配音后再生成草稿。', {
+        title: '未检测到配音文件',
+        confirmLabel: '去上传配音',
+        cancelLabel: '知道了',
+      })) {
+        setStep(3);
+      }
+      return;
+    }
+    if (audioCount < shots.length) {
+      if (await confirm(`当前仍有 ${shots.length - audioCount} 个分镜缺少配音，请先前往「3. 分镜」补齐配音后再生成草稿。`, {
+        title: '部分分镜缺少配音',
+        confirmLabel: '去补齐配音',
+        cancelLabel: '知道了',
+      })) {
+        setStep(3);
+      }
+      return;
+    }
     setExporting(true);
     setFallbackExportPath('');
     try {
@@ -2096,24 +2338,90 @@ export default function StudioPage({
   ];
   const speechSpeed = Number(localProj.speed) || Number(localProj.speech_speed) || 1;
   const intake = localProj.intake || {};
+  const originalDescription = localProj.source_video?.description || [intake.description, intake.text, intake.title]
+    .map((value) => String(value || '').trim()).find(Boolean) || '';
+  const originalTags = localProj.source_video?.tags || [];
   const latestExport = localProj.latest_export;
+  const resolveModelLabel = (list, providerId, modelId, fallback = '未配置') => {
+    if (!providerId && !modelId) return fallback;
+    const composite = providerId && modelId ? `${providerId}::${modelId}` : modelId;
+    const hit = list.find((m) => m.value === composite || m.value === modelId);
+    return hit?.label || modelId || fallback;
+  };
+  const handleOpenCoverModal = async () => {
+    if (needsIntakeConfirmation(localProj)) {
+      setStep(1);
+      if (!(await handleApplyIntake())) return;
+    }
+    if (!localProj?.copy_review?.confirmed || !String(localProj?.draft_text || '').trim()) {
+      if (!await confirm('当前还没有新的确认口播稿，继续生成封面将基于现有文案/信息。\n\n点击「确定」继续生成封面，点击「取消」先去确认文案。')) {
+        return;
+      }
+    }
+    setCoverOpen(true);
+  };
+
+  const defaultImageModelLabel = resolveModelLabel(imageModels, settings?.image_provider_id, settings?.image_model);
+  const defaultAudioModelLabel = resolveModelLabel(audioModels, settings?.audio_provider_id, settings?.audio_model);
+  const defaultLlmLabel = (role) => {
+    const pKey = `${role}_llm_provider_id`;
+    const mKey = `${role}_llm_model`;
+    return resolveModelLabel(
+      llmModels,
+      settings?.[pKey] || settings?.llm_provider_id,
+      settings?.[mKey] || settings?.llm_model,
+    );
+  };
+  const effectiveImageLabel = resolveModelLabel(
+    imageModels,
+    '',
+    localProj.image_profile_id || localProj.image_model,
+    `默认(${defaultImageModelLabel})`,
+  );
+  const effectiveAudioLabel = resolveModelLabel(
+    audioModels,
+    '',
+    localProj.tts_profile_id || localProj.audio_model,
+    `默认(${defaultAudioModelLabel})`,
+  );
+  const effectiveAsrLabel = asrEngine === 'doubao'
+    ? '豆包云端 ASR'
+    : `本地 Whisper (${settings?.whisper_model || 'faster-whisper-large-v3'})`;
+  const projectParent = relatedProjects.find((item) => item.id === localProj.parent_project_id);
+  const projectChildren = relatedProjects.filter((item) => item.parent_project_id === localProj.id);
+  const invalidParents = new Set([localProj.id]);
+  const descendants = [localProj.id];
+  for (const parentId of descendants) {
+    for (const project of relatedProjects) {
+      if (project.parent_project_id === parentId && !invalidParents.has(project.id)) {
+        invalidParents.add(project.id);
+        descendants.push(project.id);
+      }
+    }
+  }
+  const openRelatedProject = async (id) => {
+    if (await saveProject(null, true)) onOpenRelatedProject?.(id);
+  };
+  const effectiveStyleName = artStyles.find((s) => s.id === (localProj.style_id || localProj.art_style))?.name
+    || artStyles[0]?.name
+    || '默认';
 
   if (copyWorkspace) {
-    return <BookRecreationPanel project={localProj} updateProject={updateField} llmModels={llmModels}
+    return <BookRecreationPanel project={{ ...localProj, cost: projectCost }} updateProject={updateField} llmModels={llmModels}
       saveProject={saveProject} refreshProject={refreshProject} notify={notify} disabled={copyLoading}
       onAdopted={() => setCopyCandidate(null)} onReturnDraft={onReturnDraft} onOpenVersions={onOpenVersions}
       displayedVersion={displayedVersion} onShowCandidate={onShowCandidate} />;
   }
 
   return (
-    <div className={`mx-auto space-y-4 ${step === 3 ? 'flex h-full flex-col [&>*]:shrink-0' : 'max-w-[1440px]'}`}>
-      {/* Top Workflow Bar */}
-      {!copyWorkspace && <div className="wb-card sticky top-0 z-30 flex flex-wrap items-center justify-between gap-3 bg-white px-4 py-3">
-        <div className="flex items-center gap-3 min-w-0">
-          <span className="truncate text-sm font-bold text-slate-800 max-w-[220px]">
+    <div className={`w-full space-y-3 ${step === 3 ? 'flex h-full flex-col [&>*]:shrink-0' : ''}`}>
+      {/* Top Workflow Bar (with merged step progress + global cover entry + right-aligned actions) */}
+      {!copyWorkspace && <div className="wb-card sticky top-0 z-30 flex flex-wrap items-center justify-between gap-2.5 bg-white px-3.5 py-2">
+        <div className="flex items-center gap-2 min-w-0">
+          <span className="truncate text-sm font-bold text-slate-800 max-w-[190px]">
             {localProj.name || '未命名项目'}
           </span>
-          <span className="rounded-md bg-[#EEF2FF] px-2 py-0.5 text-[11px] font-semibold text-[#4338CA]">
+          <span className="rounded-md bg-[#EEF2FF] px-2 py-0.5 text-[11px] font-semibold text-[#4338CA] shrink-0">
             {isLandscape ? '横屏' : '竖屏'} · {localProj.aspect_ratio || '9:16'}
           </span>
         </div>
@@ -2121,106 +2429,140 @@ export default function StudioPage({
         <div className="flex flex-wrap items-center gap-1.5">
           {WORKFLOW_STEPS.map((s) => {
             const active = step === s.id;
+            const slotForStep = statusSlots.find((sl) => sl.targetStep === s.id);
+            const hasRunning = statusSlots.some((sl) => sl.targetStep === s.id && sl.task);
+            const hasErr = statusSlots.some((sl) => sl.targetStep === s.id && !sl.task && slotErrors[sl.key]);
+            const badgeText = s.id === 3 && shots.length
+              ? `${shots.length}镜`
+              : s.id === 2 && (localProj.copy_review?.confirmed || localProj.draft_text?.trim())
+                ? '✓'
+                : s.id === 4 && (localProj.cover_url || localProj.cover_image)
+                  ? '✓'
+                  : '';
             return (
               <button
                 key={s.id}
                 type="button"
-                onClick={() => setStep(s.id)}
-                className={`rounded-lg border px-3 py-1.5 text-xs transition ${
+                onClick={() => requestStep(s.id)}
+                title={slotForStep?.summary || s.label}
+                className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs transition ${
                   active
-                    ? 'bg-[#EEF2FF] border-[#6366F1] text-[#4338CA] font-semibold shadow-sm'
+                    ? 'bg-[#EEF2FF] border-[#6366F1] text-[#4338CA] font-semibold shadow-xs'
                     : 'bg-white border-[#DCE2EE] text-slate-600 hover:bg-slate-50 font-medium'
                 }`}
               >
-                {s.label}
+                <span>{s.label}</span>
+                {hasRunning ? (
+                  <Loader2 className="h-3 w-3 animate-spin text-indigo-600" />
+                ) : hasErr ? (
+                  <span className="h-2 w-2 rounded-full bg-rose-500" />
+                ) : badgeText ? (
+                  <span className={`rounded px-1 py-0 text-[10px] font-semibold ${
+                    active ? 'bg-indigo-600 text-white' : 'bg-emerald-50 text-emerald-700'
+                  }`}>
+                    {badgeText}
+                  </span>
+                ) : null}
               </button>
             );
           })}
         </div>
 
-        <label className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-medium cursor-pointer transition ${
-          autoSave ? 'border-emerald-200 bg-emerald-50 text-emerald-800' : 'border-slate-200 bg-slate-50 text-slate-600'
-        }`}>
-          <input
-            type="checkbox"
-            checked={autoSave}
-            onChange={(e) => setAutoSave(e.target.checked)}
-            className="rounded border-slate-300 text-emerald-600"
-          />
-          <span>自动保存</span>
-        </label>
-        <span className="text-[11px] text-slate-500">
-          {saving ? '保存中…' : localProj !== savedProject ? '未保存' : '已保存'}
-        </span>
-        <button type="button" disabled={saving} onClick={() => saveProject()} className="wb-btn-secondary py-1.5 text-xs">
-          {saving ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Save className="h-3.5 w-3.5" />}
-          保存项目
-        </button>
-        <ProjectQueueEntry projectId={localProj.id} save={() => saveProject(null, true)}
-          notify={notify} onQueued={onProjectQueued} />
+        <div className="ml-auto flex flex-wrap items-center gap-2">
+          <label className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-medium cursor-pointer transition ${
+            autoSave ? 'border-emerald-200 bg-emerald-50 text-emerald-800' : 'border-slate-200 bg-slate-50 text-slate-600'
+          }`}>
+            <input
+              type="checkbox"
+              checked={autoSave}
+              onChange={(e) => setAutoSave(e.target.checked)}
+              className="rounded border-slate-300 text-emerald-600"
+            />
+            <span>自动保存</span>
+          </label>
+          <span className="text-[11px] text-slate-500 min-w-[40px] text-center">
+            {saving ? '保存中…' : localProj !== savedProject ? '未保存' : '已保存'}
+          </span>
+          <button
+            type="button"
+            onClick={handleOpenCoverModal}
+            className="wb-btn-secondary py-1 px-2.5 text-xs"
+            title="随时生成或更换视频封面"
+          >
+            <span className={`inline-block h-2 w-2 rounded-full ${(localProj.cover_url || localProj.cover_image) ? 'bg-emerald-500' : 'bg-slate-300'}`} />
+            封面
+          </button>
+          <button
+            type="button"
+            disabled={archivingAssets || !(latestExport || fallbackExportPath)}
+            onClick={async () => {
+              setArchivingAssets(true);
+              try {
+                const res = await api.post(`/api/projects/${localProj.id}/archive-assets`, {});
+                if (res?.project) {
+                  receiveProject(res.project);
+                  onProjectUpdated?.(res.project);
+                }
+                notify?.(`相关素材已归档至：${res?.archive_dir || '项目归档目录'}`, 'success');
+              } catch (err) {
+                notify?.(err.message || '归档素材失败', 'error');
+              } finally {
+                setArchivingAssets(false);
+              }
+            }}
+            className="wb-btn-secondary py-1 px-2.5 text-xs"
+            title={(latestExport || fallbackExportPath) ? '分类保存封面、配音、文案及基本信息' : '请先导出剪映草稿后再归档素材'}
+          >
+            {archivingAssets ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <FolderOpen className="h-3.5 w-3.5" />}
+            归档素材
+          </button>
+          <button type="button" disabled={saving} onClick={() => saveProject()} title="保存项目" className="wb-btn-secondary py-1 px-2.5 text-xs">
+            {saving ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Save className="h-3.5 w-3.5" />}
+            保存
+          </button>
+          <button type="button" aria-haspopup="dialog" title="评论区引导"
+            onClick={() => commentGuideDialog.current?.showModal()} className="wb-btn-secondary py-1 px-2.5 text-xs">
+            <MessageSquareText className="h-3.5 w-3.5" />
+            评论引导
+          </button>
+          <ProjectQueueEntry projectId={localProj.id} save={saveForNextStep}
+            notify={notify} onQueued={onProjectQueued} />
+          {onRefreshPage && (
+            <button
+              type="button"
+              disabled={refreshingPage}
+              onClick={onRefreshPage}
+              title="刷新当前页面"
+              aria-label="刷新当前页面"
+              className="wb-btn-secondary py-1 px-2 text-xs"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${refreshingPage ? 'animate-spin' : ''}`} />
+            </button>
+          )}
+        </div>
       </div>}
 
-      {!copyWorkspace && step !== 3 ? (
-        <section aria-label="项目进度概览" className="grid grid-cols-2 gap-2 lg:grid-cols-4">
-          {statusSlots.map((slot) => {
-            const active = Boolean(slot.task);
-            const errorText = !active ? slotErrors[slot.key] : '';
-            const pct = active && typeof slot.task.percent === 'number' ? Math.max(0, Math.min(100, Math.round(slot.task.percent))) : null;
-            return (
-              <div
-                key={slot.key}
-                onClick={() => setStep(slot.targetStep)}
-                role="button"
-                tabIndex={0}
-                onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') setStep(slot.targetStep); }}
-                title={errorText || (active ? (slot.task.message || slot.summary) : slot.summary)}
-                className={`wb-card cursor-pointer flex flex-col justify-between gap-1 px-3 py-2 text-left transition hover:border-[#6366F1]/50 ${
-                  errorText
-                    ? 'border-rose-300 bg-rose-50/70'
-                    : active
-                      ? 'border-indigo-200 bg-[#F8FAFF]'
-                      : 'bg-white'
-                }`}
-              >
-                <div className="flex items-center justify-between gap-2">
-                  <span className="text-xs font-bold text-slate-700">{slot.label}</span>
-                  {active ? (
-                    <span className="inline-flex items-center gap-1 rounded-full bg-indigo-50 px-2 py-0.5 text-[10px] font-semibold text-indigo-700">
-                      <Loader2 className="h-2.5 w-2.5 animate-spin" />
-                      {pct == null ? '进行中' : `${pct}%`}
-                    </span>
-                  ) : errorText ? (
-                    <span className="inline-flex items-center gap-1 rounded-full bg-rose-100 px-2 py-0.5 text-[10px] font-semibold text-rose-700">
-                      出错
-                      <button
-                        type="button"
-                        aria-label={`清除${slot.label}报错`}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          setSlotErrors((prev) => ({ ...prev, [slot.key]: '' }));
-                        }}
-                        className="ml-0.5 text-rose-600 hover:text-rose-900"
-                      >
-                        ×
-                      </button>
-                    </span>
-                  ) : (
-                    <span
-                      className={`rounded-full px-2 py-0.5 text-[10px] font-medium ${
-                        slot.ready ? 'bg-emerald-50 text-emerald-700' : 'bg-slate-100 text-slate-500'
-                      }`}
-                    >
-                      {slot.ready ? '已就绪' : '待处理'}
-                    </span>
-                  )}
-                </div>
-                <div className={`truncate text-[11px] ${errorText ? 'font-medium text-rose-700' : 'text-slate-600'}`}>
-                  {errorText || (active ? (slot.task.message || '正在处理…') : slot.summary)}
-                </div>
-              </div>
-            );
-          })}
-        </section>
+      <ProjectCosts cost={projectCost} />
+
+      {needsIntakeConfirmation(localProj) ? (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-300 bg-amber-50 px-3.5 py-2.5 text-sm text-amber-950">
+          <span className="flex items-center gap-2 font-semibold">
+            <AlertTriangle className="h-4 w-4 shrink-0" />转写已完成，请先应用到左侧原文，再进入文案或图书二创
+          </span>
+          <button type="button" className="wb-btn-primary py-1.5 text-xs" onClick={handleApplyIntake}>
+            确认转写
+          </button>
+        </div>
+      ) : null}
+
+      {pendingAlignment ? (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-200 bg-amber-50 px-3.5 py-2 text-sm text-amber-900">
+          <span>外部配音已匹配 {pendingAlignment.alignments.length} 镜，等待确认</span>
+          <button type="button" className="wb-btn-primary py-1.5 text-xs" disabled={applyingAlign}
+            onClick={() => { setStep(3); setReviewingAlignment(pendingAlignment); }}>
+            确认对齐
+          </button>
+        </div>
       ) : null}
 
       {savedProject?.mirror_sync_pending ? (
@@ -2246,12 +2588,12 @@ export default function StudioPage({
               type="button"
               className="wb-btn-danger shrink-0 bg-white hover:bg-rose-100"
               disabled={saving}
-              onClick={() =>
-                window.confirm('备份原项目清单并保留可读分镜后保存？') &&
+              onClick={async () =>
+                await confirm('备份原项目清单并保留可读分镜后保存？') &&
                 saveProject({ confirm_structure_repair: true })
               }
             >
-              确认修复分镜结构
+              修复分镜结构
             </button>
           ) : null}
         </div>
@@ -2315,6 +2657,8 @@ export default function StudioPage({
 
       {conflicts.length > 0 ? (
         <section
+          ref={conflictPanelRef}
+          tabIndex={-1}
           className="wb-card border-indigo-200 bg-[#F8FAFF] px-4 py-3.5 text-xs space-y-3"
           aria-label="编辑冲突"
         >
@@ -2323,29 +2667,29 @@ export default function StudioPage({
               <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-[#6366F1]" />
               <div>
                 <div className="font-bold text-[#3730A3]">
-                  发现 {conflicts.length} 处编辑冲突（你的本地修改已保留）
+                  {conflicts.length} 项修改需要确认
                 </div>
                 <p className="text-slate-600">
-                  后台任务保存了新结果，请逐项对比并选择保留版本，处理完成后即可正常保存项目。
+                  比较两个版本，选定保留的内容后可继续保存。
                 </p>
               </div>
             </div>
-            <div className="flex flex-wrap items-center gap-1.5">
+            {conflicts.length > 1 && <div className="flex flex-wrap items-center gap-1.5">
               <button
                 type="button"
                 className="wb-btn-secondary py-1 px-2.5 text-[11px]"
                 onClick={() => setEditState((prev) => resolveProjectEdit(prev, false))}
               >
-                全部保留我的修改
+                保留我的修改
               </button>
               <button
                 type="button"
                 className="wb-btn-secondary py-1 px-2.5 text-[11px] border-[#6366F1]/40 text-[#4338CA]"
                 onClick={() => setEditState((prev) => resolveProjectEdit(prev, true))}
               >
-                全部采用后台版本
+                采用后台版本
               </button>
-            </div>
+            </div>}
           </div>
 
           <div className="space-y-2">
@@ -2360,12 +2704,7 @@ export default function StudioPage({
                   className="rounded-xl border border-[#DCE2EE] bg-white p-3 space-y-2 shadow-sm"
                 >
                   <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex items-center gap-2">
-                      <span className="font-bold text-slate-800">{formatConflictLabel(item.path, shots)}</span>
-                      <code className="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] text-slate-500">
-                        {item.path.join(' / ')}
-                      </code>
-                    </div>
+                    <h3 className="font-bold text-slate-800">{formatConflictLabel(item.path, shots)}</h3>
                     <div className="flex items-center gap-1.5">
                       <button
                         type="button"
@@ -2386,13 +2725,13 @@ export default function StudioPage({
                   <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
                     <div className="rounded-lg border border-teal-100 bg-teal-50/50 p-2">
                       <div className="mb-0.5 text-[10px] font-semibold text-teal-700">我的修改（当前）</div>
-                      <div className="whitespace-pre-wrap break-all text-[11px] text-slate-700">
+                      <div className="max-h-64 overflow-y-auto whitespace-pre-wrap break-words text-xs text-slate-700">
                         {formatConflictValue(localVal)}
                       </div>
                     </div>
                     <div className="rounded-lg border border-indigo-100 bg-[#EEF2FF]/50 p-2">
                       <div className="mb-0.5 text-[10px] font-semibold text-[#4338CA]">后台保存版本</div>
-                      <div className="whitespace-pre-wrap break-all text-[11px] text-slate-700">
+                      <div className="max-h-64 overflow-y-auto whitespace-pre-wrap break-words text-xs text-slate-700">
                         {formatConflictValue(item.remote)}
                       </div>
                     </div>
@@ -2426,7 +2765,7 @@ export default function StudioPage({
                 ) : (
                   <RefreshCw className="h-3 w-3" />
                 )}
-                {unadoptedMedia === null ? '查看未采纳素材' : '刷新'}
+                {unadoptedMedia === null ? '未采纳素材' : '刷新'}
               </button>
               {unadoptedOpen && unadoptedMedia?.length > 0 ? (
                 <button
@@ -2435,7 +2774,7 @@ export default function StudioPage({
                   onClick={() => adoptCandidates(Object.values(selectedCandidates).filter(Boolean))}
                   className="wb-btn-primary py-1 px-2.5 text-[11px]"
                 >
-                  {adoptingCandidates ? '正在采纳…' : '一键批量采纳'}
+                  {adoptingCandidates ? '正在采纳…' : '批量采纳'}
                 </button>
               ) : null}
               {unadoptedOpen ? (
@@ -2519,6 +2858,165 @@ export default function StudioPage({
         </section>
       ) : null}
 
+      <dialog ref={commentGuideDialog} aria-labelledby="comment-guide-heading"
+        className="m-auto max-h-[90dvh] w-[min(720px,calc(100%-24px))] overflow-y-auto rounded-xl border border-slate-200 bg-white p-0 shadow-xl backdrop:bg-slate-900/45">
+      <div className="space-y-3 p-4 sm:p-5">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h2 id="comment-guide-heading" className="text-sm font-bold text-slate-800">评论区引导文案</h2>
+          <button type="button" className="wb-btn-secondary py-1 text-xs"
+            onClick={() => commentGuideDialog.current?.close()}>关闭</button>
+        </div>
+        {localProj.book_name && (
+          <p className="text-xs text-slate-600">《{localProj.book_name}》
+            {(localProj.book_author || localProj.book_recreation_brief?.author)
+              ? ` · ${localProj.book_author || localProj.book_recreation_brief.author}` : ''}
+          </p>
+        )}
+        <div>
+          <div className="flex flex-wrap items-center gap-1.5">
+            <button
+              type="button"
+              disabled={guideGenerating}
+              onClick={() => handleGenerateCommentGuides('random', guideCategory)}
+              className="wb-btn-secondary py-1 px-2.5 text-xs"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${guideGenerating === 'random' ? 'animate-spin' : ''}`} />
+              {guideGenerating === 'random' ? '生成中…' : guideRandomItems.length ? '换一批' : '随机生成 4 条'}
+            </button>
+            <button
+              type="button"
+              disabled={guideGenerating}
+              onClick={() => handleGenerateCommentGuides('ai', guideCategory)}
+              className="wb-btn-primary py-1 px-2.5 text-xs"
+            >
+              <Sparkles className="h-3.5 w-3.5" />
+              {guideGenerating === 'ai' ? 'AI 生成中…' : 'AI 定制评论包'}
+            </button>
+            <button
+              type="button"
+              disabled={!localProj.comment_guide?.trim()}
+              onClick={() => copyText(localProj.comment_guide || '', '引导文案已复制')}
+              className="wb-btn-secondary py-1 px-2.5 text-xs"
+            >
+              <Copy className="h-3.5 w-3.5" />
+              复制主评
+            </button>
+            {originalDescription ? (
+              <button
+                type="button"
+                onClick={() => {
+                  updateField({ comment_guide: originalDescription });
+                  notify?.('已将视频简介填入评论引导框', 'success');
+                }}
+                className="wb-btn-secondary py-1 px-2.5 text-xs text-indigo-700"
+              >
+                填入视频简介
+              </button>
+            ) : null}
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-1.5">
+          {[
+            ['attached_cart', '已挂商品指路'],
+            ['showcase_no_cart', '未挂车进橱窗'],
+            ['recommend_reason', '具体推荐理由'],
+            ['faq_reply', '读者提问回复'],
+            ['series_live', '看下集/直播'],
+            ['pinned_followup', '置顶下补充'],
+          ].map(([ck, cl]) => (
+            <button
+              key={ck}
+              type="button"
+              disabled={Boolean(guideGenerating)}
+              aria-pressed={guideCategory === ck}
+              onClick={() => handleGenerateCommentGuides('random', ck)}
+              className={`rounded-lg border px-2.5 py-1 text-[11px] font-medium transition ${
+                guideCategory === ck
+                  ? 'border-indigo-500 bg-indigo-50 text-indigo-800 font-semibold'
+                  : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50'
+              }`}
+            >
+              {cl}
+            </button>
+          ))}
+        </div>
+
+        {guideRandomItems.length > 0 && (
+          <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+            {guideRandomItems.map((it) => (
+              <div key={it.id} className="flex flex-col justify-between gap-1.5 rounded-lg border border-slate-200 bg-slate-50/70 p-2.5 text-xs">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[11px] font-semibold text-slate-700 truncate">{it.name}</span>
+                  <div className="flex items-center gap-1 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        updateField({ comment_guide: it.text });
+                        notify?.('已填入置顶主评', 'success');
+                      }}
+                      className="rounded border border-indigo-200 bg-white px-1.5 py-0.5 text-[10px] font-semibold text-indigo-700 hover:bg-indigo-50"
+                    >
+                      用作主评
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => copyText(it.text, '已复制评论引导')}
+                      className="rounded border border-slate-200 bg-white px-1.5 py-0.5 text-[10px] text-slate-700 hover:bg-slate-100"
+                    >
+                      复制
+                    </button>
+                  </div>
+                </div>
+                <p className="text-[11px] leading-relaxed text-slate-700 whitespace-pre-wrap">{it.text}</p>
+              </div>
+            ))}
+          </div>
+        )}
+
+        {guideAiPack && (
+          <div className="rounded-xl border border-indigo-200 bg-indigo-50/40 p-3 space-y-2 text-xs">
+            <div className="font-bold text-indigo-950">AI 定制评论包</div>
+            {guideAiPack.pinned_comment && (
+              <div className="flex items-start justify-between gap-2 rounded-lg border border-indigo-100 bg-white p-2">
+                <div className="whitespace-pre-wrap text-[11px] text-slate-700"><span className="font-semibold text-indigo-800">置顶主评：</span>{guideAiPack.pinned_comment}</div>
+                <button type="button" onClick={() => {
+                  updateField({ comment_guide: guideAiPack.pinned_comment });
+                  notify?.('已填入置顶主评', 'success');
+                }} className="wb-btn-secondary shrink-0 px-2 py-0.5 text-[10px]">用作主评</button>
+              </div>
+            )}
+            {guideAiPack.followup_comment && (
+              <div className="flex items-start justify-between gap-2 rounded-lg bg-white p-2 border border-indigo-100">
+                <div className="text-[11px] text-slate-700"><span className="font-semibold text-indigo-800">置顶下补充：</span>{guideAiPack.followup_comment}</div>
+                <button type="button" onClick={() => copyText(guideAiPack.followup_comment, '已复制补充回复')} className="wb-btn-secondary py-0.5 px-2 text-[10px] shrink-0">复制</button>
+              </div>
+            )}
+            {Array.isArray(guideAiPack.faq_replies) && guideAiPack.faq_replies.length > 0 && (
+              <div className="space-y-1">
+                {guideAiPack.faq_replies.map((qa, i) => (
+                  <div key={i} className="flex items-start justify-between gap-2 rounded-lg bg-white px-2 py-1.5 border border-slate-200">
+                    <div className="text-[11px] text-slate-700"><span className="font-semibold text-slate-900">问「{qa.q}」：</span>{qa.a}</div>
+                    <button type="button" onClick={() => copyText(qa.a, '已复制回复')} className="wb-btn-secondary py-0.5 px-2 text-[10px] shrink-0">复制</button>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+
+        <label htmlFor="project-comment-guide" className="block text-xs font-semibold text-slate-700">置顶主评</label>
+        <textarea
+          id="project-comment-guide"
+          rows={3}
+          value={localProj.comment_guide || ''}
+          onChange={(e) => updateField({ comment_guide: e.target.value })}
+          placeholder="从候选中选择，或直接填写"
+          className="wb-input w-full text-left text-xs leading-relaxed"
+        />
+      </div>
+      </dialog>
+
       {/* ================================================================= */}
       {/* STEP 1: 创建                                                      */}
       {/* ================================================================= */}
@@ -2550,9 +3048,54 @@ export default function StudioPage({
                       className="wb-input"
                     />
                   </div>
+                  <label className="w-full text-xs font-semibold text-slate-600 sm:w-44">
+                    作者
+                    <input type="text" value={localProj.book_author || ''} maxLength={80}
+                      onChange={(event) => updateField({ book_author: event.target.value })}
+                      className="wb-input mt-1" />
+                  </label>
                 </div>
 
                 <div className="space-y-2.5">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-xs font-semibold text-slate-700">内容赛道</span>
+                    <SegGroup options={TRACK_OPTIONS} value={localProj.category || 'general'}
+                      onChange={(category) => updateField({ category, track: category })} size="xs" />
+                  </div>
+                  {onOpenRelatedProject && (
+                    <div className="space-y-1.5 pb-2">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <label className="flex min-w-0 items-center gap-2 text-xs font-semibold text-slate-700">
+                          关联项目
+                          <select value={localProj.parent_project_id || ''} className="wb-select min-w-0 max-w-56 text-xs"
+                            aria-describedby="series-relation-purpose" onChange={(event) => updateField({ parent_project_id: event.target.value })}>
+                            <option value="">选择上集（可选）</option>
+                            {localProj.parent_project_id && !projectParent && <option value={localProj.parent_project_id}>已关联的上集不可用</option>}
+                            {relatedProjects.filter((item) => !invalidParents.has(item.id) || item.id === projectParent?.id).map((item) => (
+                              <option key={item.id} value={item.id}>{item.title || '未命名项目'}</option>
+                            ))}
+                          </select>
+                        </label>
+                        {projectParent && (
+                          <button type="button" onClick={() => openRelatedProject(projectParent.id)}
+                            className="wb-btn-secondary px-2 py-1 text-xs">打开上集</button>
+                        )}
+                        {projectChildren.length > 0 && (
+                          <details className="text-xs text-slate-700">
+                            <summary className="cursor-pointer">后续项目（{projectChildren.length}）</summary>
+                            <ul className="mt-1 space-y-1">
+                              {projectChildren.map((child) => <li key={child.id}><button type="button"
+                                className="text-left text-indigo-700 hover:underline"
+                                onClick={() => openRelatedProject(child.id)}>{child.title || '未命名项目'}</button></li>)}
+                            </ul>
+                          </details>
+                        )}
+                      </div>
+                      <p id="series-relation-purpose" className="text-xs text-slate-600">
+                  关联上集后，可跳转到对应项目，默认沿用系列封面风格。
+                      </p>
+                    </div>
+                  )}
                   <label className="block text-xs font-semibold text-slate-600">视频号 / 短视频参考链接</label>
                   <div className="flex flex-wrap items-center gap-2">
                     <input
@@ -2560,91 +3103,77 @@ export default function StudioPage({
                       value={localProj.video_url || ''}
                       onChange={(e) => updateField({ video_url: e.target.value })}
                       placeholder="粘贴视频号分享链接或抖音/小红书链接..."
-                      className="wb-input w-full sm:w-80"
+                      className="wb-input min-w-0 flex-1"
                     />
                     <button
                       type="button"
-                      disabled={intakeLoading}
+                      disabled={intakeBusy}
                       onClick={() => handleIntake('all', false)}
                       className="wb-btn-primary shrink-0"
                     >
                       {intakeLoading ? <Loader2 className="h-4 w-4 animate-spin" /> : <Link2 className="h-4 w-4" />}
-                      一键抓取并识别
+                      抓取并识别
                     </button>
-                    <div className="flex flex-wrap items-center gap-2 rounded-lg border border-[#E5E9F2] bg-[#F8FAFC] px-2.5 py-1.5">
-                      <span className="text-[11px] font-semibold text-slate-500">语音转写：</span>
-                      <SegGroup
-                        size="xs"
-                        value={asrEngine}
-                        onChange={setAsrEngine}
-                        options={[
-                          { value: 'local_whisper', label: '本地 GPU Whisper (推荐)' },
-                          { value: 'doubao', label: '豆包 V3 云端' },
-                        ]}
-                      />
-                      {asrEngine === 'local_whisper' ? (
-                        <label className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-700 cursor-pointer pl-1">
-                          <input
-                            type="checkbox"
-                            checked={aiCalibrate}
-                            onChange={(e) => setAiCalibrate(e.target.checked)}
-                            className="rounded border-slate-300 text-[#0D9488] focus:ring-[#0D9488]"
-                          />
-                          <span>转写后 AI 校准</span>
-                        </label>
-                      ) : null}
-                    </div>
+                    {onOpenModelSettings && (
+                      <button type="button" className="wb-btn-secondary shrink-0 text-xs" disabled={saving}
+                        onClick={async () => { if (await saveProject(null, true)) onOpenModelSettings(); }}>
+                        采集模型设置
+                      </button>
+                    )}
                   </div>
-                  {/* Independent step-by-step action buttons */}
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <span className="text-[11px] font-semibold text-slate-400">单步独立执行：</span>
-                    <button
-                      type="button"
-                      disabled={intakeLoading}
-                      onClick={() => handleIntake('fetch', false)}
-                      className="wb-btn-secondary py-1 px-2.5 text-[11px]"
-                    >
-                      ① 仅抓取信息{intake.video_url || intake.asr_url ? '（复用缓存）' : ''}
-                    </button>
-                    {(intake.video_url || intake.asr_url) ? (
+                  <details open className="rounded-lg border border-[#E5E9F2] bg-[#F8FAFC] px-2.5 py-1.5 text-xs">
+                    <summary className="cursor-pointer select-none text-[11px] font-semibold text-slate-500">
+                      高级抓取选项 · {effectiveAsrLabel}
+                    </summary>
+                    <div className="mt-2 flex flex-wrap items-center gap-1.5">
                       <button
                         type="button"
-                        disabled={intakeLoading}
-                        onClick={() => handleIntake('fetch', true)}
+                        disabled={intakeBusy}
+                        onClick={() => handleIntake('fetch', false)}
                         className="wb-btn-secondary py-1 px-2.5 text-[11px]"
                       >
-                        重新抓取
+                        ① 仅抓取信息{intake.video_url || intake.asr_url ? '（复用缓存）' : ''}
                       </button>
-                    ) : null}
-                    <button
-                      type="button"
-                      disabled={intakeLoading}
-                      onClick={() => handleIntake('asr', false)}
-                      className="wb-btn-secondary py-1 px-2.5 text-[11px]"
-                    >
-                      ② 仅识别语音
-                    </button>
-                    <button
-                      type="button"
-                      disabled={intakeLoading}
-                      onClick={() => handleIntake('calibrate', false)}
-                      className="wb-btn-secondary py-1 px-2.5 text-[11px]"
-                    >
-                      ③ 仅 AI 校准文案
-                    </button>
-                  </div>
+                      {(intake.video_url || intake.asr_url) ? (
+                        <button
+                          type="button"
+                          disabled={intakeBusy}
+                          onClick={() => handleIntake('fetch', true)}
+                          className="wb-btn-secondary py-1 px-2.5 text-[11px]"
+                        >
+                          重新抓取
+                        </button>
+                      ) : null}
+                      <button
+                        type="button"
+                        disabled={intakeBusy}
+                        onClick={() => handleIntake('asr', false)}
+                        className="wb-btn-secondary py-1 px-2.5 text-[11px]"
+                      >
+                        ② 仅识别语音
+                      </button>
+                      <button
+                        type="button"
+                        disabled={intakeBusy}
+                        onClick={() => handleIntake('calibrate', false)}
+                        className="wb-btn-secondary py-1 px-2.5 text-[11px]"
+                      >
+                        ③ 校准文案
+                      </button>
+                    </div>
+                  </details>
                 </div>
 
-                {intake.pending_transcript && intake.share_url === localProj.video_url?.trim() ? (
+                {matchingPendingTranscript(localProj) ? (
                   <div className="rounded-xl border border-amber-200 bg-amber-50/75 p-3.5 space-y-2.5 text-xs">
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <span className="inline-flex items-center gap-1.5 font-bold text-amber-900">
                         <AlertTriangle className="h-3.5 w-3.5 text-amber-600" />
-                        新转写文案待确认（当前项目原文已保留）
+                        {needsIntakeConfirmation(localProj) ? '转写文案待应用' : '新转写文案待确认（当前项目原文已保留）'}
                       </span>
                       {copyButton(intake.pending_transcript, '待确认转写稿')}
                       <button type="button" onClick={handleApplyIntake} className="wb-btn-primary py-1 px-2.5 text-xs">
-                        应用到左侧原文
+                        应用到原文
                       </button>
                     </div>
                     <p className="max-h-28 overflow-auto rounded-lg border border-amber-100 bg-white p-2.5 whitespace-pre-wrap text-slate-700 leading-relaxed">
@@ -2681,7 +3210,7 @@ export default function StudioPage({
                     steps={
                       asrEngine === 'local_whisper'
                         ? ['哼哼猫解析', '下载音轨', '本地Whisper', 'AI校准文案', '写入项目']
-                        : ['哼哼猫解析', '提交豆包', '云端转写', '整理分类', '写入项目']
+                        : ['哼哼猫解析', '提交豆包', '云端转写', 'AI校准文案', '写入项目']
                     }
                     currentStep={intakeTask.currentStep}
                     progress={intakeTask.progress}
@@ -2689,12 +3218,12 @@ export default function StudioPage({
                     startedAt={intakeTask.startedAt}
                     status={intakeTask.status}
                   />
-                ) : null}
+                ) : remoteIntake ? <TaskProgressCard task={remoteIntake} compact /> : null}
 
                 {/* Scraped video info card */}
                 {(intake.title || intake.author || intake.direct_url || intake.video_url || intake.description || intake.text) ? (() => {
                   const directUrl = intake.direct_url || intake.video_url || intake.asr_url || '';
-                  const descText = intake.description || intake.text || '';
+                  const descText = originalDescription;
                   const catBadge = intake.auto_category_name || intake.category || '';
                   const statsText =
                     typeof intake.stats === 'string'
@@ -2738,147 +3267,230 @@ export default function StudioPage({
                         ) : null}
                       </div>
                     </div>
-                    <div className="text-sm font-semibold text-slate-800">{intake.title || '-'}</div>
+                    {intake.title && intake.title.trim() !== descText && (
+                      <div className="text-sm font-semibold text-slate-800">{intake.title}</div>
+                    )}
                     {(intake.cover_local_path || intake.cover_url || localProj.cover_url || localProj.cover_image || descText) ? (
-                      <div className="grid grid-cols-1 gap-4 pt-1 sm:grid-cols-3 items-start">
-                        {(intake.cover_local_path || intake.cover_url) ? (
-                          <div className="flex flex-col items-center gap-1.5">
-                            <button type="button" aria-label="查看原视频封面" title="查看原视频封面"
-                              onClick={() => setIntakeCoverPreview({
-                                src: intake.cover_local_path || intake.cover_url,
-                                title: '原视频封面大图',
-                                filename: (localProj.name || '项目') + '-原视频封面',
-                              })}
-                              className="w-full overflow-hidden rounded-lg border border-[#E5E9F2] bg-white p-1.5 hover:border-indigo-400">
-                              <img src={mediaUrl(intake.cover_local_path || intake.cover_url)} alt="原视频封面"
-                                className="h-72 w-full object-contain" />
-                            </button>
+                      <div className="grid grid-cols-1 gap-3 pt-1 md:grid-cols-12 items-stretch">
+                        {/* Left: Original Cover & Generated Cover Side-by-Side */}
+                        <div className="grid grid-cols-2 gap-2.5 md:col-span-7">
+                          <div className="flex flex-col items-center justify-between gap-1.5 rounded-lg border border-[#E5E9F2] bg-white p-2">
+                            {(intake.cover_local_path || intake.cover_url) ? (
+                              <button type="button" aria-label="查看原视频封面" title="查看原视频封面"
+                                onClick={() => setIntakeCoverPreview({
+                                  src: intake.cover_local_path || intake.cover_url,
+                                  title: '原视频封面大图',
+                                  filename: (localProj.name || '项目') + '-原视频封面',
+                                })}
+                                className="w-full overflow-hidden rounded-md hover:opacity-90">
+                                <img src={mediaUrl(intake.cover_local_path || intake.cover_url)} alt="原视频封面"
+                                  className="aspect-[3/4] max-h-56 w-full object-contain" />
+                              </button>
+                            ) : (
+                              <div className="flex aspect-[3/4] max-h-56 w-full items-center justify-center rounded-md border border-dashed border-slate-200 bg-slate-50 text-[11px] text-slate-400">
+                                暂无原视频封面
+                              </div>
+                            )}
                             <span className="text-[11px] font-semibold text-slate-700">原视频封面</span>
                           </div>
-                        ) : (
-                          <div className="hidden sm:block" />
-                        )}
-                        <div className="min-w-0 space-y-1.5">
-                          <div className="flex items-center justify-between gap-2">
-                            <span className="text-xs font-semibold text-slate-700">视频简介</span>
+
+                          <div className="flex flex-col items-center justify-between gap-1.5 rounded-lg border border-[#E5E9F2] bg-white p-2">
+                            {(localProj.cover_url || localProj.cover_image) ? (
+                              <>
+                                <button type="button" aria-label="查看新生成封面" title="查看新生成封面"
+                                  onClick={() => setIntakeCoverPreview({
+                                    src: localProj.cover_url || localProj.cover_image,
+                                    title: '新生成封面大图',
+                                    filename: (localProj.name || '项目') + '-新生成封面',
+                                  })}
+                                  className="w-full overflow-hidden rounded-md hover:opacity-90">
+                                  <img src={mediaUrl(localProj.cover_url || localProj.cover_image)} alt="新生成封面"
+                                    className="aspect-[3/4] max-h-56 w-full object-contain" />
+                                </button>
+                                <div className="flex w-full items-center justify-between gap-1">
+                                  <span className="text-[11px] font-semibold text-[#0D9488]">新生成封面</span>
+                                  <button type="button" onClick={handleOpenCoverModal} className="text-[11px] font-medium text-indigo-600 hover:underline">
+                                    重新生成
+                                  </button>
+                                </div>
+                              </>
+                            ) : (
+                              <>
+                                <div className="flex aspect-[3/4] max-h-56 w-full flex-col items-center justify-center gap-2 rounded-md border border-dashed border-slate-200 bg-slate-50/70 p-2 text-center">
+                                  <span className="text-[11px] text-slate-400">尚未生成新封面</span>
+                                  <button type="button" onClick={handleOpenCoverModal} className="wb-btn-primary py-1.5 px-3 text-xs">
+                                    生成封面
+                                  </button>
+                                </div>
+                                <span className="text-[11px] font-semibold text-slate-500">新生成封面</span>
+                              </>
+                            )}
+                          </div>
+                        </div>
+
+                        {/* Right: Video Description Box */}
+                        <div className="flex flex-col rounded-lg border border-[#E5E9F2] bg-white p-2.5 md:col-span-5 max-h-[268px]">
+                          <div className="mb-1.5 flex items-center justify-between gap-2 shrink-0">
+                            <span className="text-xs font-semibold text-slate-700">原视频简介</span>
                             {descText ? copyButton(descText, '原视频简介') : null}
                           </div>
-                          <p className="whitespace-pre-wrap break-words text-xs leading-6 text-slate-700">
-                            {descText || '暂无简介'}
-                          </p>
-                        </div>
-                        {(localProj.cover_url || localProj.cover_image) ? (
-                          <div className="flex flex-col items-center gap-1.5">
-                            <button type="button" aria-label="查看新生成封面" title="查看新生成封面"
-                              onClick={() => setIntakeCoverPreview({
-                                src: localProj.cover_url || localProj.cover_image,
-                                title: '新生成封面大图',
-                                filename: (localProj.name || '项目') + '-新生成封面',
-                              })}
-                              className="w-full overflow-hidden rounded-lg border border-[#E5E9F2] bg-white p-1.5 hover:border-indigo-400">
-                              <img src={mediaUrl(localProj.cover_url || localProj.cover_image)} alt="新生成封面"
-                                className="h-72 w-full object-contain" />
-                            </button>
-                            <span className="text-[11px] font-semibold text-[#0D9488]">新生成封面</span>
+                          <div className="min-h-0 flex-1 space-y-2 overflow-y-auto pr-1 text-xs leading-5 text-slate-700">
+                            <p className="whitespace-pre-wrap break-words">{descText || '暂无简介'}</p>
+                            {!!originalTags.length && (
+                              <p className="break-words text-indigo-700">{originalTags.map((tag) => `#${tag}`).join(' ')}</p>
+                            )}
                           </div>
-                        ) : (
-                          <div className="hidden sm:block" />
-                        )}
+                        </div>
                       </div>
                     ) : null}
-                    <div className="flex flex-wrap items-center gap-3 text-xs text-slate-500">
-                      {intake.author ? <span>作者：{intake.author}</span> : null}
-                      {statsText ? <span>数据：{statsText}</span> : null}
-                      {intake.likes != null ? <span>赞 {intake.likes}</span> : null}
-                      {intake.comments != null ? <span>评 {intake.comments}</span> : null}
+                    <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-slate-200/70">
+                      <div className="flex flex-wrap items-center gap-3 text-xs text-slate-500">
+                        {intake.author ? <span>作者：{intake.author}</span> : null}
+                        {statsText ? <span>数据：{statsText}</span> : null}
+                        {intake.likes != null ? <span>赞 {intake.likes}</span> : null}
+                        {intake.comments != null ? <span>评 {intake.comments}</span> : null}
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <button
+                          type="button"
+                          disabled={directSendingToCopy}
+                          onClick={handleDirectGoToBookRecreation}
+                          className="wb-btn-primary py-1.5 px-3 text-xs font-semibold"
+                        >
+                          {directSendingToCopy ? '正在跳转…' : '图书二创→'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => requestStep(2, true)}
+                          className="wb-btn-secondary py-1.5 px-2.5 text-xs"
+                        >
+                          文案→
+                        </button>
+                      </div>
                     </div>
                   </div>
                   );
                 })() : null}
               </div>
 
-              {/* Comment guide copy (pure local rule rendering, 3 quick default styles + full dropdown) */}
-              <div className="wb-card p-5 space-y-3">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <span className="text-sm font-bold text-slate-800">评论区引导文案（本地模板 · 无需 AI）</span>
-                  <div className="flex flex-wrap items-center gap-2">
-                    <select
-                      value={selectedTplId}
-                      onChange={(e) => {
-                        const tpl = commentTemplates.find((t) => t.id === e.target.value);
-                        if (tpl) renderCommentGuideLocal(tpl);
-                      }}
-                      className="wb-select py-1.5 text-xs"
-                    >
-                      {commentTemplates.length ? (
-                        commentTemplates.map((t) => (
-                          <option key={t.id} value={t.id}>
-                            {t.name}
-                          </option>
-                        ))
-                      ) : (
-                        <option value="">默认书单引导模板</option>
-                      )}
-                    </select>
-                    <button
-                      type="button"
-                      onClick={() => copyText(localProj.comment_guide || '', '引导文案已复制')}
-                      className="wb-btn-secondary py-1.5 text-xs"
-                    >
-                      <Copy className="h-3.5 w-3.5" />
-                      复制
-                    </button>
-                  </div>
+              <section className="wb-card space-y-2 p-4 text-left" aria-label="视频简介">
+                <div className="flex flex-wrap items-center gap-2">
+                  <label htmlFor="project-video-description" className="text-sm font-bold text-slate-800">视频简介</label>
+                  <button type="button" className="wb-btn-secondary py-1 px-2.5 text-xs"
+                    disabled={!originalDescription.trim() || originalDescription === localProj.video_description}
+                    onClick={() => {
+                      updateField({ video_description: originalDescription });
+                      notify?.('已填入原视频简介', 'success');
+                    }}>
+                    填入简介
+                  </button>
+                  {localProj.video_description?.trim() ? copyButton([
+                    localProj.video_description,
+                    (localProj.video_tags || []).map((tag) => `#${tag}`).join(' '),
+                  ].filter(Boolean).join('\n\n'), '视频简介和话题') : null}
                 </div>
-                {commentTemplates.length ? (
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <span className="text-[11px] font-semibold text-slate-400">常用样式一键生成：</span>
-                    {commentTemplates.slice(0, 3).map((tpl, idx) => (
-                      <button
-                        key={tpl.id}
-                        type="button"
-                        onClick={() => renderCommentGuideLocal(tpl)}
-                        className={`rounded-lg border px-2.5 py-1 text-xs transition ${
-                          selectedTplId === tpl.id
-                            ? 'bg-[#EEF2FF] border-[#6366F1] text-[#4338CA] font-semibold'
-                            : 'bg-[#F8FAFC] border-[#DCE2EE] text-slate-600 hover:bg-slate-100'
-                        }`}
-                      >
-                        样式 {idx + 1}：{tpl.name.split('（')[0]}
-                      </button>
-                    ))}
-                  </div>
-                ) : null}
-                <textarea
-                  rows={4}
-                  value={localProj.comment_guide || ''}
-                  onChange={(e) => updateField({ comment_guide: e.target.value })}
-                  placeholder="点击上方样式按钮或下拉选择模板，本地秒级替换 {book_name} / {book_name_dot} / {book_name_dash}..."
-                  className="wb-input resize-none text-xs leading-relaxed"
-                />
-              </div>
+                <textarea id="project-video-description" rows={3}
+                  value={localProj.video_description || ''}
+                  onChange={(event) => updateField({ video_description: event.target.value })}
+                  placeholder="填写发布视频时使用的简介"
+                  className="wb-input w-full text-left text-xs leading-relaxed" />
+                {!!localProj.video_tags?.length && (
+                  <p className="break-words text-xs text-indigo-700">{localProj.video_tags.map((tag) => `#${tag}`).join(' ')}</p>
+                )}
+              </section>
             </div>
 
-            {/* Right: Canvas, Visual & Audio Settings */}
-            <div className="wb-card p-5 space-y-4 lg:col-span-5 flex flex-col justify-between">
-              <div className="space-y-4">
+            {/* Right: Project Progress Overview + Canvas, Visual & Audio Settings */}
+            <div className="space-y-4 lg:col-span-5">
+              {/* Project Progress & Active Engine Overview */}
+              <div className="wb-card p-4 space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-sm font-bold text-slate-800">项目进度与当前配置概览</span>
+                  <span className="text-[11px] text-slate-500">
+                    {localProj.updated ? `最近更新：${String(localProj.updated).slice(0, 16).replace('T', ' ')}` : '新建项目'}
+                  </span>
+                </div>
+                <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+                  <button
+                    type="button"
+                    onClick={() => requestStep(2)}
+                    className="rounded-xl border border-slate-200 bg-slate-50/70 p-2 text-left transition hover:border-indigo-300 hover:bg-indigo-50/40"
+                  >
+                    <div className="text-[11px] font-semibold text-slate-500">口播文案</div>
+                    <div className="mt-0.5 text-xs font-bold text-slate-900">
+                      {draftChars ? `${draftChars} 字` : sourceChars ? `原文 ${sourceChars} 字` : '未填写'}
+                    </div>
+                    <div className={`mt-0.5 text-[11px] ${localProj.copy_review?.confirmed ? 'text-emerald-700' : 'text-amber-700'}`}>
+                      {localProj.copy_review?.confirmed ? '已确认' : draftChars ? '待确认' : '去填写 →'}
+                    </div>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => requestStep(3)}
+                    className="rounded-xl border border-slate-200 bg-slate-50/70 p-2 text-left transition hover:border-indigo-300 hover:bg-indigo-50/40"
+                  >
+                    <div className="text-[11px] font-semibold text-slate-500">分镜与素材</div>
+                    <div className="mt-0.5 text-xs font-bold text-slate-900">
+                      {shots.length ? `${shots.length} 镜` : '未拆镜'}
+                    </div>
+                    <div className="mt-0.5 text-[11px] text-slate-600">
+                      {shots.length ? `图 ${imageCount}/${shots.length} · 音 ${audioCount}/${shots.length}` : '去分镜 →'}
+                    </div>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleOpenCoverModal}
+                    className="rounded-xl border border-slate-200 bg-slate-50/70 p-2 text-left transition hover:border-indigo-300 hover:bg-indigo-50/40"
+                  >
+                    <div className="text-[11px] font-semibold text-slate-500">封面</div>
+                    <div className="mt-0.5 text-xs font-bold text-slate-900 truncate">
+                      {hasCover ? '已生成封面' : '未生成封面'}
+                    </div>
+                    <div className="mt-0.5 text-[11px] text-slate-600 truncate">
+                      {localProj.intake_info?.cover_main_title || localProj.cover_config?.main_title || '点击配置 →'}
+                    </div>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => requestStep(4)}
+                    className="rounded-xl border border-slate-200 bg-slate-50/70 p-2 text-left transition hover:border-indigo-300 hover:bg-indigo-50/40"
+                  >
+                    <div className="text-[11px] font-semibold text-slate-500">剪映导出</div>
+                    <div className="mt-0.5 text-xs font-bold text-slate-900">
+                      {latestExport?.draft_path ? '已生成草稿' : '待剪辑合成'}
+                    </div>
+                    <div className="mt-0.5 text-[11px] text-slate-600">
+                      {localProj.aspect_ratio || '9:16'} · {localProj.resolution || '2K'}
+                    </div>
+                  </button>
+                </div>
+                <div className="flex flex-wrap items-center gap-x-3 gap-y-1 rounded-lg bg-slate-50 px-2.5 py-1.5 text-[11px] text-slate-600 border border-slate-100">
+                  <span><strong className="text-slate-700">转写：</strong>{effectiveAsrLabel}</span>
+                  <span><strong className="text-slate-700">生图：</strong>{effectiveImageLabel}</span>
+                  <span><strong className="text-slate-700">配音：</strong>{effectiveAudioLabel}</span>
+                  <span><strong className="text-slate-700">画风：</strong>{effectiveStyleName}</span>
+                </div>
+              </div>
+
+              <div className="wb-card p-4 space-y-3 flex flex-col justify-between">
+              <div className="space-y-3">
                 <div className="text-sm font-bold text-slate-800">画面与配音设置</div>
 
-                <div>
-                  <div className="mb-1.5 text-xs font-semibold text-slate-600">画布方向</div>
-                  <SegGroup
-                    value={isLandscape ? 'landscape' : 'portrait'}
-                    onChange={handleOrientationChange}
-                    options={[
-                      { value: 'portrait', label: '竖屏 (手机短视频)' },
-                      { value: 'landscape', label: '横屏 (中长视频)' },
-                    ]}
-                  />
-                </div>
-
-                <div className="flex flex-wrap items-center gap-4">
+                <div className="flex flex-wrap items-end gap-3">
                   <div>
-                    <div className="mb-1.5 text-xs font-semibold text-slate-600">画面比例</div>
+                    <div className="mb-1 text-xs font-semibold text-slate-600">画布方向</div>
+                    <SegGroup
+                      size="xs"
+                      value={isLandscape ? 'landscape' : 'portrait'}
+                      onChange={handleOrientationChange}
+                      options={[
+                        { value: 'portrait', label: '竖屏' },
+                        { value: 'landscape', label: '横屏' },
+                      ]}
+                    />
+                  </div>
+                  <div>
+                    <div className="mb-1 text-xs font-semibold text-slate-600">比例</div>
                     <SegGroup
                       options={['9:16', '3:4', '16:9', '4:3']}
                       value={localProj.aspect_ratio || '9:16'}
@@ -2887,7 +3499,7 @@ export default function StudioPage({
                     />
                   </div>
                   <div>
-                    <div className="mb-1.5 text-xs font-semibold text-slate-600">清晰度</div>
+                    <div className="mb-1 text-xs font-semibold text-slate-600">清晰度</div>
                     <SegGroup
                       options={['1K', '2K']}
                       value={localProj.resolution || '2K'}
@@ -2903,29 +3515,33 @@ export default function StudioPage({
                   onChange={(val) => updateField({ style_id: val })}
                 />
 
-                <fieldset className="grid grid-cols-1 gap-2 sm:grid-cols-3">
-                  <legend className="mb-1 text-xs font-bold text-slate-700">项目文本模型</legend>
-                  {[['copy', '文案模型'], ['storyboard', '分镜模型'], ['calibration', '校准模型']].map(([role, label]) => {
-                    const selected = localProj.llm_models?.[role];
-                    const usesLegacy = selected === undefined && Boolean(localProj.llm_profile_id);
-                    return (
-                      <label key={role} className="space-y-1 text-xs font-semibold text-slate-600">
-                        <span>{label}</span>
-                        <select
-                          value={usesLegacy ? 'legacy' : selected || ''}
-                          onChange={(event) => updateField({
-                            llm_models: { ...localProj.llm_models, [role]: event.target.value },
-                          })}
-                          className="wb-select w-full text-xs"
-                        >
-                          {usesLegacy ? <option value="legacy" disabled>沿用原项目备用设置</option> : null}
-                          <option value="">跟随系统设置</option>
-                          {llmModels.map((model) => <option key={model.value} value={model.value}>{model.label}</option>)}
-                        </select>
-                      </label>
-                    );
-                  })}
-                </fieldset>
+                <details className="rounded-xl border border-slate-200 bg-slate-50/50 px-3 py-2">
+                  <summary className="cursor-pointer select-none text-xs font-bold text-slate-700">
+                    高级模型设置（文案 / 分镜 / 校准）
+                  </summary>
+                  <fieldset className="mt-2.5 grid grid-cols-1 gap-2 sm:grid-cols-3">
+                    {[['copy', '文案模型'], ['storyboard', '分镜模型'], ['calibration', '校准模型']].map(([role, label]) => {
+                      const selected = localProj.llm_models?.[role];
+                      const usesLegacy = selected === undefined && Boolean(localProj.llm_profile_id);
+                      return (
+                        <label key={role} className="space-y-1 text-xs font-semibold text-slate-600">
+                          <span>{label}</span>
+                          <select
+                            value={usesLegacy ? 'legacy' : selected || ''}
+                            onChange={(event) => updateField({
+                              llm_models: { ...localProj.llm_models, [role]: event.target.value },
+                            })}
+                            className="wb-select w-full text-xs"
+                          >
+                            {usesLegacy ? <option value="legacy" disabled>沿用原项目备用设置</option> : null}
+                            <option value="">跟随系统默认（{defaultLlmLabel(role)}）</option>
+                            {llmModels.map((model) => <option key={model.value} value={model.value}>{model.label}</option>)}
+                          </select>
+                        </label>
+                      );
+                    })}
+                  </fieldset>
+                </details>
 
                 <div className="space-y-1">
                   <label htmlFor="project-archive-root" className="block text-xs font-semibold text-slate-600">素材归档目录</label>
@@ -2949,7 +3565,7 @@ export default function StudioPage({
                       onChange={(e) => updateField({ image_profile_id: e.target.value })}
                       className="wb-select w-full text-xs"
                     >
-                      <option value="">跟随系统默认</option>
+                      <option value="">跟随系统默认（{defaultImageModelLabel}）</option>
                       {imageModels.map((m) => (
                         <option key={m.value} value={m.value}>
                           {m.label}
@@ -2964,7 +3580,7 @@ export default function StudioPage({
                       onChange={(e) => updateField({ tts_profile_id: e.target.value })}
                       className="wb-select w-full text-xs"
                     >
-                      <option value="">跟随系统默认</option>
+                      <option value="">跟随系统默认（{defaultAudioModelLabel}）</option>
                       {audioModels.map((m) => (
                         <option key={m.value} value={m.value}>
                           {m.label}
@@ -3019,15 +3635,13 @@ export default function StudioPage({
               <div className="pt-4 border-t border-[#E5E9F2] flex justify-end">
                 <button
                   type="button"
-                  onClick={async () => {
-                    await saveProject(null, true);
-                    setStep(2);
-                  }}
+                  onClick={() => requestStep(2, true)}
                   className="wb-btn-next"
                 >
                   下一步：文案
                   <ArrowRight className="h-4 w-4" />
                 </button>
+              </div>
               </div>
             </div>
           </div>
@@ -3038,48 +3652,128 @@ export default function StudioPage({
       {/* STEP 2: 文案 (1:1 等宽左右双栏)                                    */}
       {/* ================================================================= */}
       {step === 2 ? (
-        <div className="space-y-4">
-          <ProjectCopyPanel project={localProj} savedProject={savedProject} saveProject={saveProject}
-            onSend={onSendCopy} onOpenLibrary={onOpenCopyLibrary} notify={notify}
-            returnedCopy={returnedCopy} onDismissReturnedCopy={onDismissReturnedCopy}
-            onAdopted={(fresh) => {
-              receiveProject(fresh);
-              onProjectUpdated?.(fresh);
-              if (fresh?.rewrite_report?.mode === 'book_recreation') setSplitMode('natural');
-            }} />
-          <section aria-label="项目制作参数与配音词典" className="wb-card p-4 space-y-3">
-            <h2 className="text-sm font-bold text-slate-800">项目制作参数与配音词典</h2>
-            <div className="flex flex-wrap items-end gap-2">
-              <label className="block flex-1 min-w-36 text-xs font-semibold text-slate-700">
-                文案名称
-                <input className="wb-input mt-1 w-full py-1.5 text-xs" maxLength={80}
-                  value={localProj.title || ''} onChange={(event) => updateField({ title: event.target.value })} />
-              </label>
-              <label className="block flex-1 min-w-28 text-xs font-semibold text-slate-700">
-                书名
-                <input className="wb-input mt-1 w-full py-1.5 text-xs" value={localProj.book_name || ''}
-                  onChange={(event) => updateField({ book_name: event.target.value })} />
-              </label>
-            </div>
-            <div className="flex flex-wrap items-center gap-2">
-              <span className="text-xs font-bold text-slate-600">内容赛道：</span>
-              <SegGroup
-                options={TRACK_OPTIONS}
-                value={localProj.category || 'general'}
-                onChange={(v) => updateField({ category: v, track: v })}
-                size="xs"
+        <div className="space-y-2.5">
+          <div className="wb-card px-3.5 py-2">
+            <RecreationCosts cost={projectCost} />
+          </div>
+          <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
+            <section aria-label="制作稿与确认" className="wb-card min-w-0 space-y-2.5 p-3">
+              <ProjectCopyPanel
+                inline
+                project={localProj}
+                savedProject={savedProject}
+                saveProject={(patch, silent) => needsIntakeConfirmation(localProj) ? handleApplyIntake() : saveProject(patch, silent)}
+                onSend={onSendCopy}
+                onOpenLibrary={onOpenCopyLibrary}
+                notify={notify}
+                returnedCopy={returnedCopy}
+                onDismissReturnedCopy={onDismissReturnedCopy}
+                onAdopted={(fresh) => {
+                  receiveProject(fresh);
+                  onProjectUpdated?.(fresh);
+                }}
               />
-              <span className="text-[11px] text-slate-400">（用于匹配分镜拆镜与画面描述提示词；画风在「1 创建」中设置）</span>
-            </div>
+              <div className="flex flex-wrap items-center gap-1.5 border-t border-slate-100 pt-2">
+                <label className="inline-flex items-center gap-1 text-[11px] text-slate-600">
+                  相似度
+                  <input type="number" min="0" max="100" step="0.01" className="wb-input w-14 py-0.5 px-1.5 text-[11px]"
+                    value={similarity} onChange={(e) => setSimilarity(e.target.value)} />
+                  %
+                </label>
+                <button type="button" className="wb-btn-secondary py-1 px-2 text-[11px]" disabled={saving} onClick={confirmCopy}>
+                  <CheckCircle2 className="h-3 w-3 text-[#0D9488]" />确认口播稿
+                </button>
+                <span className={`rounded-full px-1.5 py-0.5 text-[10px] font-medium ${
+                  localProj.copy_review?.confirmed && localProj.draft_text === savedProject?.draft_text
+                    ? 'bg-emerald-50 text-emerald-700'
+                    : 'bg-amber-50 text-amber-800'
+                }`}>
+                  {localProj.copy_review?.confirmed && localProj.draft_text === savedProject?.draft_text ? '已确认' : '待确认'}
+                </span>
+                {activeWenpp?.status === 'completed' && (
+                  <span className="text-[10px] text-slate-500">
+                    {wenppStale ? '文PP已过期' : `文PP ${activeWenpp.similarity}%`}
+                  </span>
+                )}
+              </div>
+            </section>
 
-            {/* Pronunciation Map: TTS homophone vs Subtitle correct text */}
-            <div className="rounded-xl border border-indigo-200/80 bg-indigo-50/40 px-3.5 py-2.5 space-y-2">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex flex-wrap items-center gap-2">
-                  <span className="text-xs font-bold text-indigo-950">配音易错字谐音表</span>
-                  <span className="text-[11px] text-slate-600">配音自动按谐音读，画面与字幕保留正确汉字</span>
+            {/* 配音易错字谐音表 */}
+            <section aria-label="配音易错字谐音表" className="wb-card flex min-w-0 flex-col gap-2 border-indigo-200/80 bg-indigo-50/30 p-3">
+                <div className="flex flex-wrap items-center justify-between gap-1.5">
+                  <span className="text-xs font-bold text-indigo-950">
+                    配音易错字谐音表
+                    {localProj.voice_script?.trim() ? (
+                      <span className="ml-2 rounded bg-teal-100 px-1.5 py-0.5 text-[10px] font-medium text-teal-800">
+                        已同步配音文案
+                      </span>
+                    ) : null}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setShowLegacyCopyTools((v) => !v)}
+                    className="rounded px-1.5 py-0.5 text-[11px] font-medium text-slate-500 hover:bg-white hover:text-slate-800"
+                  >
+                    {showLegacyCopyTools ? '收起旧工具 ▴' : '旧工具 ▾'}
+                  </button>
                 </div>
                 <div className="flex flex-wrap items-center gap-1.5">
+                  {Object.entries(localProj.pronunciation_map || {}).map(([src, dst]) => (
+                    <span
+                      key={src}
+                      className="inline-flex items-center gap-1 rounded-full border border-indigo-200 bg-white px-2.5 py-0.5 text-[11px] text-slate-800"
+                    >
+                      <span className="font-semibold">{src}</span>
+                      <span className="text-slate-400">→</span>
+                      <span className="font-semibold text-indigo-700">{dst}</span>
+                      <button
+                        type="button"
+                        aria-label={`移除 ${src}`}
+                        onClick={() => {
+                          const next = { ...(localProj.pronunciation_map || {}) };
+                          delete next[src];
+                          updateField({ pronunciation_map: next });
+                        }}
+                        className="ml-0.5 text-slate-400 hover:text-rose-600"
+                      >
+                        ×
+                      </button>
+                    </span>
+                  ))}
+                  <div className="inline-flex items-center gap-1">
+                    <input
+                      type="text"
+                      placeholder="原词"
+                      value={newPronSrc}
+                      onChange={(e) => setNewPronSrc(e.target.value)}
+                      className="wb-input w-20 py-0.5 px-2 text-[11px]"
+                    />
+                    <span className="text-xs text-slate-400">→</span>
+                    <input
+                      type="text"
+                      placeholder="谐音"
+                      value={newPronDst}
+                      onChange={(e) => setNewPronDst(e.target.value)}
+                      className="wb-input w-20 py-0.5 px-2 text-[11px]"
+                    />
+                    <button
+                      type="button"
+                      disabled={!newPronSrc.trim() || !newPronDst.trim()}
+                      onClick={() => {
+                        const s = newPronSrc.trim();
+                        const d = newPronDst.trim();
+                        if (!s || !d) return;
+                        updateField({ pronunciation_map: { ...(localProj.pronunciation_map || {}), [s]: d } });
+                        setNewPronSrc('');
+                        setNewPronDst('');
+                      }}
+                      className="wb-btn-secondary py-0.5 px-2 text-[11px]"
+                    >
+                      添加
+                    </button>
+                  </div>
+                </div>
+                <div className="mt-auto flex flex-wrap items-center justify-end gap-1.5 border-t border-indigo-100 pt-2">
                   <button
                     type="button"
                     disabled={!(localProj.draft_text || localProj.source_text || '').trim()}
@@ -3088,107 +3782,39 @@ export default function StudioPage({
                       await navigator.clipboard?.writeText(txt);
                       notify?.('已复制「字幕正文」（保留正确汉字）', 'success');
                     }}
-                    className="wb-btn-secondary py-1 px-2.5 text-[11px]"
+                    className="wb-btn-secondary py-0.5 px-2 text-[11px]"
                   >
-                    复制字幕正文（正确字）
+                    复制字幕
                   </button>
                   <button
                     type="button"
-                    disabled={!(localProj.draft_text || localProj.source_text || '').trim()}
-                    onClick={async () => {
-                      let txt = localProj.draft_text || localProj.source_text || '';
-                      const pmap = localProj.pronunciation_map || {};
-                      Object.keys(pmap)
-                        .sort((a, b) => b.length - a.length)
-                        .forEach((k) => {
-                          if (k && pmap[k]) txt = txt.split(k).join(pmap[k]);
-                        });
-                      await navigator.clipboard?.writeText(txt);
-                      notify?.('已复制「配音稿」（已替换谐音字）', 'success');
-                    }}
-                    className="wb-btn-secondary py-1 px-2.5 text-[11px]"
-                  >
-                    复制配音稿（谐音代读）
-                  </button>
-                </div>
-              </div>
-              <div className="flex flex-wrap items-center gap-1.5">
-                {Object.entries(localProj.pronunciation_map || {}).map(([src, dst]) => (
-                  <span
-                    key={src}
-                    className="inline-flex items-center gap-1 rounded-full border border-indigo-200 bg-white px-2.5 py-0.5 text-[11px] text-slate-800"
-                  >
-                    <span className="font-semibold">{src}</span>
-                    <span className="text-slate-400">→</span>
-                    <span className="font-semibold text-indigo-700">{dst}</span>
-                    <button
-                      type="button"
-                      aria-label={`移除 ${src}`}
-                      onClick={() => {
-                        const next = { ...(localProj.pronunciation_map || {}) };
-                        delete next[src];
-                        updateField({ pronunciation_map: next });
-                      }}
-                      className="ml-0.5 text-slate-400 hover:text-rose-600"
-                    >
-                      ×
-                    </button>
-                  </span>
-                ))}
-                <div className="inline-flex items-center gap-1">
-                  <input
-                    type="text"
-                    placeholder="原词（如 土坯）"
-                    value={newPronSrc}
-                    onChange={(e) => setNewPronSrc(e.target.value)}
-                    className="wb-input w-24 py-0.5 px-2 text-[11px]"
-                  />
-                  <span className="text-xs text-slate-400">→</span>
-                  <input
-                    type="text"
-                    placeholder="谐音（如 土披）"
-                    value={newPronDst}
-                    onChange={(e) => setNewPronDst(e.target.value)}
-                    className="wb-input w-24 py-0.5 px-2 text-[11px]"
-                  />
-                  <button
-                    type="button"
-                    disabled={!newPronSrc.trim() || !newPronDst.trim()}
+                    disabled={!(localProj.voice_script || localProj.draft_text || localProj.source_text || '').trim()}
                     onClick={() => {
-                      const s = newPronSrc.trim();
-                      const d = newPronDst.trim();
-                      if (!s || !d) return;
-                      updateField({ pronunciation_map: { ...(localProj.pronunciation_map || {}), [s]: d } });
-                      setNewPronSrc('');
-                      setNewPronDst('');
+                      const txt = localProj.voice_script?.trim()
+                        ? applyPronunciationMap(localProj.voice_script)
+                        : applyPronunciationMap(localProj.draft_text || localProj.source_text || '');
+                      copyText(txt, localProj.voice_script?.trim() ? '已复制「配音文案」' : '已复制「配音稿」（已替换谐音字）');
                     }}
                     className="wb-btn-secondary py-0.5 px-2 text-[11px]"
                   >
-                    添加
+                    复制配音
+                  </button>
+                  <button type="button" className="wb-btn-next shrink-0 py-1 px-2.5 text-[11px]" disabled={saving}
+                    onClick={() => requestStep(3, true)}>
+                    下一步：分镜 →
                   </button>
                 </div>
-              </div>
-            </div>
+              </section>
+          </div>
 
-            <div className="border-t border-[#EEF1F7] pt-2">
-              <button
-                type="button"
-                onClick={() => setShowLegacyCopyTools((v) => !v)}
-                className="text-xs font-medium text-slate-500 hover:text-slate-800"
-              >
-                {showLegacyCopyTools
-                  ? '▾ 收起旧版改写与文PP查重工具'
-                  : '▸ 展开旧版改写与文PP查重工具（与「图书二创」重合，按需使用）'}
-              </button>
-            </div>
-
-            {showLegacyCopyTools && (
+          {showLegacyCopyTools && (
+          <section aria-label="旧版改写与文PP查重工具" className="wb-card px-3.5 py-2.5 space-y-2.5">
             <div className="space-y-3 border-t border-[#EEF1F7] pt-3">
               <div className="flex flex-wrap items-center gap-2">
                 <select aria-label="旧版改写文案模型" value={localProj.llm_models?.copy || ''}
                   onChange={(event) => updateField({ llm_models: { ...localProj.llm_models, copy: event.target.value } })}
                   className="wb-select w-auto py-1 text-xs">
-                  <option value="">文案模型：跟随工作台默认</option>
+                  <option value="">跟随默认</option>
                   {llmModels.map((model) => <option key={model.value} value={model.value}>{model.label}</option>)}
                 </select>
                 <button
@@ -3196,7 +3822,7 @@ export default function StudioPage({
                   onClick={() => updateField({ draft_text: localProj.source_text || '' })}
                   className="wb-btn-secondary py-1.5 text-xs"
                 >
-                  沿用原文到右侧
+                  沿用原文
                 </button>
                 <button
                   type="button"
@@ -3219,7 +3845,7 @@ export default function StudioPage({
                 {rewriteTemplates.length ? (
                   <select aria-label="二创提示词" value={rewriteTemplate} onChange={(event) => setRewriteTemplate(event.target.value)}
                     className="wb-select w-auto py-1 text-xs">
-                    <option value="">按赛道使用默认提示词</option>
+                    <option value="">默认提示词</option>
                     {rewriteTemplates.map((prompt) => <option key={prompt.id} value={prompt.id}>{prompt.name}</option>)}
                   </select>
                 ) : null}
@@ -3305,7 +3931,7 @@ export default function StudioPage({
                       className={`${copyCandidate.requires_ack ? 'rounded-lg bg-amber-600 hover:bg-amber-700 text-white font-semibold' : 'wb-btn-primary'} py-1 px-2.5 text-xs`}
                       onClick={applyCopyCandidate}
                     >
-                      {copyCandidate.requires_ack ? '我已核对差异，应用到工作稿' : '应用到工作稿'}
+                      {copyCandidate.requires_ack ? '核对并应用' : '应用'}
                     </button>
                   </div>
                 </div>
@@ -3341,7 +3967,7 @@ export default function StudioPage({
                     className="inline-flex items-center gap-1 rounded-md border border-rose-200 bg-rose-50 px-2.5 py-1 text-xs font-semibold text-rose-700 hover:bg-rose-100"
                   >
                     <Sparkles className="h-3.5 w-3.5" />
-                    {showFlaggedInput ? '收起标红降重' : '粘贴文PP标红句定向降重'}
+                    {showFlaggedInput ? '收起标红降重' : '标红句降重'}
                   </button>
                   <button
                     type="button"
@@ -3398,7 +4024,7 @@ export default function StudioPage({
                           onClick={() => setShowWenppEvidence((v) => !v)}
                           className="text-[11px] font-semibold text-indigo-600 hover:underline"
                         >
-                          {showWenppEvidence ? '收起检测截图' : '查看文PP检测截图'}
+                          {showWenppEvidence ? '收起检测截图' : '检测截图'}
                         </button>
                       ) : null}
                       <button
@@ -3408,7 +4034,7 @@ export default function StudioPage({
                         className="inline-flex items-center gap-1 rounded-md border border-rose-200 bg-rose-50 px-2.5 py-1 text-[11px] font-semibold text-rose-700 hover:bg-rose-100 disabled:opacity-50"
                       >
                         <Sparkles className="h-3 w-3" />
-                        按标红句定向降重
+                        定向降重
                       </button>
                     </div>
                   </div>
@@ -3430,25 +4056,8 @@ export default function StudioPage({
               ) : null}
             </div>
             </div>
-            )}
           </section>
-            <div className="wb-card flex flex-wrap items-center gap-3 p-3 text-xs">
-              <label className="flex items-center gap-1 text-slate-600">
-                相似度（%）
-                <input type="number" min="0" max="100" step="0.01" className="wb-input w-20 py-1 text-xs"
-                  value={similarity} onChange={(e) => setSimilarity(e.target.value)} />
-              </label>
-              <button type="button" className="wb-btn-secondary py-1.5 text-xs" onClick={confirmCopy}>
-                <CheckCircle2 className="h-3.5 w-3.5 text-[#0D9488]" />确认当前口播稿
-              </button>
-              <span className="text-slate-600">{localProj.copy_review?.confirmed && localProj.draft_text === savedProject?.draft_text
-                ? '口播稿已确认' : '待确认口播稿'}</span>
-              {activeWenpp?.status === 'completed' && <span className="text-slate-600">{wenppStale
-                ? '文PP结果已过期' : '文PP相似度 ' + activeWenpp.similarity + '%'}</span>}
-              <button type="button" className="wb-btn-next ml-auto py-1.5 text-xs" onClick={async () => {
-                if (await saveProject(null, true)) setStep(3);
-              }}>下一步：分镜</button>
-            </div>
+          )}
 
           {/* 1:1 Equal Width Dual Columns (Maximized viewport height) */}
           <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
@@ -3497,6 +4106,7 @@ export default function StudioPage({
                 </div>
               </div>
               <textarea
+                aria-label="二创工作稿"
                 value={localProj.draft_text || ''}
                 onChange={(e) => updateField({ draft_text: e.target.value })}
                 placeholder="从文案库选稿，或在这里精修项目稿…"
@@ -3516,6 +4126,7 @@ export default function StudioPage({
               const file = event.target.files?.[0];
               if (file) {
                 setPendingAudioFile(file);
+                setUploadTimelineSpeed(timelineSpeed);
                 setAlignCalibrateModal(true);
               }
               event.target.value = '';
@@ -3535,33 +4146,56 @@ export default function StudioPage({
               event.target.value = '';
             }}
           />
-          <div className="wb-card flex shrink-0 flex-wrap items-center justify-between gap-2 px-3.5 py-2.5">
+          <div ref={step3ToolbarRef} className="wb-card flex shrink-0 flex-wrap items-center justify-between gap-2 px-3.5 py-2.5">
             <div className="flex flex-wrap items-center gap-2">
               <button type="button" disabled={shotBusy.split || Boolean(activeTaskStatus('split', ''))} onClick={handleSplitShots} className="wb-btn-secondary py-1.5 text-xs">
                 {shotBusy.split ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Scissors className="h-3.5 w-3.5" />}
                 {taskButtonText(activeTaskStatus('split', '') || (shotBusy.split ? 'running' : ''),
                   shots.length ? '重新生成分镜' : '拆分分镜', shots.length ? '正在重新生成' : '正在拆分')}
               </button>
-              <fieldset aria-label="拆分设置" className="flex flex-wrap items-center gap-2 text-xs text-slate-600">
-                <SegGroup size="xs" value={splitMode} onChange={setSplitMode}
-                  options={[{ value: 'ai', label: 'AI 自动' }, { value: 'paragraph', label: '按段落省图' },
-                    { value: 'natural', label: '按自然段' }]} />
-                {splitMode === 'ai' ? [
-                  ['最少镜数', minShots, setMinShots], ['最多镜数', maxShots, setMaxShots],
-                ].map(([label, value, setValue]) => (
-                  <label key={label} className="flex items-center gap-1">
-                    {label}
-                    <input type="number" min={1} max={100} value={value} placeholder="自动"
-                      onChange={(event) => setValue(event.target.value)} className="wb-input w-16 py-1 text-xs" />
-                  </label>
-                )) : null}
-              </fieldset>
+              <select aria-label="分镜生成方式" className="wb-select w-auto py-1.5 text-xs"
+                value={splitMode} disabled={shotBusy.split} onChange={(event) => setSplitMode(event.target.value)}>
+                <option value="paragraph">段落醒图</option>
+                <option value="natural">按自然段</option>
+                <option value="ai">AI 自动</option>
+              </select>
+              {splitMode === 'ai' && (
+                <div className="flex flex-wrap items-center gap-1.5 text-xs">
+                  <select aria-label="每镜字数" value={shotLengthMode} disabled={shotBusy.split}
+                    onChange={(event) => setShotLengthMode(event.target.value)} className="wb-select w-auto py-1 text-xs">
+                    <option value="auto">每镜字数自动</option>
+                    <option value="custom">自定义每镜字数</option>
+                  </select>
+                  {shotLengthMode === 'custom' && (
+                    <>
+                      <input aria-label="每镜最少字数" type="number" min={15} max={180} value={shotMinChars}
+                        onChange={(event) => setShotMinChars(event.target.value)} className="wb-input w-16 py-1 text-xs" />
+                      <span>～</span>
+                      <input aria-label="每镜最多字数" type="number" min={20} max={200} value={shotMaxChars}
+                        onChange={(event) => setShotMaxChars(event.target.value)} className="wb-input w-16 py-1 text-xs" />
+                    </>
+                  )}
+                </div>
+              )}
+              <button type="button" className="wb-btn-secondary py-1.5 text-xs"
+                disabled={!shots.length && !(localProj.voice_script || localProj.draft_text || localProj.source_text || '').trim()}
+                title="复制配音文案（优先读取已同步的配音版）"
+                onClick={() => {
+                  const voiceoverText = localProj.voice_script?.trim()
+                    || shots.map((shot) => shot.narration || shot.text || '').filter(Boolean).join('\n\n');
+                  copyText(
+                    applyPronunciationMap(voiceoverText || localProj.draft_text || localProj.source_text || ''),
+                    '配音文案已复制',
+                  );
+                }}>
+                <Copy className="h-3.5 w-3.5" />复制配音
+              </button>
               <button type="button" disabled={!shots.length || (Boolean(batchImageStatus) && batchImageStatus !== 'queued')}
                 onClick={() => handleGenerateImages('batch')} className="wb-btn-primary py-1.5 text-xs">
                 <Layers className="h-3.5 w-3.5" />
                 {taskButtonText(batchImageStatus, BATCH_IMAGE_TITLE, '批量生图中')}
               </button>
-              <button type="button" disabled={isActiveTaskStatus(audioTask?.status) || audioTask?.status === 'waiting_confirmation' || applyingAlign || alignConfirmOpen}
+              <button type="button" disabled={isActiveTaskStatus(audioTask?.status) || applyingAlign || Boolean(reviewingAlignment)}
                 onClick={() => fullAudioInputRef.current?.click()} className="wb-btn-secondary py-1.5 text-xs">
                 <FileAudio className="h-3.5 w-3.5" />
                 {taskButtonText(audioTask?.status, '上传配音', '录音处理中')}
@@ -3577,10 +4211,26 @@ export default function StudioPage({
                 {aligningShotSubtitles ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <RefreshCw className="h-3.5 w-3.5" />}
                 {aligningShotSubtitles ? '正在校准字幕…' : '批量校准字幕'}
               </button>
-              <button type="button" onClick={() => setCoverOpen(true)} className="wb-btn-secondary py-1.5 text-xs">
-                <Wand2 className="h-3.5 w-3.5" />
-                生成封面
-              </button>
+              {shots.length > 0 && (
+                <div className="inline-flex rounded-lg border border-slate-200 bg-slate-50 p-0.5 text-[11px]">
+                  {[
+                    ['all', `全部 (${shots.length})`],
+                    ['no_image', `未生图 (${shots.filter((s) => !(s.image_url || s.image_path)).length})`],
+                    ['no_audio', `未配音 (${shots.filter((s) => !(s.audio_url || s.audio_path)).length})`],
+                  ].map(([fk, fl]) => (
+                    <button
+                      key={fk}
+                      type="button"
+                      onClick={() => setShotFilter(fk)}
+                      className={`rounded-md px-2 py-0.5 font-medium transition ${
+                        shotFilter === fk ? 'bg-indigo-600 text-white' : 'text-slate-600 hover:bg-white'
+                      }`}
+                    >
+                      {fl}
+                    </button>
+                  ))}
+                </div>
+              )}
               <button
                 type="button"
                 disabled={unadoptedLoading}
@@ -3595,23 +4245,34 @@ export default function StudioPage({
                   </span>
                 ) : null}
               </button>
-              <details className="relative">
-                <summary className="wb-btn-secondary cursor-pointer list-none py-1.5 text-xs">
-                  更多 <ChevronDown className="h-3.5 w-3.5" />
-                </summary>
-                <div className="absolute left-0 z-20 mt-1 w-56 space-y-3 rounded-xl border border-slate-200 bg-white p-3 text-xs shadow-lg">
-                  <div className="flex flex-wrap gap-2">
-                    <button type="button" disabled={!shots.length || (Boolean(firstImageStatus) && firstImageStatus !== 'queued')} onClick={() => handleGenerateImages('first')} className="wb-btn-secondary py-1 text-xs">
-                      {taskButtonText(firstImageStatus, '生首镜图', '首镜图处理中')}
-                    </button>
-                    <button type="button" disabled={!shots.length || Boolean(activeTaskStatus('prompts', ''))} onClick={handleBatchPrompts} className="wb-btn-secondary py-1 text-xs">
-                      批量补提示词
-                    </button>
+              {compactStep3More ? (
+                <details className="relative">
+                  <summary className="wb-btn-secondary cursor-pointer list-none py-1.5 text-xs">
+                    更多 <ChevronDown className="h-3.5 w-3.5" />
+                  </summary>
+                  <div className="absolute left-0 z-20 mt-1 w-56 space-y-3 rounded-xl border border-slate-200 bg-white p-3 text-xs shadow-lg">
+                    <div className="flex flex-wrap gap-2">
+                      <button type="button" disabled={!shots.length || (Boolean(firstImageStatus) && firstImageStatus !== 'queued')} onClick={() => handleGenerateImages('first')} className="wb-btn-secondary py-1 text-xs">
+                        {taskButtonText(firstImageStatus, '生首镜图', '首镜图处理中')}
+                      </button>
+                      <button type="button" disabled={!shots.length || Boolean(activeTaskStatus('prompts', ''))} onClick={handleBatchPrompts} className="wb-btn-secondary py-1 text-xs">
+                        批量补提示词
+                      </button>
+                    </div>
                   </div>
-                </div>
-              </details>
+                </details>
+              ) : (
+                <>
+                  <button type="button" disabled={!shots.length || (Boolean(firstImageStatus) && firstImageStatus !== 'queued')} onClick={() => handleGenerateImages('first')} className="wb-btn-secondary py-1.5 text-xs">
+                    {taskButtonText(firstImageStatus, '生首镜图', '首镜图处理中')}
+                  </button>
+                  <button type="button" disabled={!shots.length || Boolean(activeTaskStatus('prompts', ''))} onClick={handleBatchPrompts} className="wb-btn-secondary py-1.5 text-xs">
+                    批量补提示词
+                  </button>
+                </>
+              )}
             </div>
-            <button type="button" onClick={() => setStep(4)} className="wb-btn-next py-1.5 text-xs">下一步：剪辑 →</button>
+            <button type="button" onClick={() => requestStep(4)} className="wb-btn-next py-1.5 text-xs">下一步：剪辑 →</button>
           </div>
 
           {pendingSplit ? (
@@ -3671,10 +4332,7 @@ export default function StudioPage({
                   <section aria-label="任务进度"
                     className="grid max-h-[min(10rem,26dvh)] grid-cols-[repeat(auto-fit,minmax(min(100%,18rem),1fr))] items-start gap-2 overflow-y-auto [overflow-wrap:anywhere]">
                     {activeStep3Cards.map(([key, task]) => (
-                      <TaskProgressCard key={key} task={task} shots={shots} compact
-                        action={key === 'recording' && task.status === 'waiting_confirmation' && !alignConfirmOpen ? (
-                          <button type="button" onClick={() => setAlignConfirmOpen(true)} className="wb-btn-secondary mt-1 py-1 text-xs">确认分镜对齐</button>
-                        ) : null} />
+                      <TaskProgressCard key={key} task={task} shots={shots} compact />
                     ))}
                   </section>
                 ) : null}
@@ -3745,6 +4403,8 @@ export default function StudioPage({
                 ) : null}
                 <div aria-label="镜头内容" className="storyboard-shot-scroll divide-y divide-slate-100 overflow-y-auto">
                   {shots.map((shot, index) => {
+                    if (shotFilter === 'no_image' && (shot.image_url || shot.image_path)) return null;
+                    if (shotFilter === 'no_audio' && (shot.audio_url || shot.audio_path)) return null;
                     const selected = shot.id === activeShot.id;
                     const image = shot.image_url || shot.image_path;
                     const task = imageStatus(shot.id);
@@ -3844,7 +4504,11 @@ export default function StudioPage({
                   <div className="flex flex-wrap items-baseline gap-x-2 gap-y-1 text-xs">
                     <h3 className="font-bold text-slate-800">本镜配音</h3>
                     <span className={activeStale.includes('audio') ? 'text-amber-700' : 'text-slate-600'}>{audioMatchLabel(activeShot, activeStale.includes('audio'))}</span>
-                    {activeShot.audio_path && activeShot.duration ? <span className="text-slate-600">{Number(activeShot.duration).toFixed(1)} 秒</span> : null}
+                    {activeShot.audio_path && activeShot.duration_us ? (
+                      <span className="text-slate-600">
+                        {(activeShot.duration_us / (1e6 * timelineSpeed * (activeShot.timeline_speed ?? 1))).toFixed(1)} 秒
+                      </span>
+                    ) : null}
                   </div>
                   <div className="flex flex-wrap gap-1.5">
                     <button type="button" disabled={!activeShot.audio_path && !activeShot.audio_url} onClick={() => handleTogglePlayShot(activeShot)} className="wb-btn-secondary py-1 text-xs">
@@ -3859,6 +4523,8 @@ export default function StudioPage({
                       onClick={() => openShotAudio(activeShot)} className="wb-btn-secondary py-1 text-xs">
                       <Upload className="h-3.5 w-3.5" /> {taskButtonText(activeTaskStatus('audio_import', activeShot.id) || trackedTasks[`import:${activeShot.id}`]?.status, '导入音频', '正在导入')}
                     </button>
+                    <TimelineSpeedControl label="本镜速度" value={activeShot.timeline_speed}
+                      onChange={(rate) => updateActiveShot({ timeline_speed: rate })} />
                     {activeStale.includes('audio') ? (
                       <button type="button" onClick={() => acceptMaterial(activeShot.id, 'audio')} className="wb-btn-secondary py-1 text-xs text-amber-800">沿用配音</button>
                     ) : null}
@@ -3941,8 +4607,15 @@ export default function StudioPage({
         const curMotions = Array.isArray(curDyn.motion) ? curDyn.motion : [];
         const dynMode = curMotions.length ? 'motion' : curAnims.length ? 'animation' : 'none';
         const dynStrength = Number(curDyn.strength ?? 1.0);
+        const duration = shots.reduce((total, shot) =>
+          total + Math.round((shot.duration_us || 0) / (timelineSpeed * (shot.timeline_speed ?? 1))), 0);
         return (
         <div className="space-y-3">
+          <div className="wb-card flex flex-wrap items-center gap-x-4 gap-y-2 px-3.5 py-2.5">
+            <TimelineSpeedControl label="整体速度" value={timelineSpeed}
+              onChange={(rate) => updateField({ timeline_speed: rate })} />
+            {duration > 0 ? <span className="text-xs tabular-nums text-slate-500">成片时长 {(duration / 1e6).toFixed(1)} 秒</span> : null}
+          </div>
           {/* 剪映完整方案管理条（含运镜、特效/滤镜/转场、动画、字幕、配乐等全部配置） */}
           <div className="wb-card px-3.5 py-2.5 space-y-2 text-xs">
             <div className="flex flex-wrap items-center justify-between gap-2">
@@ -4229,7 +4902,7 @@ export default function StudioPage({
                 <div className="flex flex-wrap items-center gap-1.5">
                   <button type="button" className="wb-btn-secondary py-1 px-2.5 text-xs"
                     disabled={titleLoading || !videoTitleText} onClick={generateVideoTitles}>
-                    {titleLoading ? '正在处理…' : '生成视频标题候选'}
+                    {titleLoading ? '正在处理…' : '生成标题'}
                   </button>
                   {videoTitlesStale ? (
                     <button type="button" className="wb-btn-secondary py-1 px-2 text-xs"
@@ -4416,7 +5089,7 @@ export default function StudioPage({
                               ? (localProj.bgm_playlist?.length ? localProj.bgm_playlist : [localProj.bgm]) : [];
                             if (path && !current.includes(path)) selectBgm([...current, path]);
                           }}>
-                          <option value="">添加配乐（按添加顺序播放）</option>
+                          <option value="">添加配乐</option>
                           {[...(localProj.bgm_options || []), ...sharedTracks]
                             .filter((track) => track.name.toLowerCase().includes(musicSearch.trim().toLowerCase()))
                             .map((track) => <option key={track.path} value={track.path}>{track.name}</option>)}
@@ -4521,7 +5194,7 @@ export default function StudioPage({
                   className="wb-btn-primary px-4 py-2"
                 >
                   {exporting ? <Loader2 className="h-4 w-4 animate-spin" /> : <Download className="h-4 w-4" />}
-                  一键生成剪映草稿
+                  生成剪映草稿
                 </button>
                 {latestExport || fallbackExportPath ? (
                   <div
@@ -4912,6 +5585,8 @@ export default function StudioPage({
         onSaveDraft={saveCoverDraft}
         onClose={() => setCoverOpen(false)}
         project={localProj}
+        coverStyles={settings?.cover_styles}
+        defaultCoverStyle={settings?.default_cover_style}
         suggesting={coverSuggesting || Boolean(activeTaskStatus('cover_extract', ''))}
         generating={coverGenerating || Boolean(activeTaskStatus('cover_generate', 'cover'))}
         taskProgress={[
@@ -5018,6 +5693,10 @@ export default function StudioPage({
             </div>
 
             <div className="space-y-2">
+              <TimelineSpeedControl label="整体速度" value={uploadTimelineSpeed} onChange={setUploadTimelineSpeed} />
+            </div>
+
+            <div className="space-y-2">
               <div className="text-xs font-semibold text-slate-600">校准方式</div>
               <SegGroup
                 value={alignCalibrateMode}
@@ -5058,7 +5737,7 @@ export default function StudioPage({
                 取消
               </button>
               <button type="button" onClick={handleStartFullAudioAlign} className="wb-btn-primary">
-                开始识别并对齐分镜
+                识别并对齐
               </button>
             </div>
           </div>
@@ -5105,15 +5784,17 @@ export default function StudioPage({
         </div>
       ) : null}
 
-      <AlignConfirmModal
-        open={alignConfirmOpen}
-        onClose={() => setAlignConfirmOpen(false)}
-        alignments={alignPreviewRows}
-        sourceUrl={mediaUrl(alignSessionId)}
+      {reviewingAlignment ? <AlignConfirmModal
+        open
+        onClose={() => setReviewingAlignment(null)}
+        alignments={reviewingAlignment.alignments}
+        sourceUrl={mediaUrl(reviewingAlignment.session_id || reviewingAlignment.audio_path)}
+        playbackRate={timelineSpeed}
+        shotRates={shots.map((shot) => shot.timeline_speed ?? 1)}
         onConfirm={handleApplyAlignment}
         applying={applyingAlign}
         progressTask={audioTask}
-      />
+      /> : null}
     </div>
   );
 }

@@ -58,6 +58,7 @@ class Shot:
     audio: str = ""
     reference: str = ""
     duration_us: int = 4_000_000
+    timeline_speed: float = 1.0
     motion: str = "none"
     dynamics_override: dict | None = None
     fit: str = "cover"
@@ -83,11 +84,16 @@ class Project:
     id: str = field(default_factory=uid)
     source_url: str = ""
     book_name: str = ""
+    book_author: str = ""
+    parent_project_id: str = ""
+    video_description: str = ""
+    video_tags: list[str] = field(default_factory=list)
     comment_guide: str = ""
     comment_template_id: str = "book_guide_1"
     intake_info: dict = field(default_factory=dict)
     original_text: str = ""
     working_text: str = ""
+    voice_script: str = ""
     pronunciation_map: dict[str, str] = field(default_factory=dict)
     preflight_input_hash: str = ""
     preflight_output_hash: str = ""
@@ -110,6 +116,7 @@ class Project:
     tts_profile_id: str = ""
     voice_id: str = "male-qn-qingse"
     speed: float = 1.0
+    timeline_speed: float = 1.0
     shots: list[Shot] = field(default_factory=list)
     dynamics_template: dict | None = field(default_factory=default_dynamics)
     bgm: str = ""
@@ -160,6 +167,8 @@ class Project:
     auto_black_placeholder: bool = False
     storyboard_text_hash: str = ""
     storyboard_mode: str = ""
+    storyboard_shot_min_chars: int = 0
+    storyboard_shot_max_chars: int = 0
     paragraph_budget: dict = field(default_factory=dict)
     generation_review_hash: str = ""
     created: str = field(default_factory=now)
@@ -368,16 +377,28 @@ class Store:
         return json.loads(r[0]) if r else copy.deepcopy(default)
     def set_setting(self,key,value):
         with self.connect() as c: c.execute("INSERT OR REPLACE INTO settings VALUES(?,?)",(key,json.dumps(value,ensure_ascii=False)))
-    def attempt(self,kind,scope,inputs,provider):
+    def attempt(self,kind,scope,inputs,provider,*,billing=None):
         aid=uid()
+        data = {"inputs": inputs}
+        if billing is not None:
+            data["billing"] = billing
         with self.connect() as c:
-            c.execute("INSERT INTO attempts VALUES(?,?,?,?,?,?,?,?,?,?)",(aid,kind,scope,digest(inputs),"running","",provider,json.dumps({"inputs":inputs},ensure_ascii=False),now(),now()))
+            c.execute("INSERT INTO attempts VALUES(?,?,?,?,?,?,?,?,?,?)",(aid,kind,scope,digest(inputs),"running","",provider,json.dumps(data,ensure_ascii=False),now(),now()))
         return aid
     def update_attempt(self,aid,status,remote_id=None,**extra):
+        from .model_costs import update_charge
+
         with self.connect() as c:
+            c.execute("BEGIN IMMEDIATE")
             r=c.execute("SELECT data,remote_id,kind,provider FROM attempts WHERE id=?",(aid,)).fetchone()
             if not r: raise ValueError("任务记录不存在")
-            data=json.loads(r[0]);data.update(extra)
+            data=json.loads(r[0])
+            if extra.get("usage") is None and data.get("billing_confirmed"):
+                extra.pop("usage", None)
+            if "billing_usage" in extra:
+                extra["billing_usage"] = {**(data.get("billing_usage") or {}), **extra["billing_usage"]}
+            data.update(extra)
+            update_charge(r[2], data, status)
             c.execute("UPDATE attempts SET status=?,remote_id=?,data=?,updated=? WHERE id=?",(status,remote_id if remote_id is not None else r[1],json.dumps(data,ensure_ascii=False),now(),aid))
         # Optional diagnostic sink runs only after the production transaction commits.
         # It queues white-listed metadata; its failure must never alter this request.

@@ -18,7 +18,8 @@ import {
   Download,
 } from 'lucide-react';
 import COVER_STYLES from '../../../assets/cover-styles.json';
-import { mediaUrl, formatDuration, downloadCoverImage } from '../api';
+import { coverTextLines } from '../coverText';
+import { api, mediaUrl, formatDuration, downloadCoverImage } from '../api';
 import { createAlignmentRows, editAlignmentRow, validateAlignmentRows } from '../recordingAlignment';
 import { TaskProgressCard, taskButtonText } from './TaskProgress';
 
@@ -31,10 +32,10 @@ export async function copyWorkbenchText(text, notify, label = '已复制到剪�
   }
 }
 
-export function CopyButton({ text, label, onCopy }) {
+export function CopyButton({ text, label, onCopy, className = '' }) {
   return (
     <button type="button" disabled={!text?.trim()} aria-label={label ? '复制' + label : '复制'}
-      onClick={() => onCopy(text)} className="wb-btn-secondary shrink-0 px-2 py-1 text-xs">
+      onClick={() => onCopy(text)} className={`wb-btn-secondary shrink-0 px-2 py-1 text-xs ${className}`}>
       <Copy className="h-3.5 w-3.5" aria-hidden="true" />复制
     </button>
   );
@@ -235,12 +236,28 @@ export function Toast({ toasts = [], onDismiss }) {
 }
 
 const DEFAULT_COVER_STYLE = COVER_STYLES[0].name;
+const AUTOMATIC_COVER_STYLE = COVER_STYLES.find((style) => style.key === 'auto_style');
 
 const AUTO_COVER_LAYOUT = { direction: 'auto', position: 'auto' };
+const COVER_LAYOUT_DIRECTIONS = [
+  ['auto', '自动'],
+  ['horizontal', '横排'],
+  ['vertical', '竖排'],
+];
 const COVER_LAYOUT_POSITIONS = [
-  ['top-left', '左上'], ['top-center', '上中'], ['top-right', '右上'],
-  ['middle-left', '左中'], ['middle-center', '正中'], ['middle-right', '右中'],
-  ['bottom-left', '左下'], ['bottom-center', '下中'], ['bottom-right', '右下'],
+  ['auto', '自动排版'],
+  ['top-center', '中上'],
+  ['upper-middle', '上半居中'],
+  ['middle-center', '居中'],
+  ['lower-middle', '下半居中'],
+  ['bottom-center', '中下'],
+  ['middle-left', '左中/靠左'],
+  ['middle-right', '靠右'],
+  ['top-left', '左上角'],
+  ['top-right', '右上角'],
+  ['bottom-left', '左下角'],
+  ['bottom-right', '右下角'],
+  ['custom', '自定义'],
 ];
 
 function CoverTitleLayout({ label, value, onChange, automaticPosition }) {
@@ -252,27 +269,58 @@ function CoverTitleLayout({ label, value, onChange, automaticPosition }) {
   };
 
   return (
-    <fieldset aria-label={label + '排版'} className="mt-2 grid grid-cols-2 gap-2 text-xs text-slate-600">
-      <label className="grid gap-1">
-        <span>文字方向</span>
-        <select aria-label={label + '文字方向'} className="wb-select w-full py-1 text-xs"
-          value={value.direction} onChange={(event) => set({ direction: event.target.value })}>
-          <option value="auto">自动</option>
-          <option value="horizontal">横排</option>
-          <option value="vertical">竖排</option>
-        </select>
-      </label>
-      <label className="grid gap-1">
-        <span>位置</span>
-        <select aria-label={label + '位置'} className="wb-select w-full py-1 text-xs"
-          value={value.position} onChange={(event) => changePosition(event.target.value)}>
-          <option value="auto">{automaticPosition}</option>
-          {COVER_LAYOUT_POSITIONS.map(([key, name]) => <option key={key} value={key}>{name}</option>)}
-          <option value="custom">自定义偏移</option>
-        </select>
-      </label>
+    <fieldset aria-label={label + '排版'} className="mt-2 space-y-2.5 text-xs text-slate-600">
+      <div className="space-y-1">
+        <span className="block font-medium text-slate-600">文字方向</span>
+        <div className="flex flex-wrap gap-1.5" role="group" aria-label={label + '文字方向'}>
+          {COVER_LAYOUT_DIRECTIONS.map(([key, name]) => {
+            const active = (value.direction || 'auto') === key;
+            return (
+              <button
+                key={key}
+                type="button"
+                aria-pressed={active}
+                onClick={() => set({ direction: key })}
+                className={`rounded-lg border px-2.5 py-1 text-[11px] font-medium transition ${
+                  active
+                    ? 'border-[#6366F1] bg-[#EEF2FF] text-[#4338CA] shadow-xs'
+                    : 'border-[#DCE2EE] bg-white text-slate-700 hover:bg-slate-50'
+                }`}
+              >
+                {name}
+              </button>
+            );
+          })}
+        </div>
+      </div>
+
+      <div className="space-y-1">
+        <span className="block font-medium text-slate-600">位置</span>
+        <div className="flex flex-wrap gap-1.5" role="group" aria-label={label + '位置'}>
+          {COVER_LAYOUT_POSITIONS.map(([key, name]) => {
+            const active = (value.position || 'auto') === key;
+            const display = key === 'auto' ? (automaticPosition || name) : name;
+            return (
+              <button
+                key={key}
+                type="button"
+                aria-pressed={active}
+                onClick={() => changePosition(key)}
+                className={`rounded-lg border px-2 py-1 text-[11px] font-medium transition ${
+                  active
+                    ? 'border-[#6366F1] bg-[#EEF2FF] text-[#4338CA] shadow-xs'
+                    : 'border-[#DCE2EE] bg-white text-slate-700 hover:bg-slate-50'
+                }`}
+              >
+                {display}
+              </button>
+            );
+          })}
+        </div>
+      </div>
+
       {value.position === 'custom' ? (
-        <>
+        <div className="grid grid-cols-2 gap-2 pt-0.5">
           {([['left', '距左侧'], ['top', '距上部']]).map(([key, name]) => (
             <label key={key} className="grid gap-1">
               <span>{name} {value[key]}%</span>
@@ -282,7 +330,7 @@ function CoverTitleLayout({ label, value, onChange, automaticPosition }) {
                 className="w-full accent-indigo-600" />
             </label>
           ))}
-        </>
+        </div>
       ) : null}
     </fieldset>
   );
@@ -303,7 +351,7 @@ function withCacheBust(url, version) {
 /**
  * Cover Generation Modal (AI directly outputs finished cover image with typography, no secondary overlay)
  */
-export function CoverDownloadButton({ source, filename, notify }) {
+export function CoverDownloadButton({ source, filename, label = '保存封面', notify }) {
   const [saving, setSaving] = useState(false);
 
   async function saveCover() {
@@ -318,9 +366,9 @@ export function CoverDownloadButton({ source, filename, notify }) {
   }
 
   return (
-    <button type="button" onClick={saveCover} disabled={saving} className="wb-btn-secondary bg-white py-1 text-xs">
+    <button type="button" onClick={saveCover} disabled={saving} className="wb-btn-secondary bg-white py-1 px-2 text-xs">
       <Download className="h-3.5 w-3.5" aria-hidden="true" />
-      {saving ? '正在保存…' : '保存封面'}
+      {saving ? '正在保存…' : label}
     </button>
   );
 }
@@ -329,6 +377,8 @@ export function CoverModal({
   open,
   onClose,
   project,
+  coverStyles = null,
+  defaultCoverStyle,
   onSuggest,
   onPreview,
   onGenerate,
@@ -348,63 +398,109 @@ export function CoverModal({
   const [episodeTag, setEpisodeTag] = useState(project?.cover_config?.episode_tag || '无');
   const [customEpisode, setCustomEpisode] = useState('');
   const [subtitle, setSubtitle] = useState(project?.cover_config?.subtitle || '');
+  const [textMode, setTextMode] = useState('ai');
+  const noText = textMode === 'none';
+  const [backgrounds, setBackgrounds] = useState(null);
+  const [backgroundId, setBackgroundId] = useState('');
+  const [uploadingBackground, setUploadingBackground] = useState(false);
+  const [styleSelection, setStyleSelection] = useState(null);
   const [visualPrompt, setVisualPrompt] = useState(project?.cover_config?.visual_prompt || '');
   const [titleLayout, setTitleLayout] = useState(AUTO_COVER_LAYOUT);
-  const [subtitleLayout, setSubtitleLayout] = useState(AUTO_COVER_LAYOUT);
   const [historyExpanded, setHistoryExpanded] = useState(false);
   const [previewCoverId, setPreviewCoverId] = useState(null);
+  const [previewRatio, setPreviewRatio] = useState('9:16');
   const [previewing, setPreviewing] = useState(false);
   const [promptPreview, setPromptPreview] = useState(null);
   const [closing, setClosing] = useState(false);
-  const initialized = useRef(false);
   const latestInputs = useRef(null);
+  const allCoverStyles = Array.isArray(coverStyles) ? coverStyles : COVER_STYLES;
+  const visibleCoverStyles = allCoverStyles.filter((style) => !style.hidden);
+  const styleOptions = visibleCoverStyles.length ? visibleCoverStyles : allCoverStyles;
+  const defaultStyle = styleOptions.find((style) => style.key === defaultCoverStyle) || styleOptions[0] || AUTOMATIC_COVER_STYLE;
+  const activeStyle = styleOptions.find((style) => style.name === layoutStyle || style.key === layoutStyle) || defaultStyle;
+  const styleDemo = (style) => style.preview_image ? mediaUrl(style.preview_image)
+    : style.demo_url || `/demos/cover-styles/${style.key}.png?v=3`;
+  const selectedBackground = backgrounds?.find((item) => item.id === backgroundId);
+  const missingBackground = Boolean(backgrounds && backgroundId && !selectedBackground);
+  const canUseFixedBackground = Boolean(selectedBackground || (!backgroundId && activeStyle.fixed_background));
+  const fixedBackgroundPreview = selectedBackground?.url
+    || (!backgroundId && activeStyle.fixed_background ? `/demos/cover-presets/${activeStyle.key}.png` : '');
+  const inheritedStyle = styleSelection?.inherited;
 
-  const loadInputs = (config) => {
+  const loadInputs = (config, selection = styleSelection) => {
     const intake = project.intake || project.intake_info || {};
     setRatio(config.ratio || project.aspect_ratio || project.ratio || '9:16');
     setResolution(config.resolution || project.resolution || '2K');
-    setLayoutStyle(config.layout_style || '撕纸书卷');
-    setMainTitle(config.main_title ?? (intake.cover_main_title || project.cover_title || project.book_name || project.name || ''));
-    setSubtitle(config.subtitle ?? (intake.cover_sub_title || ''));
-    const tag = config.episode_tag || '无';
+    const visual = selection?.style_key || config.style_key || config.layout_style || defaultStyle.name;
+    setLayoutStyle(visual);
+    setMainTitle(config.main_title_input ?? config.main_title ?? (intake.cover_main_title || project.cover_title || project.book_name || project.name || ''));
+    setSubtitle(config.subtitle_input ?? config.subtitle ?? (intake.cover_sub_title || ''));
+    setTextMode(config.text_mode || 'ai');
+    setBackgroundId(config.background_id || '');
+    const tag = (config.episode_tag_input ?? config.episode_tag) || '无';
     const preset = tag === '无' || PRESET_EPISODE_TAGS.includes(tag);
     setEpisodeTag(preset ? tag : '自定义');
     setCustomEpisode(preset ? '' : tag);
-    setVisualPrompt(config.visual_prompt ?? '');
+    setVisualPrompt(config.visual_prompt || intake.cover_visual_prompt || '');
     setTitleLayout({ ...AUTO_COVER_LAYOUT, ...config.title_layout });
-    setSubtitleLayout({ ...AUTO_COVER_LAYOUT, ...config.subtitle_layout });
     setPromptPreview(null);
   };
 
   useEffect(() => {
     if (!open) {
-      initialized.current = false;
+      setStyleSelection(null);
       return;
     }
-    if (project && !initialized.current) {
+    if (project) {
+      setStyleSelection(null);
+      setBackgrounds(null);
       const draft = project.cover_draft || {};
-      loadInputs(Object.keys(draft).length ? draft : project.cover_config || {});
-      initialized.current = true;
+      const config = Object.keys(draft).length ? draft : project.cover_config || {};
+      const controller = new AbortController();
+      api.get('/api/cover-backgrounds', { signal: controller.signal })
+        .then(({ backgrounds: loaded }) => {
+          if (!controller.signal.aborted) setBackgrounds((current) => [
+            ...loaded, ...(current || []).filter((item) => !loaded.some((other) => other.id === item.id)),
+          ]);
+        })
+        .catch((error) => { if (!controller.signal.aborted) notify?.(error.message || '底图库读取失败', 'error'); });
+      api.get(`/api/projects/${project.id}/cover/styles`, { signal: controller.signal }).then((selection) => {
+        if (controller.signal.aborted) return;
+        setStyleSelection(selection);
+        loadInputs(config, selection);
+      }).catch(() => {
+        if (controller.signal.aborted) return;
+        setStyleSelection({});
+        loadInputs(config, null);
+      });
+      return () => controller.abort();
     }
-  }, [open, project]);
+  }, [open, project?.id]);
 
   const finalEpisodeTag = episodeTag === '无' ? '' : episodeTag === '自定义' ? customEpisode : episodeTag;
   const coverHistory = Array.isArray(project?.cover_history) ? project.cover_history : [];
   const activeCoverPath = project?.cover_image || '';
+  const activeCoverPath3x4 = project?.cover_image_3x4 || '';
   const isCurrentCover = (item) => project?.cover_id
     ? Boolean(item && item.id === project.cover_id)
     : Boolean(activeCoverPath && coverVersionPath(item) && mediaUrl(coverVersionPath(item)) === mediaUrl(activeCoverPath));
   const selectedPreview = coverHistory.find((item) => item.id === previewCoverId);
   const historicalPreview = selectedPreview && !isCurrentCover(selectedPreview);
   const previewPath = coverVersionPath(selectedPreview) || activeCoverPath;
+  const previewPath3x4 = selectedPreview?.path_3x4 || (historicalPreview ? '' : activeCoverPath3x4);
+  const shownPreviewPath = previewRatio === '3:4' && previewPath3x4 ? previewPath3x4 : previewPath;
   const previewConfig = selectedPreview?.config || project?.cover_config || {};
   const previewSpecs = previewPath
-    ? [previewConfig.ratio, previewConfig.resolution].filter(Boolean).join(' · ')
-    : [ratio, resolution].join(' · ');
+    ? [previewRatio === '3:4' && previewPath3x4 ? '3:4' : (previewConfig.ratio || '9:16'), previewConfig.resolution].filter(Boolean).join(' · ')
+    : ['9:16 / 3:4', resolution].join(' · ');
   const coverInputs = {
-    ratio, resolution, layout_style: layoutStyle, main_title: mainTitle,
+    ratio: '9:16', resolution, layout_style: styleOptions.length ? activeStyle.name : '',
+    style_key: styleOptions.length ? activeStyle.key : '', main_title: mainTitle,
     episode_tag: finalEpisodeTag, subtitle, visual_prompt: visualPrompt,
-    title_layout: titleLayout, subtitle_layout: subtitleLayout,
+    title_layout: titleLayout,
+    subtitle_layout: { direction: titleLayout.direction, position: 'auto' },
+    text_mode: textMode,
+    background_id: backgroundId,
   };
   latestInputs.current = coverInputs;
 
@@ -412,17 +508,22 @@ export function CoverModal({
 
   const previewKey = JSON.stringify(coverInputs);
   const shownPrompt = promptPreview?.key === previewKey ? promptPreview : null;
+  const verticalTitle = titleLayout.direction === 'vertical';
+  const mainLines = coverTextLines(mainTitle || project.cover_title || project.title || '精彩好书推荐', activeStyle, titleLayout.direction);
+  const subLines = coverTextLines(subtitle, activeStyle, titleLayout.direction, true);
+  const titleOverLimit = !noText && !verticalTitle && Math.max(mainLines.length, subLines.length) > (activeStyle.title_max_lines || 2);
 
   const suggestTask = taskProgress.find((task) => task.type === 'cover_extract' || task.title === '提取副标题和画面内容');
   const generateTask = taskProgress.find((task) => task.type === 'cover_generate' || task.title === '封面生成');
 
   const handleSuggest = async (visualOnly = false) => {
     if (!onSuggest) return;
-    const keepSubtitle = Boolean(visualOnly || subtitle.trim());
+    const keepSubtitle = Boolean(noText || visualOnly || subtitle.trim());
     const plan = await onSuggest({
-      layout_style: layoutStyle,
-      main_title: mainTitle,
-      ...(keepSubtitle ? { subtitle: subtitle.trim(), visual_only: true } : {}),
+      layout_style: coverInputs.layout_style,
+      style_key: coverInputs.style_key,
+      main_title: noText ? '' : mainTitle,
+      ...(keepSubtitle ? { subtitle: noText ? '' : subtitle.trim(), visual_only: true } : {}),
     });
     if (plan) {
       const nextSubtitle = keepSubtitle ? subtitle : (plan.subtitle || '');
@@ -450,32 +551,57 @@ export function CoverModal({
   const handleClose = async () => {
     setClosing(true);
     try {
-      if (await onSaveDraft(coverInputs)) onClose();
+      if (!styleSelection || await onSaveDraft(missingBackground ? { ...coverInputs, background_id: '' } : coverInputs)) onClose();
     } finally {
       setClosing(false);
     }
   };
 
   const handleGenerate = async () => {
-    await onGenerate({ ...coverInputs, preview_signature: shownPrompt?.signature });
+    if (styleSelection && !titleOverLimit && (textMode !== 'fixed' || canUseFixedBackground)) {
+      await onGenerate({ ...coverInputs, preview_signature: shownPrompt?.signature });
+    }
   };
+
+  async function uploadBackground(event) {
+    const file = event.target.files?.[0];
+    event.target.value = '';
+    if (!file) return;
+    setUploadingBackground(true);
+    try {
+      const form = new FormData();
+      form.append('file', file);
+      const { background } = await api.post('/api/cover-backgrounds', form);
+      setBackgrounds((items) => [background, ...(items || []).filter((item) => item.id !== background.id)]);
+      setBackgroundId(background.id);
+      setTextMode('fixed');
+      notify?.('底图已保存到图库', 'success');
+    } catch (error) {
+      notify?.(error.message || '底图上传失败', 'error');
+    } finally {
+      setUploadingBackground(false);
+    }
+  }
 
   const handleRestore = async (item) => {
     if (await onRestore?.(item.id)) {
       const config = item.config || {};
       setPreviewCoverId(null);
-      loadInputs(config);
+      loadInputs(config, inheritedStyle ? styleSelection : null);
       await onSaveDraft(config);
     }
   };
 
+  const visibleTasks = taskProgress.filter((task) => task?.status === 'running' || task?.status === 'failed' || task?.status === 'error');
+
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/45 p-4 backdrop-blur-[2px]">
-      <div className="flex max-h-[92vh] w-full max-w-4xl flex-col overflow-hidden rounded-2xl border border-[#E5E9F2] bg-white shadow-2xl">
-        <div className="flex items-center justify-between border-b border-[#E5E9F2] px-5 py-3.5">
+      <div className="flex max-h-[92vh] w-full max-w-6xl flex-col overflow-hidden rounded-2xl border border-[#E5E9F2] bg-white shadow-2xl">
+        <div className="flex items-center justify-between border-b border-[#E5E9F2] px-5 py-3">
           <div>
             <h3 className="text-base font-bold text-slate-800">生成封面图</h3>
-            <p className="text-xs text-slate-500">AI 直出含排版字体的成品封面图，无需二次叠字</p>
+            <p className="text-xs text-slate-500">{noText ? '生成不含标题的封面' : textMode === 'fixed' ? '使用选定底图合成标题'
+              : textMode === 'typeset' ? '生成无字底图，再合成标题' : '用 AI 同时生成画面和标题'}</p>
           </div>
           <button
             type="button"
@@ -488,297 +614,422 @@ export function CoverModal({
           </button>
         </div>
 
-        <div className="grid flex-1 grid-cols-1 gap-5 overflow-y-auto p-5 md:grid-cols-12">
-          {/* Left Form */}
-          <div className="space-y-4 md:col-span-7">
-            <div className="flex flex-wrap items-center gap-4">
-              <div>
-                <div className="mb-1.5 text-xs font-semibold text-slate-600">封面比例</div>
-                <SegGroup
-                  options={['9:16', '3:4', '16:9', '4:3']}
-                  value={ratio}
-                  onChange={setRatio}
-                  size="xs"
-                />
-                {ratio !== defaultRatio ? (
-                  <p className="mt-1 text-[11px] text-amber-600">与视频画布比例（{defaultRatio}）不同，用作首帧时边缘会被自动裁剪</p>
+        <div className="flex-1 space-y-4 overflow-y-auto p-5">
+          <div className="space-y-3 rounded-xl border border-[#E5E9F2] bg-[#FAFBFD] p-3.5">
+            <div className="flex flex-wrap items-center justify-between gap-4">
+              <div className="flex flex-wrap items-center gap-2 text-xs">
+                <span className="font-semibold text-slate-600">生成尺寸</span>
+                <span className="rounded-md border border-indigo-200 bg-indigo-50 px-2 py-0.5 text-[11px] font-semibold text-indigo-700">
+                  固定 9:16 生成 · 自动裁剪 3:4 双尺寸
+                </span>
+                {defaultRatio !== '9:16' && defaultRatio !== '3:4' ? (
+                  <span className="text-[11px] text-amber-600">画布 {defaultRatio} 首帧将自动适配裁剪</span>
                 ) : null}
               </div>
-              <div>
-                <div className="mb-1.5 text-xs font-semibold text-slate-600">清晰度</div>
+              <div className="flex items-center gap-2">
+                <span className="text-xs font-semibold text-slate-600">清晰度</span>
                 <SegGroup options={['1K', '2K']} value={resolution} onChange={setResolution} size="xs" />
               </div>
             </div>
 
-            <div>
-              <div className="mb-1.5 text-xs font-semibold text-slate-600">参考排版风格</div>
-              {(() => {
-                const activeStyle = COVER_STYLES.find((s) => s.name === layoutStyle) || COVER_STYLES[0];
-                return (
-                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-12">
-                    <div className="grid grid-cols-2 gap-1.5 sm:col-span-7 sm:grid-cols-2 content-start">
-                      {COVER_STYLES.map((style) => {
-                        const active = layoutStyle === style.name;
-                        return (
-                          <button
-                            key={style.key}
-                            type="button"
-                            onClick={() => setLayoutStyle(style.name)}
-                            aria-pressed={active}
-                            className={`rounded-xl border p-2 text-left transition ${
-                              active
-                                ? 'bg-[#EEF2FF] border-[#6366F1] text-[#4338CA] shadow-sm'
-                                : 'bg-white border-[#DCE2EE] text-slate-700 hover:bg-slate-50'
-                            }`}
-                          >
-                            <div className="text-xs font-semibold">{style.name}</div>
-                            <div className="mt-0.5 text-[11px] opacity-75 line-clamp-1">{style.summary}</div>
-                          </button>
-                        );
-                      })}
-                    </div>
-                    <div className="flex flex-col items-center justify-between rounded-xl border border-[#DCE2EE] bg-[#F8FAFC] p-2.5 sm:col-span-5">
-                      <img
-                        key={activeStyle.key}
-                        src={`/demos/cover-styles/${activeStyle.key}.png?v=3`}
-                        onError={(e) => {
-                          const svgUrl = `/demos/cover-styles/${activeStyle.key}.svg`;
-                          if (!e.currentTarget.src.endsWith('.svg')) {
-                            e.currentTarget.src = svgUrl;
-                          }
-                        }}
-                        alt={`${activeStyle.name}排版示例`}
-                        className="aspect-[3/4] w-full max-w-[156px] rounded-lg border border-slate-200 bg-white object-cover shadow-sm"
-                      />
-                      <div className="mt-2 text-center">
-                        <div className="text-xs font-semibold text-slate-700">{activeStyle.name}</div>
-                        <div className="text-[11px] text-slate-500">{activeStyle.summary}</div>
-                      </div>
-                    </div>
-                  </div>
-                );
-              })()}
-            </div>
+            {inheritedStyle && <p className="text-xs text-slate-500">系列默认沿用「{styleSelection.series_name}」，可单独更换。</p>}
 
-            <div>
-              <div className="mb-1 flex items-center justify-between gap-2">
-                <label htmlFor="cover-title" className="text-xs font-semibold text-slate-600">主标题（支持换行）</label>
-                <CopyButton text={mainTitle} label="主标题（支持回车换行，建议 2 行强钩子）" onCopy={onCopy} />
-              </div>
-              <textarea id="cover-title"
-                rows={2}
-                value={mainTitle}
-                onChange={(e) => setMainTitle(e.target.value)}
-                placeholder={'例如：\n读完这本奇书\n我彻底戒掉了内耗'}
-                className="wb-input resize-none"
-              />
-              <CoverTitleLayout label="主标题" value={titleLayout} onChange={setTitleLayout} automaticPosition="自动排版" />
-            </div>
-
-            <div>
-              <div className="mb-1.5 text-xs font-semibold text-slate-600">主标题旁分集标签</div>
-              <SegGroup options={EPISODE_TAGS} value={episodeTag} onChange={setEpisodeTag} size="xs" />
-              {episodeTag === '自定义' ? (
-                <input
-                  type="text"
-                  value={customEpisode}
-                  onChange={(e) => setCustomEpisode(e.target.value)}
-                  placeholder="输入自定义分集标签，如 (第1期)"
-                  className="wb-input mt-2"
-                />
-              ) : null}
-            </div>
-
-            <div>
-              <div className="mb-1 flex items-center justify-between gap-2">
-                <label htmlFor="cover-subtitle" className="text-xs font-semibold text-slate-600">副标题 / 卖点补充</label>
-                <CopyButton text={subtitle} label="副标题 / 卖点补充" onCopy={onCopy} />
-              </div>
-              <input id="cover-subtitle"
-                type="text"
-                value={subtitle}
-                onChange={(e) => setSubtitle(e.target.value)}
-                placeholder="例如：豆瓣 9.3 高分神作 · 深度拆解"
-                className="wb-input"
-              />
-              <CoverTitleLayout label="副标题" value={subtitleLayout} onChange={setSubtitleLayout} automaticPosition="跟随主标题" />
-            </div>
-
-            <div>
-              <div className="mb-1 flex items-center justify-between gap-2">
-                <label htmlFor="cover-scene" className="text-xs font-semibold text-slate-600">画面视觉描述（可选）</label>
-                <CopyButton text={visualPrompt} label="画面视觉描述（可选）" onCopy={onCopy} />
-              </div>
-              <textarea id="cover-scene"
-                rows={2}
-                value={visualPrompt}
-                onChange={(e) => setVisualPrompt(e.target.value)}
-                placeholder="AI 提取后会自动填充主体人物、场景光影与排版构图描述"
-                className="wb-input resize-none text-xs"
-              />
-            </div>
-
-            <div className="flex flex-wrap items-center gap-2.5 pt-1">
-              <button
-                type="button"
-                onClick={() => handleSuggest(true)}
-                disabled={suggesting || generating || previewing}
-                className="wb-btn-secondary"
-              >
-                {suggesting ? <Loader2 className="h-4 w-4 animate-spin" /> : <Sparkles className="h-4 w-4 text-[#6366F1]" />}
-                {taskButtonText(suggestTask?.status, 'AI 提取画面内容', '正在提取')}
-              </button>
-              <button
-                type="button"
-                onClick={() => handleSuggest(false)}
-                disabled={suggesting || generating || previewing}
-                className="wb-btn-secondary"
-              >
-                {suggesting ? <Loader2 className="h-4 w-4 animate-spin" /> : <Sparkles className="h-4 w-4 text-[#6366F1]" />}
-                {taskButtonText(suggestTask?.status, 'AI 提取副标题和画面内容', '正在提取')}
-              </button>
-              <button
-                type="button"
-                onClick={handleGenerate}
-                disabled={generating || suggesting || previewing}
-                className="wb-btn-primary"
-              >
-                {generating ? <Loader2 className="h-4 w-4 animate-spin" /> : <Wand2 className="h-4 w-4" />}
-                {taskButtonText(generateTask?.status, '生成封面图', '正在生成封面')}
-              </button>
-            </div>
-            {taskProgress.map((task) => <TaskProgressCard key={task.type || task.title} task={task} compact />)}
-            <button
-              type="button"
-              aria-expanded={Boolean(shownPrompt)}
-              onClick={handlePreview}
-              disabled={previewing || suggesting || generating}
-              className="wb-btn-secondary text-xs"
-            >
-              {previewing ? '正在加载…' : shownPrompt ? '收起生图提示词' : '查看生图提示词'}
-            </button>
-            {shownPrompt ? (
-              <section aria-label="生图提示词" className="max-h-52 space-y-2 overflow-auto rounded-lg bg-slate-50 p-3 text-xs text-slate-700">
-                <CopyButton text={shownPrompt.prompt} label="封面生图提示词" onCopy={onCopy} />
-                <p className="whitespace-pre-wrap break-words">{shownPrompt.prompt}</p>
-                {shownPrompt.negative_prompt ? (
-                  <p className="whitespace-pre-wrap break-words">排除项　{shownPrompt.negative_prompt}</p>
-                ) : null}
-              </section>
-            ) : null}
-          </div>
-
-          {/* Right Preview */}
-          <div className="flex flex-col space-y-3 md:col-span-5">
-            <div className="flex items-center justify-between text-xs font-semibold text-slate-600">
-              <span>{historicalPreview ? '历史封面预览' : '封面成品预览'}</span>
-              <div className="flex items-center gap-2">
-                <span className="font-normal text-slate-500">{previewSpecs}</span>
-                {previewPath ? (
-                  <CoverDownloadButton
-                    source={previewPath}
-                    filename={(previewConfig.main_title || project?.name || '项目') + '-封面'}
-                    notify={notify}
-                  />
-                ) : null}
-                {historicalPreview ? (
-                  <button type="button" onClick={() => setPreviewCoverId(null)} className="wb-btn-secondary py-1 text-xs">
-                    查看当前封面
-                  </button>
-                ) : null}
-              </div>
-            </div>
-
-            <div className="rounded-xl border border-indigo-100 bg-[#F8FAFF] px-3 py-2 text-[11px] leading-relaxed text-slate-600">
-              <span className="font-semibold text-[#4338CA]">成品用途说明：</span>
-              此处管理项目封面成品与历史版本；是否将已选封面插入剪映草稿首帧，请在「5 剪辑 → 导出」单独开关（当前：
-              <span className={project?.cover_first_frame ? 'font-semibold text-teal-700' : 'text-slate-500'}>
-                {project?.cover_first_frame ? '已启用草稿首帧' : '仅作独立封面'}
-              </span>
-              ）。
-            </div>
-
-            <div className="flex flex-1 items-center justify-center rounded-xl border border-dashed border-[#CBD5E1] bg-[#F5F7FB] p-3 min-h-[280px]">
-              {previewPath ? (
-                <img
-                  src={withCacheBust(mediaUrl(previewPath), project?.updated)}
-                  alt="封面预览"
-                  className="max-h-[380px] w-auto rounded-lg object-contain shadow-md"
-                />
-              ) : (
-                <div className="text-center text-slate-400">
-                  <ImageIcon className="mx-auto mb-2 h-10 w-10 opacity-40" />
-                  <p className="text-xs">点击左侧按钮提取方案并生成封面</p>
+              <div className="rounded-xl border border-[#DCE2EE] bg-white p-3">
+                <div className="mb-2 flex items-center justify-between gap-2">
+                  <span className="text-xs font-semibold text-slate-700">封面画风</span>
+                  <span className="truncate rounded-md bg-[#EEF2FF] px-2 py-0.5 text-[11px] font-semibold text-[#4338CA]">
+                    {styleOptions.length ? activeStyle.name : '自动搭配'}
+                  </span>
                 </div>
-              )}
-            </div>
-
-            {coverHistory.length > 0 ? (
-              <div className="rounded-xl border border-[#E5E9F2] bg-[#F8FAFC] p-3 space-y-2">
-                <button
-                  type="button"
-                  onClick={() => setHistoryExpanded((v) => !v)}
-                  className="flex w-full items-center justify-between text-xs font-bold text-slate-700"
-                >
-                  <span className="inline-flex items-center gap-1.5">
-                    <History className="h-3.5 w-3.5 text-[#6366F1]" />
-                    历史封面版本 ({coverHistory.length})
-                  </span>
-                  <span className="text-[11px] font-medium text-[#4338CA]">
-                    {historyExpanded ? '收起' : '展开查看'}
-                  </span>
-                </button>
-                {historyExpanded ? (
-                  <div className="max-h-48 space-y-2 overflow-y-auto pt-1">
-                    {coverHistory.map((item, idx) => {
-                      const itemUrl = coverVersionPath(item);
-                      const isCurrent = isCurrentCover(item);
-                      const isPreviewed = selectedPreview ? item === selectedPreview : isCurrent;
-                      const cfg = item.config || {};
-                      const name = cfg.main_title || '封面版本 #' + (coverHistory.length - idx);
+                <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-12 items-stretch">
+                  <div className="grid max-h-56 grid-cols-3 gap-2 content-start overflow-y-auto pr-1 sm:col-span-9 sm:grid-cols-4 md:grid-cols-6">
+                    {styleOptions.map((style) => {
+                      const active = activeStyle.key === style.key;
                       return (
-                        <div
-                          key={item.id || idx}
-                          className={'flex items-center gap-1 rounded-lg border p-1.5 text-xs ' +
-                            (isPreviewed ? 'border-indigo-500 bg-indigo-50' : 'border-[#E5E9F2] bg-white')}
+                        <button
+                          key={style.key}
+                          type="button"
+                          disabled={!styleSelection}
+                          onClick={() => setLayoutStyle(style.key)}
+                          aria-pressed={active}
+                          className={`overflow-hidden rounded-lg border p-1 text-left transition ${
+                            active
+                              ? 'bg-[#EEF2FF] border-[#6366F1] text-[#4338CA] shadow-xs'
+                              : 'bg-white border-[#DCE2EE] text-slate-700 hover:bg-slate-50'
+                          }`}
                         >
-                          <button type="button" onClick={() => setPreviewCoverId(item.id)} disabled={!itemUrl}
-                            aria-label={'预览封面：' + name} aria-pressed={isPreviewed}
-                            className="flex min-w-0 flex-1 items-center gap-2 rounded text-left hover:bg-indigo-100/80">
-                            <span className="flex h-12 w-10 shrink-0 items-center justify-center overflow-hidden rounded border border-[#E5E9F2] bg-slate-100">
-                              {itemUrl ? <img src={mediaUrl(itemUrl)} alt="" className="h-full w-full object-cover" />
-                                : <ImageIcon className="h-4 w-4 text-slate-400" />}
-                            </span>
-                            <span className="min-w-0">
-                              <span className="block truncate font-semibold text-slate-800">{name}</span>
-                              <span className="block truncate text-[11px] text-slate-500">
-                                {[cfg.layout_style, cfg.ratio, item.created ? String(item.created).replace('T', ' ').slice(0, 16) : '']
-                                  .filter(Boolean).join(' · ') || '兼容旧版封面'}
-                              </span>
-                            </span>
-                          </button>
-                          {isCurrent ? (
-                            <span className="shrink-0 rounded bg-indigo-100 px-1.5 py-0.5 text-[10px] font-semibold text-indigo-700">
-                              当前使用
-                            </span>
-                          ) : (
-                            <button
-                              type="button"
-                              onClick={() => handleRestore(item)}
-                              aria-label={'设为当前封面：' + name}
-                              disabled={generating || suggesting || !itemUrl}
-                              className="wb-btn-secondary shrink-0 py-1 px-2 text-[11px]"
-                            >
-                              设为当前封面
-                            </button>
-                          )}
-                        </div>
+                          <img src={styleDemo(style)} alt="" loading="lazy" decoding="async"
+                            className="aspect-[3/4] w-full rounded bg-slate-100 object-cover" />
+                          <div className="mt-1 truncate px-0.5 text-[11px] font-semibold" title={style.name}>{style.name}</div>
+                        </button>
                       );
                     })}
                   </div>
+                  <div aria-label="所选画风预览" className="flex items-center justify-center rounded-lg border border-[#E5E9F2] bg-[#FAFBFD] p-2.5 sm:col-span-3">
+                    {styleOptions.length ? <img
+                      key={activeStyle.key}
+                      src={styleDemo(activeStyle)}
+                      onError={(e) => {
+                        const svgUrl = `/demos/cover-styles/${activeStyle.key}.svg`;
+                        if (!e.currentTarget.src.endsWith('.svg')) {
+                          e.currentTarget.src = svgUrl;
+                        }
+                      }}
+                      alt={`${activeStyle.name}排版示例`}
+                      className="h-52 w-full rounded border border-slate-200 bg-white object-contain"
+                    /> : <span className="text-xs text-slate-500">暂无画风预览</span>}
+                  </div>
+                </div>
+              </div>
+
+          </div>
+
+          {/* 2. Bottom 2-Card Row: Left (Title+Tag+Layout) + Right (AI Scene Top + Cover Preview Bottom) */}
+          <div className="grid grid-cols-1 gap-3.5 lg:grid-cols-12 items-stretch">
+            {/* Card 1 (Left, 5/12): Compact Main/Sub Titles + Episode Tag + Layout */}
+            <div className="flex flex-col space-y-2.5 rounded-xl border border-[#E5E9F2] bg-[#FAFBFD] p-3.5 lg:col-span-5">
+              <label className="flex flex-wrap items-center gap-2 text-xs text-slate-700">
+                封面文字
+                <select className="wb-select w-auto text-xs" value={textMode} disabled={!styleSelection || uploadingBackground || generating}
+                  onChange={(event) => setTextMode(event.target.value)}>
+                  <option value="ai">随封面风格 · AI 排字</option>
+                  <option value="typeset">底图加程序排字</option>
+                  <option value="fixed">固定底图排字</option>
+                  <option value="none">不加标题</option>
+                </select>
+              </label>
+              {!noText && <>
+              <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                <div>
+                  <label htmlFor="cover-title" className="mb-1 block text-xs font-semibold text-slate-600">主标题（支持换行）</label>
+                  <div className="relative">
+                    <textarea
+                      id="cover-title"
+                      rows={2}
+                      value={mainTitle}
+                      onChange={(e) => setMainTitle(e.target.value)}
+                      placeholder={'例如：\n读完这本奇书\n我彻底戒掉了内耗'}
+                      className="wb-input min-h-[54px] resize-none pr-14 text-xs"
+                    />
+                    <CopyButton
+                      text={mainTitle}
+                      label="主标题"
+                      onCopy={onCopy}
+                      className="absolute right-1.5 top-1.5 !px-1.5 !py-0.5 text-[10px]"
+                    />
+                  </div>
+                </div>
+
+                <div>
+                  <label htmlFor="cover-subtitle" className="mb-1 block text-xs font-semibold text-slate-600">副标题 / 卖点补充</label>
+                  <div className="relative">
+                    <textarea
+                      id="cover-subtitle"
+                      rows={2}
+                      value={subtitle}
+                      onChange={(e) => setSubtitle(e.target.value)}
+                      placeholder="例如：豆瓣 9.3 高分神作"
+                      className="wb-input min-h-[54px] resize-none pr-14 text-xs"
+                    />
+                    <CopyButton
+                      text={subtitle}
+                      label="副标题 / 卖点补充"
+                      onCopy={onCopy}
+                      className="absolute right-1.5 top-1.5 !px-1.5 !py-0.5 text-[10px]"
+                    />
+                  </div>
+                </div>
+              </div>
+
+              <div>
+                <div className="mb-1 text-xs font-semibold text-slate-600">主标题旁分集标签</div>
+                <SegGroup options={EPISODE_TAGS} value={episodeTag} onChange={setEpisodeTag} size="xs" />
+                {episodeTag === '自定义' ? (
+                  <input
+                    type="text"
+                    value={customEpisode}
+                    onChange={(e) => setCustomEpisode(e.target.value)}
+                    placeholder="输入自定义分集标签，如 (第1期)"
+                    className="wb-input mt-1.5 text-xs"
+                  />
                 ) : null}
               </div>
-            ) : null}
+
+              <div className="border-t border-[#E5E9F2] pt-2.5">
+                <div className="text-xs font-semibold text-slate-700">主副标题文字排版（副标题紧跟主标题下方，默认留安全边距）</div>
+                <CoverTitleLayout
+                  label="主副标题"
+                  value={titleLayout}
+                  onChange={setTitleLayout}
+                  automaticPosition="自动排版"
+                />
+                {textMode === 'fixed' && (
+                  <section aria-label="固定底图" className="mt-2 space-y-2 rounded-lg border border-slate-200 bg-white p-2.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <label htmlFor="cover-background-choice" className="text-xs font-semibold text-slate-800">选择底图</label>
+                      <label className={`wb-btn-secondary px-2 py-1 text-xs focus-within:outline focus-within:outline-2 ${uploadingBackground || generating ? 'opacity-60' : 'cursor-pointer'}`}>
+                        {uploadingBackground ? '正在上传…' : '上传底图'}
+                        <input className="sr-only" type="file" aria-label="上传封面底图" accept="image/jpeg,image/png,image/webp"
+                          disabled={uploadingBackground || generating} onChange={uploadBackground} />
+                      </label>
+                    </div>
+                    <select id="cover-background-choice" value={backgroundId} className="wb-select w-full text-xs"
+                      disabled={uploadingBackground || generating} onChange={(event) => setBackgroundId(event.target.value)}>
+                      <option value="">{activeStyle.fixed_background ? `使用「${activeStyle.name}」自带底图` : '请选择已上传的底图'}</option>
+                      {backgroundId && !selectedBackground && <option value={backgroundId} disabled>{missingBackground ? '原底图已移出图库' : '之前选择的底图'}</option>}
+                      {backgrounds?.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}
+                    </select>
+                    {!canUseFixedBackground && (
+                      <p className="text-xs text-slate-600">上传一张图或选择图库里的图片后即可生成。</p>
+                    )}
+                  </section>
+                )}
+                <div aria-label="封面文字预览" className="mt-2 min-h-20 overflow-auto rounded-lg bg-slate-900 p-3 text-white">
+                  <div className={`flex gap-1 p-1 ${verticalTitle ? 'flex-row-reverse justify-end' : 'flex-col'} ${
+                    /-left$/.test(titleLayout.position) ? 'text-left' : /-right$/.test(titleLayout.position) ? 'text-right' : 'text-center'
+                  }`} style={titleLayout.position === 'custom' ? { marginLeft: `${titleLayout.left}%`, marginTop: `${titleLayout.top / 3}%` } : undefined}>
+                    {mainLines.map((line, index) => <span key={index} className="text-sm font-semibold"
+                      style={verticalTitle ? { writingMode: 'vertical-rl' } : undefined}>{line}</span>)}
+                    {subLines.map((line, index) => <span key={`sub-${index}`} className="text-[11px] text-slate-200"
+                      style={verticalTitle ? { writingMode: 'vertical-rl' } : undefined}>{line}</span>)}
+                  </div>
+                </div>
+                {titleOverLimit && <p role="alert" className="mt-1 text-xs text-rose-700">
+                  横排最多 {(activeStyle.title_max_lines || 2)} 行，请合并部分换行。
+                </p>}
+              </div>
+              </>}
+            </div>
+
+            {/* Card 2 (Right, 7/12): Merged AI Scene (Top) + Cover Preview (Bottom) */}
+            <div className="flex flex-col space-y-3 rounded-xl border border-[#E5E9F2] bg-[#FAFBFD] p-3.5 lg:col-span-7">
+              {textMode === 'fixed' ? (
+                <section aria-label="固定底图预览" className="flex flex-col gap-2">
+                  <h3 className="text-xs font-semibold text-slate-700">底图预览</h3>
+                  {fixedBackgroundPreview ? (
+                    <img src={fixedBackgroundPreview} alt="当前封面底图" className="max-h-44 w-full rounded-lg bg-slate-100 object-contain" />
+                  ) : (
+                    <p className="rounded-lg border border-dashed border-slate-300 px-3 py-4 text-center text-xs text-slate-600">尚未选择底图</p>
+                  )}
+                </section>
+              ) : (
+                <div className="space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <label htmlFor="cover-scene" className="text-xs font-semibold text-slate-700">AI 提取画面内容</label>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => handleSuggest(true)}
+                        disabled={suggesting || generating || previewing}
+                        className="wb-btn-secondary py-1 px-2 text-xs"
+                      >
+                        {suggesting ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Sparkles className="h-3.5 w-3.5 text-[#6366F1]" />}
+                        {taskButtonText(suggestTask?.status, '提取内容', '正在提取')}
+                      </button>
+                      {!noText && <button
+                        type="button"
+                        onClick={() => handleSuggest(false)}
+                        disabled={suggesting || generating || previewing}
+                        className="wb-btn-secondary py-1 px-2 text-xs"
+                      >
+                        {suggesting ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Sparkles className="h-3.5 w-3.5 text-[#6366F1]" />}
+                        {taskButtonText(suggestTask?.status, '提取副标和画面', '正在提取')}
+                      </button>}
+                    </div>
+                  </div>
+
+                  <div className="relative">
+                    <textarea
+                      id="cover-scene"
+                      rows={4}
+                      value={visualPrompt}
+                      onChange={(e) => setVisualPrompt(e.target.value)}
+                      placeholder="AI 提取后会自动填充主体人物、场景光影与排版构图描述"
+                      className="wb-input w-full resize-none pr-14 text-xs leading-relaxed"
+                    />
+                    <CopyButton
+                      text={visualPrompt}
+                      label="画面视觉描述（可选）"
+                      onCopy={onCopy}
+                      className="absolute right-2 top-2 !px-1.5 !py-0.5 text-[10px]"
+                    />
+                  </div>
+                </div>
+              )}
+
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={handleGenerate}
+                  disabled={!styleSelection || titleOverLimit || generating || suggesting || previewing
+                    || uploadingBackground || (textMode === 'fixed' && !canUseFixedBackground)}
+                  className="wb-btn-primary flex-1 justify-center"
+                >
+                  {generating ? <Loader2 className="h-4 w-4 animate-spin" /> : <Wand2 className="h-4 w-4" />}
+                  {taskButtonText(generateTask?.status, '生成封面图', '正在生成封面')}
+                </button>
+                <button
+                  type="button"
+                  aria-expanded={Boolean(shownPrompt)}
+                  onClick={handlePreview}
+                  disabled={!styleSelection || titleOverLimit || previewing || suggesting || generating
+                    || uploadingBackground || (textMode === 'fixed' && !canUseFixedBackground)}
+                  className="wb-btn-secondary text-xs"
+                >
+                  {previewing ? '加载中…' : shownPrompt ? '收起说明' : textMode === 'fixed' ? '合成说明' : '生图提示词'}
+                </button>
+              </div>
+
+              {visibleTasks.map((task) => <TaskProgressCard key={task.type || task.title} task={task} compact />)}
+
+              {shownPrompt ? (
+                <section aria-label={textMode === 'fixed' ? '合成说明' : '生图提示词'} className="max-h-32 space-y-2 overflow-auto rounded-lg border border-slate-200 bg-white p-3 text-xs text-slate-700">
+                  <CopyButton text={shownPrompt.prompt} label={textMode === 'fixed' ? '封面合成说明' : '封面生图提示词'} onCopy={onCopy} />
+                  <p className="whitespace-pre-wrap break-words">{shownPrompt.prompt}</p>
+                  {shownPrompt.negative_prompt ? (
+                    <p className="whitespace-pre-wrap break-words">排除项　{shownPrompt.negative_prompt}</p>
+                  ) : null}
+                </section>
+              ) : null}
+
+              {/* Cover Preview Section (inside the same card, below AI Scene) */}
+              <div className="flex flex-1 flex-col space-y-2.5 border-t border-[#E5E9F2] pt-3">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-semibold text-slate-600">
+                  <span>{historicalPreview ? '历史封面预览' : '封面成品预览'}</span>
+                  <div className="flex items-center gap-2">
+                    {previewPath3x4 ? (
+                      <div className="inline-flex rounded-lg border border-slate-200 bg-white p-0.5 text-[11px]">
+                        {['9:16', '3:4'].map((r) => (
+                          <button
+                            key={r}
+                            type="button"
+                            onClick={() => setPreviewRatio(r)}
+                            className={`rounded-md px-2 py-0.5 font-medium transition ${
+                              previewRatio === r ? 'bg-indigo-600 text-white' : 'text-slate-600 hover:bg-slate-50'
+                            }`}
+                          >
+                            {r}
+                          </button>
+                        ))}
+                      </div>
+                    ) : null}
+                    <span className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${
+                      project?.cover_first_frame ? 'bg-teal-50 text-teal-700' : 'bg-slate-200/70 text-slate-600'
+                    }`}>
+                      {project?.cover_first_frame ? '首帧已启用' : '仅独立封面'}
+                    </span>
+                  </div>
+                </div>
+
+                <div className="flex flex-1 items-center justify-center rounded-xl border border-dashed border-[#CBD5E1] bg-white p-2.5 min-h-[220px]">
+                  {shownPreviewPath ? (
+                    <img
+                      src={withCacheBust(mediaUrl(shownPreviewPath), project?.updated)}
+                      alt="封面预览"
+                      className="max-h-[300px] w-full rounded-lg object-contain shadow-sm"
+                    />
+                  ) : (
+                    <div className="text-center text-slate-400 py-6">
+                      <ImageIcon className="mx-auto mb-2 h-8 w-8 opacity-40" />
+                      <p className="text-[11px]">提取画面后点击生成封面</p>
+                    </div>
+                  )}
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500">
+                  <span>{previewSpecs}</span>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {previewPath ? (
+                      <CoverDownloadButton
+                        source={previewPath}
+                        label="保存 9:16"
+                        filename={(previewConfig.main_title || project?.name || '项目') + '-封面-9x16'}
+                        notify={notify}
+                      />
+                    ) : null}
+                    {previewPath3x4 ? (
+                      <CoverDownloadButton
+                        source={previewPath3x4}
+                        label="保存 3:4"
+                        filename={(previewConfig.main_title || project?.name || '项目') + '-封面-3x4'}
+                        notify={notify}
+                      />
+                    ) : null}
+                    {historicalPreview ? (
+                      <button type="button" onClick={() => setPreviewCoverId(null)} className="wb-btn-secondary py-1 px-2 text-[11px]">
+                        当前封面
+                      </button>
+                    ) : null}
+                  </div>
+                </div>
+
+              {coverHistory.length > 0 ? (
+                <div className="border-t border-[#E5E9F2] pt-2.5 space-y-2">
+                  <button
+                    type="button"
+                    onClick={() => setHistoryExpanded((v) => !v)}
+                    className="flex w-full items-center justify-between text-xs font-bold text-slate-700"
+                  >
+                    <span className="inline-flex items-center gap-1.5">
+                      <History className="h-3.5 w-3.5 text-[#6366F1]" />
+                      历史版本 ({coverHistory.length})
+                    </span>
+                    <span className="text-[11px] font-medium text-[#4338CA]">
+                      {historyExpanded ? '收起' : '展开'}
+                    </span>
+                  </button>
+                  {historyExpanded ? (
+                    <div className="max-h-48 space-y-2 overflow-y-auto pt-1">
+                      {coverHistory.map((item, idx) => {
+                        const itemUrl = coverVersionPath(item);
+                        const isCurrent = isCurrentCover(item);
+                        const isPreviewed = selectedPreview ? item === selectedPreview : isCurrent;
+                        const cfg = item.config || {};
+                        const name = cfg.main_title || '封面版本 #' + (coverHistory.length - idx);
+                        return (
+                          <div
+                            key={item.id || idx}
+                            className={'flex items-center gap-1 rounded-lg border p-1.5 text-xs ' +
+                              (isPreviewed ? 'border-indigo-500 bg-indigo-50' : 'border-[#E5E9F2] bg-white')}
+                          >
+                            <button type="button" onClick={() => setPreviewCoverId(item.id)} disabled={!itemUrl}
+                              aria-label={'预览封面：' + name} aria-pressed={isPreviewed}
+                              className="flex min-w-0 flex-1 items-center gap-2 rounded text-left hover:bg-indigo-100/80">
+                              <span className="flex h-10 w-8 shrink-0 items-center justify-center overflow-hidden rounded border border-[#E5E9F2] bg-slate-100">
+                                {itemUrl ? <img src={mediaUrl(itemUrl)} alt="" className="h-full w-full object-cover" />
+                                  : <ImageIcon className="h-3.5 w-3.5 text-slate-400" />}
+                              </span>
+                              <span className="min-w-0">
+                                <span className="block truncate font-semibold text-slate-800">{name}</span>
+                                <span className="block truncate text-[10px] text-slate-500">
+                                  {[cfg.layout_style, cfg.ratio].filter(Boolean).join(' · ') || '兼容旧版'}
+                                </span>
+                              </span>
+                            </button>
+                            {isCurrent ? (
+                              <span className="shrink-0 rounded bg-indigo-100 px-1.5 py-0.5 text-[10px] font-semibold text-indigo-700">
+                                当前
+                              </span>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => handleRestore(item)}
+                                aria-label={'设为当前封面：' + name}
+                                disabled={generating || suggesting || !itemUrl}
+                                className="wb-btn-secondary shrink-0 py-0.5 px-1.5 text-[10px]"
+                              >
+                                启用
+                              </button>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  ) : null}
+                </div>
+              ) : null}
+              </div>
+            </div>
           </div>
         </div>
       </div>
@@ -864,7 +1115,8 @@ export function HistoryGalleryModal({ open, onClose, images = [], currentImage, 
 /**
  * Modal to confirm shot-by-shot audio slicing & subtitle alignment before writing to all shots.
  */
-export function AlignConfirmModal({ open, onClose, alignments = [], onConfirm, applying = false, sourceUrl, progressTask }) {
+export function AlignConfirmModal({ open, onClose, alignments = [], onConfirm, applying = false, sourceUrl, progressTask,
+  playbackRate = 1, shotRates = [] }) {
   const [rows, setRows] = useState([]);
   const [playingIdx, setPlayingIdx] = useState(null);
   const player = useRef(null);
@@ -891,6 +1143,7 @@ export function AlignConfirmModal({ open, onClose, alignments = [], onConfirm, a
       return;
     }
     playUntil.current = end;
+    player.current.playbackRate = playbackRate * (shotRates[idx] ?? 1);
     player.current.currentTime = start;
     setPlayingIdx(idx);
     player.current.play().catch(() => setPlayingIdx(null));
@@ -1115,7 +1368,7 @@ export function AlignConfirmModal({ open, onClose, alignments = [], onConfirm, a
             ) : unconfirmedCount > 0 ? (
               <span className="font-semibold text-amber-700">还有 {unconfirmedCount} 镜待复核确认后方可写入</span>
             ) : (
-              <span className="text-slate-500">所有分镜区间校验通过，可写入项目</span>
+              <span className="text-slate-500">分镜校验通过</span>
             )}
           </div>
           <div className="flex items-center gap-2.5">
@@ -1129,7 +1382,7 @@ export function AlignConfirmModal({ open, onClose, alignments = [], onConfirm, a
               className="wb-btn-primary"
             >
               {applying ? <Loader2 className="h-4 w-4 animate-spin" /> : <Check className="h-4 w-4" />}
-              {applying ? taskButtonText(progressTask?.status, '正在写入…', '处理中…') : '一键写入所有分镜音频与字幕'}
+              {applying ? taskButtonText(progressTask?.status, '正在写入…', '处理中…') : '一键写入分镜'}
             </button>
           </div>
         </div>

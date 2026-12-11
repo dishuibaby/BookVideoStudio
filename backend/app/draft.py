@@ -14,6 +14,7 @@ from .dynamics import normalize_dynamics,resolve_dynamics,apply_dynamics
 from .windows_paths import normalize_windows_path
 from .bgm_library import resolve_project_bgm
 from .draft_state import draft_content_hash
+from .timeline import timed_shots,timeline_position
 
 def frame_boundary(us,fps):return round(round(us*fps/1_000_000)*1_000_000/fps)
 
@@ -68,7 +69,8 @@ def _two_line_disclaimer(value):
     return text[:split].strip()+"\n"+text[split:].strip()
 
 
-def add_project_titles(script,d,project,duration_us,*,disclaimer_opacity=DEFAULT_DISCLAIMER_OPACITY):
+def add_project_titles(script,d,project,duration_us,*,disclaimer_opacity=DEFAULT_DISCLAIMER_OPACITY,
+                       opening_duration_us=2_000_000):
     """Add the v1 three-layer title contract, or the exact legacy fallback."""
 
     tracks=[]
@@ -88,7 +90,7 @@ def add_project_titles(script,d,project,duration_us,*,disclaimer_opacity=DEFAULT
              d.TextBorder(width=20,color=_rgb(HOOK_TITLE_BORDER_COLOR)),
              HOOK_TITLE_TRANSFORM_Y),
             ("开场人物名称",bool(getattr(project,"person_name_enabled",False)),
-             str(getattr(project,"person_name","") or "").strip(),min(duration_us,2_000_000),
+             str(getattr(project,"person_name","") or "").strip(),min(duration_us,opening_duration_us),
              d.TextStyle(size=25,bold=True,underline=False,color=_rgb("#FFDE00"),align=1,
                          auto_wrapping=False,max_line_width=.9),
              d.TextBorder(width=20),.0473958333),
@@ -108,7 +110,7 @@ def add_project_titles(script,d,project,duration_us,*,disclaimer_opacity=DEFAULT
     cover=str(getattr(project,"cover_title","") or "").strip()
     if cover:
         add_script_track(script,d,d.TrackType.text,"封面标题")
-        title_duration=min(duration_us,2_000_000)
+        title_duration=min(duration_us,opening_duration_us)
         script.add_segment(d.TextSegment(cover,d.trange(0,title_duration),
             style=d.TextStyle(size=12,bold=True,align=1,auto_wrapping=True),border=d.TextBorder(width=20),
             clip_settings=d.ClipSettings(transform_y=.6)),"封面标题")
@@ -214,7 +216,8 @@ def build_draft(project,root,progress=lambda _:None,*,disclaimer_opacity=DEFAULT
     # video-frame boundaries, but the final still must end at the decoded audio
     # total instead of a rounded frame.  Otherwise rounding up makes the draft
     # look longer than its BGM, while rounding down leaves a black tail.
-    timeline_end=sum(shot.duration_us for shot in project.shots)
+    shots_with_rates=timed_shots(project)
+    timeline_end=sum(round(shot.duration_us/rate) for shot,rate in shots_with_rates)
     first_frame_end=round(1_000_000/project.fps)
     narration_volume=float(getattr(project,"narration_volume",10.0))
     bgm_volume=float(getattr(project,"bgm_volume",3.0))
@@ -242,7 +245,7 @@ def build_draft(project,root,progress=lambda _:None,*,disclaimer_opacity=DEFAULT
         add_script_track(script,d,d.TrackType.video,"画面")
         add_script_track(script,d,d.TrackType.audio,"配音")
         add_script_track(script,d,d.TrackType.text,"字幕")
-        for n,shot in enumerate(project.shots):
+        for n,(shot,rate) in enumerate(shots_with_rates):
             progress(f"打包第 {n+1}/{len(project.shots)} 镜")
             quality=image_upscale_report(shot.image,project.width,project.height,
                 crop=shot.crop,fit=shot.fit,scale=shot.scale)
@@ -257,9 +260,12 @@ def build_draft(project,root,progress=lambda _:None,*,disclaimer_opacity=DEFAULT
                 audio_path=assets/f"{n+1:04d}_{shot.id[:8]}{Path(shot.audio).suffix}"
                 shutil.copy2(shot.audio,audio_path)
             start=frame_boundary(cursor,project.fps)
+            shot_duration=round(shot.duration_us/rate)
             end=(timeline_end if n==len(project.shots)-1
-                 else frame_boundary(cursor+shot.duration_us,project.fps))
+                 else frame_boundary(cursor+shot_duration,project.fps))
             duration=end-start
+            if duration<=0:
+                raise ValueError(f"第 {n+1} 镜变速后不足一帧，请降低速度")
             # Jianying's native still image at scale=1 fits inside the canvas.
             fit=min(project.width/image_width,project.height/image_height)
             cover=max(project.width/image_width,project.height/image_height)
@@ -277,17 +283,18 @@ def build_draft(project,root,progress=lambda _:None,*,disclaimer_opacity=DEFAULT
                                   (d.KeyframeProperty.position_x,x0,x1),(d.KeyframeProperty.position_y,y0,y1)]:
                     v.add_keyframe(prop,0,a);v.add_keyframe(prop,max(1,duration-1_000_000//project.fps),b)
             script.add_segment(v,"画面")
-            # Real audio length is preserved, with image cuts quantized at absolute boundaries.
-            a=d.AudioSegment(exact_audio_material(audio_path),d.trange(cursor,shot.duration_us),
+            audio=exact_audio_material(audio_path)
+            a=d.AudioSegment(audio,d.trange(cursor,shot_duration),
+                source_timerange=d.trange(0,min(shot.duration_us,audio.duration)) if rate!=1 else None,
                 volume=narration_volume)
             script.add_segment(a,"配音")
             color=project.subtitle_color.lstrip("#")
             rgb=tuple(int(color[i:i+2],16)/255 for i in (0,2,4))
             for sub in layout_subtitles(project,shot.subtitles):
-                a=frame_boundary(cursor+sub["start_us"],project.fps)
+                a=frame_boundary(cursor+round(sub["start_us"]/rate),project.fps)
                 # A final subtitle ending with the narration must not round
                 # past the one authoritative timeline endpoint.
-                b=min(timeline_end,frame_boundary(cursor+sub["end_us"],project.fps))
+                b=min(timeline_end,frame_boundary(cursor+round(sub["end_us"]/rate),project.fps))
                 if b<=a:raise ValueError(f"第 {n+1} 镜短句字幕不足一帧，请在校对字幕中合并或调整时间")
                 a=max(a,first_frame_end)
                 if b<=a:continue
@@ -307,19 +314,24 @@ def build_draft(project,root,progress=lambda _:None,*,disclaimer_opacity=DEFAULT
                 for attr, enum_cls in (("subtitle_intro", d.TextIntro), ("subtitle_outro", d.TextOutro), ("subtitle_loop", d.TextLoopAnim)):
                     anim_name = str(getattr(project, attr, "") or "").strip()
                     if anim_name and hasattr(enum_cls, anim_name):
-                        seg.add_animation(getattr(enum_cls, anim_name))
+                        animation = getattr(enum_cls, anim_name)
+                        seg.add_animation(animation, duration=round(animation.value.duration/rate) if rate!=1 else None)
                 script.add_segment(seg,"字幕")
-            cursor+=shot.duration_us
-        title_summary=add_project_titles(script,d,project,timeline_end,disclaimer_opacity=disclaimer_opacity)
+            cursor+=shot_duration
+        title_summary=add_project_titles(script,d,project,timeline_end,disclaimer_opacity=disclaimer_opacity,
+            opening_duration_us=timeline_position(shots_with_rates,2_000_000))
         if bgm_source:
             bgm_path=assets/"bgm.wav"
-            render_looped_bgm(bgm_source,bgm_path,timeline_end,gain_db=common_gain,fade_out_us=bgm_fade_us)
+            music_duration=round(timeline_end*project.timeline_speed)
+            render_looped_bgm(bgm_source,bgm_path,music_duration,gain_db=common_gain,fade_out_us=bgm_fade_us)
             bgm_material=exact_audio_material(bgm_path)
             add_script_track(script,d,d.TrackType.audio,"背景音乐")
             # The reference draft uses one full-timeline BGM segment.  Tail
             # fade is already baked into this draft-only WAV, so Jianying must
             # not add a second fade or split the music at loop boundaries.
-            script.add_segment(d.AudioSegment(bgm_material,d.trange(0,timeline_end),volume=bgm_volume),"背景音乐")
+            script.add_segment(d.AudioSegment(bgm_material,d.trange(0,timeline_end),
+                source_timerange=d.trange(0,min(music_duration,bgm_material.duration)) if project.timeline_speed!=1 else None,
+                volume=bgm_volume),"背景音乐")
         script.save()
         for filename in ("draft_content.json","draft_meta_info.json"):
             data=json.loads((stage/"draft"/filename).read_text(encoding="utf-8"))

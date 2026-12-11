@@ -68,6 +68,14 @@ def _fts_query(raw: str) -> str:
     return " ".join(f'"{tok}"*' for tok in tokens)
 
 
+def _read_progress(raw: str) -> dict[str, Any]:
+    try:
+        progress = json.loads(raw)
+    except (TypeError, ValueError):
+        return copy_library.default_progress()
+    return progress if isinstance(progress, dict) and progress else copy_library.default_progress()
+
+
 class CopyLibraryStore:
     """Indexed SQLite store for copy documents, versions, and progress."""
 
@@ -277,19 +285,57 @@ class CopyLibraryStore:
             self._upsert_version_conn(conn, doc_id, entry)
             conn.commit()
 
+    def archived_versions(self, doc_id: str) -> list[dict[str, Any]]:
+        with closing(self._connect()) as conn:
+            rows = conn.execute(
+                "SELECT data_json FROM copy_versions WHERE document_id = ? ORDER BY number",
+                (doc_id,),
+            )
+            return [json.loads(row["data_json"]) for row in rows]
+
+    def linked_project_progress(self, project_ids: list[str]) -> dict[str, list[dict[str, Any]]]:
+        if not project_ids:
+            return {}
+        with closing(self._connect()) as conn:
+            rows = conn.execute("""
+                SELECT project.value AS project_id, d.id, d.title,
+                       COALESCE(live.value, d.progress_json) AS progress_json,
+                       json_extract(relation.value, '$.active.document_id') = d.id AS adopted
+                FROM json_each(?) AS project
+                JOIN settings AS relation ON relation.key = ? || project.value
+                JOIN json_each(relation.value, '$.documents') AS link
+                JOIN copy_documents AS d ON d.id = link.value
+                LEFT JOIN settings AS live ON live.key = ? || d.id
+                ORDER BY adopted DESC, link.key
+            """, (json.dumps(project_ids), copy_library.LINKS + ":", copy_library.PROGRESS + ":")).fetchall()
+        by_project: dict[str, list[dict[str, Any]]] = {}
+        for row in rows:
+            by_project.setdefault(row["project_id"], []).append({
+                "id": row["id"], "title": row["title"], "adopted": bool(row["adopted"]),
+                "progress": _read_progress(row["progress_json"]),
+            })
+        return by_project
+
     def list_documents(self, query: str = "", limit: int = 500) -> list[dict[str, Any]]:
         q = str(query or "").strip()
         with closing(self._connect()) as conn:
+            visible_versions = """
+                SELECT v.* FROM copy_versions AS v
+                LEFT JOIN settings AS hidden ON hidden.key = 'studio_copy_hidden_versions:' || v.document_id
+                WHERE NOT EXISTS (SELECT 1 FROM json_each(hidden.value) AS entry WHERE entry.value = v.id)
+            """
             if len(q) >= 2:
                 fts_expr = _fts_query(q)
                 rows = conn.execute(
-                    """
+                    f"""
+                    WITH visible_versions AS ({visible_versions})
                     SELECT d.id, d.title, d.book_name, d.origin_project_id, d.origin_project_title,
-                           d.updated, d.progress_json,
+                           d.updated, COALESCE(live.value, d.progress_json) AS progress_json,
                            COUNT(v.id) AS version_count
                     FROM copy_documents_fts AS f
                     JOIN copy_documents AS d ON d.id = f.doc_id
-                    LEFT JOIN copy_versions AS v ON v.document_id = d.id
+                    LEFT JOIN settings AS live ON live.key = 'studio_copy_progress:' || d.id
+                    LEFT JOIN visible_versions AS v ON v.document_id = d.id
                     WHERE copy_documents_fts MATCH ?
                     GROUP BY d.id
                     ORDER BY d.updated DESC, d.id DESC
@@ -300,12 +346,14 @@ class CopyLibraryStore:
             elif len(q) == 1:
                 like = f"%{q}%"
                 rows = conn.execute(
-                    """
+                    f"""
+                    WITH visible_versions AS ({visible_versions})
                     SELECT d.id, d.title, d.book_name, d.origin_project_id, d.origin_project_title,
-                           d.updated, d.progress_json,
+                           d.updated, COALESCE(live.value, d.progress_json) AS progress_json,
                            COUNT(v.id) AS version_count
                     FROM copy_documents AS d
-                    LEFT JOIN copy_versions AS v ON v.document_id = d.id
+                    LEFT JOIN settings AS live ON live.key = 'studio_copy_progress:' || d.id
+                    LEFT JOIN visible_versions AS v ON v.document_id = d.id
                     WHERE d.title LIKE ? OR d.book_name LIKE ? OR d.origin_project_title LIKE ?
                     GROUP BY d.id
                     ORDER BY d.updated DESC, d.id DESC
@@ -315,12 +363,14 @@ class CopyLibraryStore:
                 ).fetchall()
             else:
                 rows = conn.execute(
-                    """
+                    f"""
+                    WITH visible_versions AS ({visible_versions})
                     SELECT d.id, d.title, d.book_name, d.origin_project_id, d.origin_project_title,
-                           d.updated, d.progress_json,
+                           d.updated, COALESCE(live.value, d.progress_json) AS progress_json,
                            COUNT(v.id) AS version_count
                     FROM copy_documents AS d
-                    LEFT JOIN copy_versions AS v ON v.document_id = d.id
+                    LEFT JOIN settings AS live ON live.key = 'studio_copy_progress:' || d.id
+                    LEFT JOIN visible_versions AS v ON v.document_id = d.id
                     GROUP BY d.id
                     ORDER BY d.updated DESC, d.id DESC
                     LIMIT ?
@@ -334,11 +384,12 @@ class CopyLibraryStore:
                 placeholders = ",".join("?" for _ in doc_ids)
                 v_rows = conn.execute(
                     f"""
+                    WITH visible_versions AS ({visible_versions})
                     SELECT v.document_id, v.data_json
-                    FROM copy_versions AS v
+                    FROM visible_versions AS v
                     JOIN (
                         SELECT document_id, MAX(number) AS max_num
-                        FROM copy_versions
+                        FROM visible_versions
                         WHERE document_id IN ({placeholders})
                         GROUP BY document_id
                     ) AS m ON m.document_id = v.document_id AND m.max_num = v.number
@@ -353,10 +404,7 @@ class CopyLibraryStore:
 
             items: list[dict[str, Any]] = []
             for r in rows:
-                try:
-                    prog = json.loads(r["progress_json"])
-                except (TypeError, ValueError):
-                    prog = copy_library.default_progress()
+                prog = _read_progress(r["progress_json"])
                 items.append(
                     {
                         "id": r["id"],

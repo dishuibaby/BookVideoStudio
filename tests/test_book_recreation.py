@@ -1,8 +1,10 @@
 """Offline book copy review, adoption and natural paragraph workflow."""
+import asyncio
 import json
 import os
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 from unittest.mock import patch
@@ -32,6 +34,8 @@ draft = {
     ],
     "titles": ["老伙伴家的那张床", "回城后还有老伙伴"],
     "cover_subtitles": ["小军借住背后的老知青情谊", "多年后才知道谁照看过孩子"],
+    "video_description": "几个老知青在上海轮流照顾小军。回城多年后，他家才知道这段往事。",
+    "video_tags": ["知青", "#年轮", "知青", "老朋友"],
     "voice_notes": ["刘秀琴"],
     "questions": [],
 }
@@ -47,6 +51,12 @@ async def model(api, _system, user, scope):
     stage = scope.rsplit("/", 1)[-1]
     calls.append(stage)
     data = json.loads(user)
+    if stage == "cover-titles":
+        return json.dumps({"titles": ["标题甲", "标题乙", "标题丙"],
+                           "cover_subtitles": ["副标题甲", "副标题乙", "副标题丙"]})
+    if "reference_video" in data:
+        assert data["reference_video"]["tags"] == ["老朋友", "知青", "年轮"]
+        assert "asr_url" not in data["reference_video"]
     if stage == "source_review":
         assert data["source"] == source
         return json.dumps({
@@ -55,6 +65,10 @@ async def model(api, _system, user, scope):
             "questions": ["故事是否与原著人物有关需要核实。"],
             "facts": ["陈国平返城，刘秀琴留在东北，小军在老知青家轮流借住。"],
             "mechanisms": ["先抛出借住悬念，再讲老朋友如何帮忙。"],
+            "detected_profile": {
+                "book_name": "年轮", "author": "梁晓声", "selling_points": "从老知青互助看一代人的友情。",
+                "related_books": [{"book_name": "人世间", "author": "梁晓声"}],
+            },
         })
     if stage == "analyze":
         assert data["source"] == source
@@ -66,11 +80,11 @@ async def model(api, _system, user, scope):
         })
     if stage == "outline":
         assert "source" not in data and data["source_review"]["facts"]
-        if scenario not in {"length", "length_failed"}:
+        if scenario not in {"length", "length_failed"} and data["brief"].get("content_goal") != "pure_content":
             assert data["analysis_card"]["hook"] == "孩子为何轮流借住"
         return json.dumps({"angle": "从孩子借住切入", "beats": ["说清借住的原因", "讲老朋友接力帮助"], "closing": "回到老伙伴的情谊"})
     if stage == "write_draft":
-        assert data["product_complete"] is False
+        assert data["product_complete"] is (data["brief"].get("content_goal") == "pure_content")
         if scenario in {"length", "length_failed"}:
             target = data["length_target"]["target_chars"]
             assert target == server.book_recreation.effective_char_count(source)
@@ -127,6 +141,21 @@ with TestClient(server.app, base_url="http://127.0.0.1") as client, \
         "name": "Offline book fixture", "kinds": ["llm"], "model": "book-fixture",
         "base_url": "https://book-fixture.invalid/v1", "enabled_models": ["book-fixture"],
     }).raise_for_status().json()["profile"]
+    no_vision = client.put("/api/settings", json={"intake_vision_model": f"{profile['id']}::book-fixture"})
+    assert no_vision.status_code == 400
+    vision_provider = client.post("/api/providers", json={
+        "name": "封面识别测试", "kinds": ["llm"], "model": "vision-fixture",
+        "base_url": "https://vision-fixture.invalid/v1", "enabled_models": ["vision-fixture"],
+        "model_capabilities": {"vision-fixture": ["llm", "vision"]},
+    }).raise_for_status().json()["profile"]
+    vision_spec = f"{vision_provider['id']}::vision-fixture"
+    model_options = client.get("/api/settings").raise_for_status().json()["whisper_models"]
+    intake_defaults = client.put("/api/settings", json={
+        "default_asr_engine": "doubao", "whisper_model": model_options[0]["value"],
+        "intake_vision_model": vision_spec, "intake_ai_calibrate": False,
+    }).raise_for_status().json()
+    assert intake_defaults["default_asr_engine"] == "doubao"
+    assert intake_defaults["intake_vision_model"] == vision_spec and not intake_defaults["intake_ai_calibrate"]
     project = client.post("/api/projects", json={
         "title": "自然段测试", "original_text": source, "book_name": "年轮",
         "llm_model": f"{profile['id']}::book-fixture",
@@ -195,6 +224,9 @@ with TestClient(server.app, base_url="http://127.0.0.1") as client, \
         "task_id": generated["id"], "hook_index": 1, "updated": edited["updated"],
     }).raise_for_status().json()["project"]
     assert adopted["working_text"] == chosen and adopted["original_text"] == source
+    assert adopted["video_description"] == draft["video_description"]
+    assert adopted["video_tags"] == ["知青", "年轮", "老朋友"]
+    assert adopted["book_author"] == "梁晓声"
     assert client.post(recreate, json={"stage": "outline", "previous_task_id": checked_source["id"]}).status_code == 409
     assert client.post(route + "/shots/split", json={"mode": "natural"}).status_code == 409
     client.post(route + "/copy/confirm", json={"updated": adopted["updated"]}).raise_for_status()
@@ -245,19 +277,51 @@ with TestClient(server.app, base_url="http://127.0.0.1") as client, \
 
     # Test stage="auto" + metrics + quick_tune DAG reuse
     scenario = "success"
-    auto_doc = client.post("/api/copy-library", json={"title": "一键二创测试", "original_text": source, "book_name": "年轮"}).raise_for_status().json()
+    reference_title = "几个老朋友轮流照看小军。 #知青 #年轮"
+    origin = client.post("/api/projects", json={
+        "title": "一键二创测试", "original_text": source, "book_name": "年轮",
+        "intake_info": {"title": reference_title, "description": "", "tags": ["老朋友", "知青"],
+                        "asr_url": "https://example.invalid/video"},
+    }).raise_for_status().json()["project"]
+    auto_doc = client.post(f"/api/projects/{origin['id']}/copy-library/send", json={
+        "updated": origin["updated"], "carry_current": True,
+    }).raise_for_status().json()
     auto_pid = auto_doc["document_id"]
+    carried = client.get(f"/api/projects/{auto_pid}").raise_for_status().json()["project"]["source_video"]
+    assert carried == {"title": reference_title, "description": reference_title, "tags": ["老朋友", "知青", "年轮"]}
     client.put(f"/api/projects/{auto_pid}", json={
         "llm_model": f"{profile['id']}::book-fixture",
         "book_recreation_brief": {"track": "biography_history"},
     }).raise_for_status()
     calls.clear()
-    auto_res = result(client, client.post(f"/api/projects/{auto_pid}/copy/recreate", json={"stage": "auto"}))
+    review_started = threading.Event()
+    release_review = threading.Event()
+
+    async def hold_review(api, system, user, scope):
+        if scope.endswith("/draft_review"):
+            review_started.set()
+            assert await asyncio.to_thread(release_review.wait, 5)
+        return await model(api, system, user, scope)
+
+    with patch.object(server.API, "llm", hold_review):
+        submission = client.post(f"/api/projects/{auto_pid}/copy/recreate", json={"stage": "auto"})
+        try:
+            assert review_started.wait(5)
+            job = client.get(f"/api/tasks/{submission.json()['task_id']}").raise_for_status().json()
+            assert job["status"] == "running" and job["phase"] == "draft_review"
+            assert job["checkpoint"]["outline"]["angle"] and job["checkpoint"]["draft"]["paragraphs"]
+            assert "draft_review" not in job["checkpoint"] and job["checkpoint_revision"] >= 3
+            queued = next(row for row in client.get("/api/tasks?summary=true").json()["tasks"] if row["id"] == job["id"])
+            assert "checkpoint" not in queued
+        finally:
+            release_review.set()
+        auto_res = result(client, submission)
     assert calls == ["source_review", "analyze", "outline", "write_draft", "draft_review"]
     assert auto_res["result"]["book_recreation"]["metrics"]["effective_characters"]["draft"] > 0
     lib_detail = client.get(f"/api/copy-library/{auto_pid}").raise_for_status().json()
     assert lib_detail["progress"]["overall_status"] == "ready"
     assert lib_detail["latest_report"]["draft"]["hooks"] == draft["hooks"]
+    assert lib_detail["latest_report"]["draft"]["video_tags"] == ["知青", "年轮", "老朋友"]
 
     calls.clear()
     tuned = result(client, client.post(f"/api/projects/{auto_pid}/copy/recreate", json={
@@ -285,6 +349,12 @@ with TestClient(server.app, base_url="http://127.0.0.1") as client, \
     diag_res = result(client, client.post(f"/api/projects/{auto_pid}/copy/recreate", json={"mode": "diagnose"}))
     assert diag_res["result"]["book_recreation"]["analysis"]["hook"] == "孩子为何轮流借住"
     assert "draft" not in diag_res["result"]["book_recreation"]
+    background_titles = result(client, client.post(f"/api/projects/{auto_pid}/copy/regenerate-cover-titles", json={
+        "background": True, "task_id": diag_res["id"], "text": "封面标题用的工作稿。",
+    }))
+    assert background_titles["type"] == "book_cover_titles"
+    assert background_titles["result"]["titles"] == ["标题甲", "标题乙", "标题丙"]
+    assert client.get(f"/api/projects/{auto_pid}").json()["project"]["intake"]["cover_main_title"] == "标题甲"
 
     retest_res = result(client, client.post(f"/api/projects/{auto_pid}/copy/recreate", json={"mode": "self_retest", "stage": "auto"}))
     assert retest_res["result"]["book_recreation"]["draft"]["hooks"] == draft["hooks"]
@@ -304,5 +374,98 @@ with TestClient(server.app, base_url="http://127.0.0.1") as client, \
         "publish_data": {"views": "1.5万", "product_clicks": "80", "orders": "1"},
     }))
     assert iter_res["result"]["book_recreation"]["iteration_diagnosis"]["bottleneck"] == "点击转化低"
+
+    # Regression: switching copy model after generation/adoption must not block /copy/apply
+    other_profile = client.post("/api/providers", json={
+        "name": "Other copy model", "kinds": ["llm"], "model": "book-fixture-v2",
+        "base_url": "https://book-fixture-v2.invalid/v1", "enabled_models": ["book-fixture-v2"],
+    }).raise_for_status().json()["profile"]
+    switched = client.put(f"/api/projects/{auto_pid}", json={
+        "llm_models": {"copy": f"{other_profile['id']}::book-fixture-v2"},
+    }).raise_for_status().json()["project"]
+    applied_after_model_switch = client.post(f"/api/projects/{auto_pid}/copy/apply", json={
+        "task_id": transfer_res["id"],
+        "hook_index": 2,
+        "cover_main_title": draft["titles"][0],
+        "cover_sub_title": draft["cover_subtitles"][0],
+        "updated": switched["updated"],
+    }).raise_for_status().json()["project"]
+    assert applied_after_model_switch["working_text"].startswith(draft["hooks"][2])
+    assert applied_after_model_switch["rewrite_report"]["adopted_content_signature"]
+    revision = client.post(f"/api/copy-library/{auto_pid}/versions", json={
+        "name": "带发布简介的版本", "updated": applied_after_model_switch["updated"],
+    }).raise_for_status().json()["version"]
+    revision_detail = client.get(f"/api/copy-library/{auto_pid}/versions/{revision['id']}").raise_for_status().json()
+    assert revision_detail["video_description"] == draft["video_description"]
+    assert revision_detail["video_tags"] == ["知青", "年轮", "老朋友"]
+    assert (revision_detail["book_name"], revision_detail["book_author"]) == ("年轮", "梁晓声")
+    adopted_project = client.post(f"/api/projects/{origin['id']}/copy-library/adopt", json={
+        "document_id": auto_pid, "version_id": revision["id"], "updated": auto_doc["project"]["updated"],
+    }).raise_for_status().json()["project"]
+    assert adopted_project["video_description"] == revision_detail["video_description"]
+    assert adopted_project["video_tags"] == revision_detail["video_tags"]
+    assert adopted_project["book_author"] == "梁晓声"
+    guide = client.post(f"/api/projects/{origin['id']}/comment-guide/generate", json={
+        "category": "faq_reply", "count": 8,
+    }).raise_for_status().json()
+    assert any("梁晓声" in item["text"] for item in guide["items"])
+
+    pure = client.post("/api/projects", json={
+        "title": "纯内容也提取书目", "original_text": source,
+        "llm_model": f"{profile['id']}::book-fixture", "book_recreation_brief": {"content_goal": "pure_content"},
+    }).raise_for_status().json()["project"]
+    pure_route = f"/api/projects/{pure['id']}"
+    pure_check = result(client, client.post(pure_route + "/copy/recreate", json={"stage": "source_review"}))
+    detected = pure_check["result"]["book_recreation"]["source_review"]["detected_profile"]
+    assert detected["selling_points"] and detected["related_books"][0]["author"] == "梁晓声"
+    pure_outline = result(client, client.post(pure_route + "/copy/recreate", json={
+        "stage": "outline", "previous_task_id": pure_check["id"],
+    }))
+    assert pure_outline["result"]["book_recreation"]["outline"]["beats"]
+    assert not client.get(pure_route).json()["project"]["book_name"]
+
+    # Legacy adopted record (without adopted_content_signature) can also switch hook after model change
+    legacy_proj = server.store.load(auto_pid)
+    legacy_report = dict(legacy_proj.rewrite_report)
+    legacy_report.pop("adopted_content_signature", None)
+    legacy_report["adopted_signature"] = "legacy-old-model-signature"
+    legacy_proj.rewrite_report = legacy_report
+    server.store.save(legacy_proj)
+    legacy_after_save = client.get(f"/api/projects/{auto_pid}").raise_for_status().json()["project"]
+    reapplied_legacy = client.post(f"/api/projects/{auto_pid}/copy/apply", json={
+        "task_id": transfer_res["id"],
+        "hook_index": 1,
+        "updated": legacy_after_save["updated"],
+    }).raise_for_status().json()["project"]
+    assert reapplied_legacy["working_text"].startswith(draft["hooks"][1])
+
+    from app.speech_safety import apply_pronunciation_map, extract_pronunciation_map, normalize_tts_text
+    tts_sample = "手里攥着上海新房钥匙和2张软卧票，第2天2月12张2008年2.5元。"
+    normalized_tts = normalize_tts_text(tts_sample)
+    assert normalized_tts == "手里攥着上海新房钥匙和两张软卧票，第2天2月12张2008年2.5元。", normalized_tts
+    pmap = extract_pronunciation_map([], tts_sample)
+    assert "攥着" not in pmap
+    assert apply_pronunciation_map(tts_sample, pmap) == normalized_tts
+
+    voice_parsed = server.book_recreation.parse_voice_script({
+        "voice_script": "手里攥着上海新房钥匙和两张软卧票。",
+        "notes": ["2张→两张"],
+    })
+    assert voice_parsed["voice_script"] == "手里攥着上海新房钥匙和两张软卧票。"
+
+    async def fake_voice_llm(*_args, **_kwargs):
+        return json.dumps({
+            "voice_script": "手里攥着上海新房钥匙和2张软卧票。",
+            "notes": ["保留原字攥着，2张转为两张"],
+        }, ensure_ascii=False)
+
+    with patch.object(server.API, "llm", fake_voice_llm):
+        voice_resp = client.post(f"/api/projects/{auto_pid}/copy/regenerate-voice-script", json={
+            "text": "手里攥着上海新房钥匙和2张软卧票。",
+            "instruction": "把2张改成两张",
+            "background": False,
+        }).raise_for_status().json()
+    assert voice_resp["voice_script"] == "手里攥着上海新房钥匙和两张软卧票。"
+    assert voice_resp["notes"] == ["保留原字攥着，2张转为两张"]
 
 print(f"PASS: source of {len(source)} chars, staged recreation, reselecting and editing approved candidates, length checks, and natural paragraphs")

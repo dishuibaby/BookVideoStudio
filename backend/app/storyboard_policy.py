@@ -45,6 +45,7 @@ class StoryboardPolicy:
     min_shots: int
     max_shots: int
     compact: bool = False
+    keep_opening: bool = True
 
     @property
     def chars_rule(self) -> str:
@@ -56,6 +57,8 @@ class StoryboardPolicy:
 
     @property
     def rhythm_rule(self) -> str:
+        if not self.keep_opening:
+            return "过短的开头可与紧邻下一句同镜。按同一场景合并相邻句子，不改写、丢失或重排原文。"
         if self.compact:
             return (
                 "首个完整句独立成镜；此后只有场景、人物焦点或叙事阶段变化时才换镜。"
@@ -84,14 +87,16 @@ def content_char_count(text: str) -> int:
     return len(re.sub(r"\s+", "", str(text or "")))
 
 
-def storyboard_policy_for_text(text: str, *, compact: bool = False) -> StoryboardPolicy:
+def storyboard_policy_for_text(text: str, *, compact: bool = False,
+                               char_range: tuple[int, int] | None = None) -> StoryboardPolicy:
     count = content_char_count(text)
     tier = next(
         item for item in STORYBOARD_TIERS
         if item.max_text_chars is None or count <= item.max_text_chars
     )
-    min_chars, max_chars = (55, 80) if compact else (tier.min_shot_chars, tier.max_shot_chars)
-    if compact and count:
+    min_chars, max_chars = char_range or ((55, 80) if compact else (tier.min_shot_chars, tier.max_shot_chars))
+    keep_opening = char_range is None or min_chars < 45
+    if (compact or char_range) and count and keep_opening:
         opening_end = first_sentence_end(text)
         remaining = content_char_count(text[opening_end:])
         minimum = 1 + math.ceil(remaining / max_chars)
@@ -108,6 +113,7 @@ def storyboard_policy_for_text(text: str, *, compact: bool = False) -> Storyboar
         min_shots=minimum,
         max_shots=maximum,
         compact=compact,
+        keep_opening=keep_opening,
     )
 
 
@@ -180,7 +186,7 @@ def _semantic_boundary(text: str, target_count: int, max_count: int) -> int:
     return _char_boundary(text,target_count)
 
 
-def normalize_long_shots(shots: Iterable[Shot], *, max_chars: int) -> list[Shot]:
+def normalize_long_shots(shots: Iterable[Shot], *, max_chars: int, keep_opening: bool = True) -> list[Shot]:
     """Split new overlong shots without rewriting or dropping source text.
 
     The first complete sentence remains independent even when unusually long;
@@ -191,7 +197,7 @@ def normalize_long_shots(shots: Iterable[Shot], *, max_chars: int) -> list[Shot]
     if type(max_chars) is not int or max_chars<1:raise ValueError("单镜字数上限无效")
     result=[]
     for shot_index,shot in enumerate(shots):
-        if shot_index==0 or content_char_count(shot.text)<=max_chars:
+        if (shot_index == 0 and keep_opening) or content_char_count(shot.text)<=max_chars:
             result.append(copy.deepcopy(shot));continue
         remaining=shot.text;offset=0
         while content_char_count(remaining)>max_chars:
@@ -223,35 +229,30 @@ def normalize_short_shots(
     *,
     min_chars: int = MIN_SHORT_SHOT_CHARS,
     max_chars: int | None = None,
+    keep_opening: bool = True,
 ) -> list[Shot]:
-    """Merge safe short shots while keeping the opening shot independent.
-
-    This is intended for newly parsed storyboards before any media exists.
-    A short shot is first merged forward when that stays within ``max_chars``;
-    otherwise it is merged backward when safe.  If neither merge is safe, it
-    remains visible for manual review rather than silently exceeding the cap.
-    """
+    """Compare neighboring combinations without crossing the opening or cap."""
     result = [copy.deepcopy(shot) for shot in shots]
     if max_chars is None:
         max_chars = storyboard_policy_for_text("".join(shot.text for shot in result)).max_shot_chars
-    index = 1  # The opening sentence is never merged by this normalizer.
-    while index < len(result):
-        current = result[index]
-        if content_char_count(current.text) >= min_chars:
-            index += 1
-            continue
-        if (
-            index + 1 < len(result)
-            and content_char_count(current.text + result[index + 1].text) <= max_chars
-        ):
-            result[index:index + 2] = [_merged_shot(current, result[index + 1])]
-            continue
-        if index > 1 and content_char_count(result[index - 1].text + current.text) <= max_chars:
-            result[index - 1:index + 1] = [_merged_shot(result[index - 1], current)]
-            index = max(1, index - 1)
-            continue
-        index += 1
+    first = int(keep_opening)
+    target = (min_chars + max_chars) / 2
+    while len(result) > first + 1:
+        lengths = [content_char_count(shot.text) for shot in result]
+        candidates = [
+            (min(lengths[i], lengths[i + 1]), abs(lengths[i] + lengths[i + 1] - target), i)
+            for i in range(first, len(result) - 1)
+            if min(lengths[i], lengths[i + 1]) < min_chars and lengths[i] + lengths[i + 1] <= max_chars
+        ]
+        if not candidates:
+            break
+        _, _, index = min(candidates)
+        result[index:index + 2] = [_merged_shot(result[index], result[index + 1])]
     return result
+
+
+def clean_storyboard_narration(text: str) -> str:
+    return "\n".join(line for line in text.strip().splitlines() if line.strip())
 
 
 def estimate_duration_seconds(

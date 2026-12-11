@@ -161,7 +161,7 @@ def run_tests() -> None:
     assert len(clamped) == 3
     assert clamped[0].text == "首句独立。"
 
-    # Long text (>1200 chars) without max_shots should NOT be forced down to 20 shots
+    # With no global count override, automatic mode uses the compact range for this text.
     long_sentences = [f"这是第{i:02d}句用于测试长文本智能分镜的完整句子，包含足够多的汉字以触发多镜拆分。" for i in range(1, 35)]
     long_text = "".join(long_sentences)
     p2 = client.post("/api/projects", json={
@@ -173,7 +173,6 @@ def run_tests() -> None:
     client.post(f"/api/projects/{p2_id}/copy/confirm", json={"updated": p2["updated"]}).raise_for_status()
 
     async def split_long_fixture(_api, system, user, _scope):
-        assert "不超过 20 镜" not in system
         payload = json.loads(user)
         ids = [b["id"] for b in payload["boundaries"]]
         return json.dumps(ids)
@@ -182,7 +181,23 @@ def run_tests() -> None:
         res = client.post(f"/api/projects/{p2_id}/shots/split", json={"mode": "ai"}).raise_for_status().json()
         task = wait_task(client, res["task_id"])
         assert task["status"] == "succeeded", task
-        assert task["result"]["shot_count"] > 20, task["result"]
+        compact_policy = server.storyboard_policy_for_text(long_text, compact=True)
+        assert task["result"]["shot_count"] <= compact_policy.max_shots or task["result"].get("warning")
+
+    defaults = client.put("/api/settings", json={"storyboard_min_shots": 2, "storyboard_max_shots": 4}).raise_for_status().json()
+    assert (defaults["storyboard_min_shots"], defaults["storyboard_max_shots"]) == (2, 4)
+    assert client.put("/api/settings", json={"storyboard_min_shots": 5}).status_code == 400
+
+    async def split_with_defaults(_api, system, user, _scope):
+        assert "2～4 镜" in system and "不超过 4 镜" in system
+        return await split_long_fixture(_api, system, user, _scope)
+
+    with patch.object(server.API, "__init__", lambda *a, **k: None), patch.object(server.API, "llm", split_with_defaults):
+        res = client.post(f"/api/projects/{p2_id}/shots/split", json={"mode": "ai", "regenerate": True}).raise_for_status().json()
+        task = wait_task(client, res["task_id"])
+        assert task["status"] == "succeeded", task
+        assert task["result"]["shot_count"] <= 4 or "无法在保留首句规则和单镜上限时合并" in task["result"]["warning"]
+    client.put("/api/settings", json={"storyboard_min_shots": "", "storyboard_max_shots": ""}).raise_for_status()
 
     # long_shot_warnings in project payload + Image & TTS safety fallback
     p3 = client.post("/api/projects", json={
@@ -295,9 +310,7 @@ def run_tests() -> None:
     assert all(client.get("/api/settings").json()[key] == value for key, value in settings.items())
     assert client.put("/api/settings", json={"tts_concurrency": 0}).status_code == 400
     assert client.post(f"/api/projects/{pid}/shots/split", json={"min_shots": 4, "max_shots": 2}).status_code == 400
-    assert [server._get_project_llm_profile(role=role)["model"] for role in server.LLM_ROLES] == [
-        "model-copy", "model-storyboard", "model-calibration",
-    ]
+    assert all(server._get_project_llm_profile(role=role)["model"] == f"model-{role}" for role in server.LLM_ROLES)
     assert server._subtitle_llm_profile()["model"] == "model-calibration"
     copy_path = f"/api/projects/{pid}"
     working = "这是已经采纳的第一轮书稿，这一轮需要再改写。"
@@ -305,7 +318,7 @@ def run_tests() -> None:
     client.put(copy_path, json={"working_text": working}).raise_for_status()
 
     async def rewrite_current(api, _system, user, _scope):
-        assert api.fixture_model == "model-copy" and user == working
+        assert api.fixture_model == "model-recreation_review" and user == working
         return revised
 
     def record_model(api, _store, config, _token, _progress):
@@ -321,7 +334,8 @@ def run_tests() -> None:
     cover_inputs = {"main_title": "第一行\n第二行", "subtitle": "副标题", "episode_tag": "上集",
                     "ratio": "3:4", "resolution": "1K", "layout_style": "人物纪实", "visual_prompt": "书桌"}
     client.put(copy_path + "/cover/draft", json=cover_inputs).raise_for_status()
-    assert client.get(copy_path).json()["project"]["cover_draft"] == cover_inputs
+    first_draft = client.get(copy_path).json()["project"]["cover_draft"]
+    assert {key: first_draft[key] for key in cover_inputs} == cover_inputs
 
     other_project = client.post("/api/projects", json={
         "title": "另一项目", "ratio": "16:9", "resolution": "2K",
@@ -335,8 +349,9 @@ def run_tests() -> None:
         "title_layout": {"direction": "vertical", "position": "top-right"},
     }
     client.put(other_path + "/cover/draft", json=other_cover).raise_for_status()
-    assert client.get(other_path).json()["project"]["cover_draft"] == other_cover
-    assert client.get(copy_path).json()["project"]["cover_draft"] == cover_inputs
+    other_draft = client.get(other_path).json()["project"]["cover_draft"]
+    assert {key: other_draft[key] for key in other_cover} == other_cover
+    assert client.get(copy_path).json()["project"]["cover_draft"] == first_draft
     print("PASS: cover defaults, layouts and empty history are isolated by project")
 
     # Block every worker kind until its configured cap is reached and both are active.

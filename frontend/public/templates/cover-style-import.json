@@ -1,0 +1,25 @@
+{
+  "schema_version": 1,
+  "cover_styles": [
+    {
+      "key": "river-dusk-still",
+      "name": "江岸暮色",
+      "summary": "夕照江岸、朦胧远山与暗部留白",
+      "description": "以一眼可辨的江岸或水路为主体，参考温暖夕照、冷暖互补的云雾与电影质感，保持前后景层次。顺着场景的光向保留一块干净的标题空间。",
+      "negative_prompt": "杂乱背景、过度锐化、遮挡主体、水印、播放按钮",
+      "title_wrap": "auto",
+      "title_max_lines": 2,
+      "inherit_project_style": false,
+      "demo_ref": "v5"
+    }
+  ],
+  "title_styles": [
+    {
+      "key": "ink-gold-keywords",
+      "name": "暖白墨字 · 金色着重",
+      "prompt": "以有笔势的暖白字为主，配适量深色轮廓和跟随场景光向的投影，从当前标题选一个值得强调的短词，以浅金、浅黄或更醒目的字号提亮。主副标的行数和位置根据主体、留白和横竖构图调整，有集数时可加小红签。",
+      "typeset_preset": "t7",
+      "demo_ref": "t7"
+    }
+  ]
+}

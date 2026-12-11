@@ -8,8 +8,9 @@ export default defineConfig({
   server: {
     port: 5173,
     fs: {
-      // Keep the normal workspace scope and expose only this shared catalog outside it.
-      allow: [searchForWorkspaceRoot(process.cwd()), fileURLToPath(new URL('../assets/cover-styles.json', import.meta.url))],
+      allow: [searchForWorkspaceRoot(process.cwd()),
+        fileURLToPath(new URL('../assets/cover-styles.json', import.meta.url)),
+        fileURLToPath(new URL('../assets/cover-presets.json', import.meta.url))],
     },
     proxy: {
       '/api': {

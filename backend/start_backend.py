@@ -27,10 +27,21 @@ def main() -> None:
     app.state.restart_backend = restart_backend
     listener.run()
     if restart_requested:
+        flags = 0
+        if os.name == "nt":
+            flags = (
+                getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+                | getattr(subprocess, "DETACHED_PROCESS", 0)
+            )
         subprocess.Popen(
             [sys.executable, "-B", str(Path(__file__).resolve())],
             cwd=BACKEND_DIR.parent,
-            creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            close_fds=True,
+            creationflags=flags,
         )
 
 

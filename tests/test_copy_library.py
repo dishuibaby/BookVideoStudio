@@ -59,9 +59,12 @@ with TestClient(server.app, base_url="http://127.0.0.1") as client:
     assert client.post(document_route + "/shots/split").status_code == 404
     assert client.delete(document_route).status_code == 404
     library = client.get(library_route).raise_for_status().json()
-    first = library["versions"][0]
+    assert library["versions"] == []
     assert library["projects"][0]["id"] == production.id
     assert library["project"]["shots"] == []
+    first = client.post(library_route + "/versions", json={
+        "name": "手动保存初稿", "updated": library["project"]["updated"],
+    }).raise_for_status().json()["version"]
     assert first["number"] == 1
     assert client.post(project_route + "/copy-library/send", json={"updated": sent["project"]["updated"]}).json()["document_id"] == document_id
 
@@ -70,8 +73,21 @@ with TestClient(server.app, base_url="http://127.0.0.1") as client:
     }).raise_for_status().json()["project"]
     assert linked["working_text"] == other.working_text
     assert client.get(library_route).json()["projects"][0]["active"] is None
+    progress = {"overall_status": "running", "overall_label": "生成中…", "task_id": "c" * 32}
+    server.store.set_setting(f"{server.copy_library.PROGRESS}:{document_id}", progress)
+    with patch.object(server.tasks, "get", return_value={"project_id": document_id, "status": "running"}):
+        homepage = client.get("/api/projects/page?include_preflight=false").raise_for_status().json()["projects"]
+        for row in homepage:
+            assert row["book_recreation"] == [{
+                "id": document_id, "title": production.title, "adopted": False, "progress": progress,
+            }]
+        copy_row = next(row for row in client.get("/api/copy-library").json()["documents"] if row["id"] == document_id)
+        assert copy_row["progress"] == progress
+    homepage = client.get("/api/projects/page?include_preflight=false").raise_for_status().json()["projects"]
+    assert all(row["book_recreation"][0]["progress"]["overall_status"] == "idle" for row in homepage)
 
     second_text = "改好的第二版。\n\n继续生产前先核对正文。"
+    library = client.get(library_route).raise_for_status().json()
     edited = client.put(document_route, json={
         "updated": library["project"]["updated"], "working_text": second_text,
     }).raise_for_status().json()["project"]
@@ -106,6 +122,8 @@ with TestClient(server.app, base_url="http://127.0.0.1") as client:
     assert not received_other["wenpp_check"]
     assert client.get(project_route).json()["project"]["working_text"] == second_text
     assert client.get("/api/copy-library", params={"project_id": production.id}).json()["relation"]["active"]["version_id"] == second["id"]
+    homepage = client.get("/api/projects").raise_for_status().json()["projects"]
+    assert all(row["book_recreation"][0]["adopted"] for row in homepage)
 
     changed = client.put(project_route, json={
         "updated": received["updated"], "original_text": "补充的原稿。", "working_text": "带到二创的项目最新稿。",
@@ -113,13 +131,26 @@ with TestClient(server.app, base_url="http://127.0.0.1") as client:
     carried = client.post(project_route + "/copy-library/send", json={
         "updated": changed["updated"], "carry_current": True,
     }).raise_for_status().json()
-    assert carried["document_id"] != document_id
-    carried_doc = client.get("/api/copy-library/" + carried["document_id"]).json()["project"]
-    assert (carried_doc["original_text"], carried_doc["working_text"]) == (changed["original_text"], changed["working_text"])
-    assert client.get(library_route).json()["project"]["working_text"] == second_text
+    assert carried["document_id"] == document_id
+    carried_detail = client.get("/api/copy-library/" + carried["document_id"]).json()
+    carried_doc = carried_detail["project"]
+    assert (carried_doc["original_text"], carried_doc["working_text"]) == (production.original_text, second_text)
+    assert len(carried_detail["versions"]) == 2
+    assert client.get(f"{library_route}/versions/{second['id']}").json()["working_text"] == second_text
     assert client.post(project_route + "/copy-library/send", json={
         "updated": carried["project"]["updated"], "carry_current": True,
     }).raise_for_status().json()["document_id"] == carried["document_id"]
+    assert client.get(project_route).json()["project"]["working_text"] == changed["working_text"]
+    working_now = client.put(document_route, json={
+        "updated": carried_doc["updated"], "working_text": "仅采用工作稿，无需新增版本。",
+    }).raise_for_status().json()["project"]
+    draft_payload = {"document_id": document_id, "use_working_draft": True,
+        "updated": received_other["updated"], "document_updated": working_now["updated"]}
+    assert client.post(other_route + "/copy-library/adopt", json={**draft_payload, "document_updated": "old"}).status_code == 409
+    adopted_draft = client.post(other_route + "/copy-library/adopt", json=draft_payload).raise_for_status().json()
+    assert adopted_draft["project"]["working_text"] == working_now["working_text"]
+    assert adopted_draft["relation"]["active"]["name"] == "工作稿"
+    assert len(client.get(library_route).json()["versions"]) == 2
 
     independent = client.post("/api/copy-library", json={"title": "独立新稿", "original_text": "一篇独立原稿。"}).raise_for_status().json()
     assert not client.get("/api/copy-library/" + independent["document_id"]).json()["projects"]

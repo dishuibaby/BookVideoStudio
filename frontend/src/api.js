@@ -198,23 +198,34 @@ export async function pollTask(taskId, onProgress, options = {}) {
   if (!taskId) return null;
 
   let wakeResolver = null;
+  let wakePending = false;
+  let checkpointRevision = 0;
   const wake = () => {
     if (wakeResolver) {
       const fn = wakeResolver;
       wakeResolver = null;
       fn();
+    } else {
+      wakePending = true;
     }
   };
   const unsubscribe = subscribeTaskEvents(taskId, (evt) => {
     if (onProgress) onProgress(evt);
     const outcome = getTaskOutcome(evt?.status);
-    if (outcome && outcome !== 'active') wake();
+    const revision = Number(evt?.checkpoint_revision || 0);
+    if (revision > checkpointRevision) {
+      checkpointRevision = revision;
+      wake();
+    } else if (outcome && outcome !== 'active') {
+      wake();
+    }
   });
 
   const fallbackMs = Math.max(intervalMs, 4000);
   const deadline = Date.now() + timeoutMs;
   try {
     while (Date.now() < deadline) {
+      wakePending = false;
       if (signal?.aborted) {
         throw new Error('已取消轮询');
       }
@@ -228,6 +239,7 @@ export async function pollTask(taskId, onProgress, options = {}) {
         continue;
       }
       onConnection?.(true);
+      checkpointRevision = Math.max(checkpointRevision, Number(task?.checkpoint_revision || 0));
       if (onProgress) onProgress(task);
 
       const outcome = getTaskOutcome(task?.status);
@@ -242,6 +254,7 @@ export async function pollTask(taskId, onProgress, options = {}) {
       }
       if (outcome === 'interrupted') throw Object.assign(new Error(task?.message || '工作台已重启，任务中断'), { task });
 
+      if (wakePending) continue;
       await new Promise((resolve) => {
         const timer = setTimeout(() => {
           wakeResolver = null;

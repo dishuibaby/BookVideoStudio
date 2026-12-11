@@ -2,6 +2,8 @@ const TASK_LABELS = new Map([
   ['intake', { queue: '视频抓取与转写', progress: '视频采集' }],
   ['rewrite', { queue: 'AI 文案改写', progress: '文案处理' }],
   ['book_recreation', { queue: '图书二创' }],
+  ['book_cover_titles', { queue: '二创封面标题' }],
+  ['book_voice_script', { queue: '二创配音版' }],
   ['split', { queue: '拆分分镜' }],
   ['video_titles', { queue: '生成视频标题', progress: '生成标题' }],
   ['prompts', { queue: '生成分镜提示词', progress: '绘图提示词' }],
@@ -22,6 +24,7 @@ const TASK_LABELS = new Map([
 ]);
 
 export function formatQueueTaskTitle(task) {
+  if (task.type === 'intake' && task.operation?.startsWith('fetch:')) return '抓取视频信息';
   const label = TASK_LABELS.get(task.type);
   if (task.operation === 'batch' && label?.batch) return label.batch;
   return task.title || label?.queue || task.type || '后台任务';
@@ -29,6 +32,7 @@ export function formatQueueTaskTitle(task) {
 
 export function taskName(task, shots = []) {
   if (task.title) return task.title;
+  if (task.type === 'intake' && task.operation?.startsWith('fetch:')) return '抓取视频信息';
   const label = TASK_LABELS.get(task.type);
   const name = label?.progress || label?.queue || '后台任务';
   const index = shots.findIndex((shot) => shot.id === task.operation);

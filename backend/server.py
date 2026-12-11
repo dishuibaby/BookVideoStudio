@@ -40,16 +40,30 @@ from project_validation import (
     require_valid_project,
 )
 from studio_cover import (
+    COVER_FIXED_BACKGROUNDS,
+    COVER_DEMO_REFS,
+    COVER_TITLE_STYLES,
+    choose_cover_preset,
+    cover_text_lines,
+    cover_typeset_font,
+    typeset_cover,
     CoverStyle,
     CoverImageAPI,
     cover_request_prompt,
     cover_style_options,
+    crop_cover_to_3x4,
     resolve_cover_style,
     overlay_project_titles,
     prepend_cover_frame,
 )
 from studio_jianying_assets import apply_visual_assets, asset_choices, enable_cached_fonts
-from studio_archive import archive_draft_audio, archive_shots, project_archive_directory
+from studio_archive import (
+    archive_draft_audio,
+    archive_project_assets,
+    archive_shots,
+    ensure_project_archive_directory,
+    project_archive_directory,
+)
 from studio_storage import absolute_directory, schedule_migration, storage_status
 from studio_queue import FairSlots
 from studio_queue_dispatch import QueueDispatch
@@ -74,7 +88,7 @@ import studio_copy_library as copy_library
 import studio_wenpp
 from types import SimpleNamespace
 from routers.events import create_events_router
-from routers.copy_library import create_copy_library_router
+from routers.copy_library import create_copy_library_router, resolve_copy_progress
 from routers.tools import create_tools_router
 
 from fastapi import Body, FastAPI, File, Form, HTTPException, Query, Request, UploadFile
@@ -82,7 +96,12 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 
-from app.comment_templates import render_comment_guide
+from app.comment_templates import (
+    COMMENT_GUIDE_CATEGORIES,
+    DEFAULT_COMMENT_TEMPLATES,
+    render_comment_guide,
+    sample_comment_templates,
+)
 from app.copy_preflight import PREFLIGHT_SYSTEM, parse_preflight
 from app.copy_rewrite import RewriteLengthError, extract_rewritten_text
 from app.core import (
@@ -101,8 +120,9 @@ from app.draft import DEFAULT_DISCLAIMER_OPACITY, build_draft, draft_picture_iss
 from app.draft_state import draft_content_hash
 from app.dynamics import ANIMATIONS, DEFAULT_ANIMATIONS, KEYFRAME_MOTIONS, normalize_dynamics
 from app.image_prompt_safety import neutralize_for_content_review
-from app import intake as intake_service
+from app import intake as intake_service, model_costs
 from app.intake import (
+    video_reference,
     bootstrap_local_intake_keys,
     classify_video_category,
     extract_video_via_hhm,
@@ -137,6 +157,7 @@ from app.speech_safety import (
     extract_pronunciation_map,
     neutralize_for_tts_review,
     normalize_pronunciation_map,
+    normalize_tts_text,
 )
 from app.stepfun_compat import (
     image_options,
@@ -147,6 +168,7 @@ from app.stepfun_compat import (
     title_response_format,
 )
 from app.storyboard_policy import (
+    clean_storyboard_narration,
     content_char_count,
     first_sentence_end,
     long_shot_issues,
@@ -178,6 +200,8 @@ from app.title_results import (
 )
 from app.whisper_asr import (
     DEFAULT_WHISPER_MODEL,
+    DEFAULT_WHISPER_TRANSCRIPTION_PATH,
+    DEFAULT_WHISPER_MODELS_PATH,
     DEFAULT_WHISPER_URL,
     WHISPER_MODEL_PRESETS,
     align_shot_subtitle_times,
@@ -414,7 +438,7 @@ async def protect_local_api(request: Request, call_next):
 @app.middleware("http")
 async def wait_for_storage_restart(request: Request, call_next):
     if (request.method not in {"POST", "PUT", "PATCH", "DELETE"}
-            or request.url.path in {"/api/session", "/api/storage/restart"}):
+            or request.url.path in {"/api/session", "/api/storage/restart", "/api/system/restart"}):
         return await call_next(request)
     if app.state.storage_restarting:
         return JSONResponse({"detail": "正在重启工作台并迁移数据，请稍后重试"}, status_code=503)
@@ -610,11 +634,29 @@ def _validated_disclaimer_opacity(value):
     return value
 
 
+def _project_cost(p: Project) -> dict[str, Any]:
+    refs = model_costs.clean_refs((p.intake_info or {}).get("transcription_cost_attempts"))
+    relation = store.setting(f"{copy_library.LINKS}:{p.id}", {})
+    active = copy_library.linked_state(relation)["active"] or {}
+    document_id = str(active.get("document_id") or "")
+    linked_origin = ""
+    linked_refs = []
+    entities = [p.id]
+    if copy_library.is_copy_document(document_id):
+        entities.append(document_id)
+        linked_refs = model_costs.transcription_refs(store, [document_id]).get(document_id, [])
+        meta = store.setting(f"{copy_library.META}:{document_id}", {})
+        linked_origin = meta.get("origin_project_id", "") if isinstance(meta, dict) else ""
+    summaries = model_costs.CostSummaries(store, entity_ids=entities, transcription_refs=[*refs, *linked_refs])
+    return summaries.project(p.id, transcription_refs=refs, linked_document=document_id,
+                             linked_origin=linked_origin, linked_refs=linked_refs)
+
+
 def _project_payload(p: Project) -> dict[str, Any]:
     metadata_keys = (
         "studio_cover", "studio_disclaimer_opacity", "studio_bgm_playlist", "studio_visual_assets",
         "studio_cover_draft", "studio_wenpp_check", "project_llm", "studio_llm_models",
-        "studio_archive_root", "studio_archive_path",
+        "studio_archive_root", "studio_archive_path", "studio_archive_dir",
         "studio_book_recreation",
     )
     metadata = store.read_settings(
@@ -625,6 +667,12 @@ def _project_payload(p: Project) -> dict[str, Any]:
         return metadata.get(f"{key}:{p.id}", default)
 
     snap = p.snapshot()
+    snap["cost"] = _project_cost(p)
+    intake_info = p.intake_info if isinstance(p.intake_info, dict) else {}
+    if copy_library.is_copy_document(p.id):
+        snap["source_video"] = intake_info.get("source_video") or {}
+    else:
+        snap["source_video"] = video_reference(intake_info)
     if store.project_mirror_pending(p.id):
         snap["mirror_sync_pending"] = True
     cover_file = store.root / "projects" / p.id / "cover" / "cover.png"
@@ -632,6 +680,9 @@ def _project_payload(p: Project) -> dict[str, Any]:
     active_cover = _find_cover(cover_state["history"], cover_state["active"])
     snap["cover_image"] = active_cover["path"] if active_cover else str(cover_file) if cover_file.is_file() else ""
     snap["cover_url"] = _media_url_for(snap["cover_image"])
+    cover_3x4 = (active_cover.get("path_3x4") or "") if active_cover else ""
+    snap["cover_image_3x4"] = cover_3x4 if _file_exists(cover_3x4) else ""
+    snap["cover_url_3x4"] = _media_url_for(snap["cover_image_3x4"])
     snap["disclaimer_opacity"] = setting("studio_disclaimer_opacity", DEFAULT_DISCLAIMER_OPACITY)
     snap["bgm_playlist"] = setting("studio_bgm_playlist", [])
     snap["visual_assets"] = setting("studio_visual_assets", {})
@@ -663,9 +714,27 @@ def _project_payload(p: Project) -> dict[str, Any]:
         snap["data_warning"] = "；".join(issues)
         snap["structure_repair_required"] = bool(getattr(p, "_structure_warnings", []))
     snap["llm_profile_id"] = setting("project_llm", "")
+    if not copy_library.is_copy_document(p.id):
+        links = copy_library.linked_state(store.setting(f"{copy_library.LINKS}:{p.id}", {}))
+        doc_id = (links.get("active") or {}).get("document_id") or (links.get("documents") or [None])[-1]
+        if doc_id:
+            rep = store.setting(f"{copy_library.LATEST_REPORT}:{doc_id}", None)
+            rep_draft = rep.get("draft") if isinstance(rep, dict) else None
+            if isinstance(rep_draft, dict) and rep_draft.get("hooks"):
+                hooks = list(rep_draft["hooks"])
+                opening = re.split(r"\r?\n[ \t]*\r?\n", p.working_text.lstrip(), maxsplit=1)[0].strip()
+                snap["linked_recreation_candidate"] = {
+                    "document_id": doc_id,
+                    "hooks": hooks,
+                    "hook_labels": list(rep_draft.get("hook_labels") or []),
+                    "titles": list(rep_draft.get("titles") or []),
+                    "cover_subtitles": list(rep_draft.get("cover_subtitles") or []),
+                    "hook_index": next((idx for idx, hook in enumerate(hooks) if hook.strip() == opening), None),
+                }
     snap["llm_models"] = setting("studio_llm_models", {})
     snap["archive_root"] = setting("studio_archive_root", "")
     snap["archive_path"] = setting("studio_archive_path", "")
+    snap["archive_dir"] = setting("studio_archive_dir", "")
     for item in reversed(p.exports or []):
         saved_path = item.get("path") if isinstance(item, dict) else ""
         if isinstance(saved_path, str) and saved_path and Path(saved_path).is_absolute():
@@ -739,29 +808,12 @@ def _file_exists(path: Any) -> bool:
         return False
 
 
-def _format_cover_title_lines(text: str) -> str:
-    raw = str(text or "").strip()
-    if not raw:
-        return ""
-    if "\n" in raw:
-        lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
-        return "\n".join(lines[:3])
-    if len(raw) <= 9:
-        return raw
-    mid = len(raw) // 2
-    for sep in ("，", "、", "：", " ", "—", "|"):
-        candidates = [i for i, ch in enumerate(raw) if ch == sep and 3 <= i <= len(raw) - 3]
-        if candidates:
-            cut = min(candidates, key=lambda i: abs(i - mid))
-            return raw[:cut].strip() + "\n" + raw[cut + 1 :].strip()
-    return raw[:mid].strip() + "\n" + raw[mid:].strip()
-
-
 COVER_TEXT_DIRECTIONS = {"auto": "", "horizontal": "横排", "vertical": "竖排"}
 COVER_TEXT_POSITIONS = {
-    "auto": "", "top-left": "左上", "top-center": "上方居中", "top-right": "右上",
-    "middle-left": "左侧居中", "middle-center": "画面正中", "middle-right": "右侧居中",
-    "bottom-left": "左下", "bottom-center": "下方居中", "bottom-right": "右下", "custom": "",
+    "auto": "", "top-left": "左上", "top-center": "上方居中", "upper-middle": "上半部分居中（位于画面中上部安全区内）",
+    "top-right": "右上", "middle-left": "左侧居中", "middle-center": "画面正中", "middle-right": "右侧居中",
+    "lower-middle": "下半部分居中（位于画面中下部安全区内）", "bottom-left": "左下", "bottom-center": "下方居中",
+    "bottom-right": "右下", "custom": "",
 }
 COVER_LAYOUT_FIELDS = ("title_layout", "subtitle_layout")
 
@@ -795,10 +847,7 @@ def _cover_layout_instruction(layout, label):
     return f"{label}排版要求：" + "，".join(instructions) if instructions else ""
 
 
-def _cover_title_text(title, style_key, layout):
-    if style_key == "monochrome_gold" or layout["direction"] == "vertical":
-        return "\n".join(line.strip() for line in title.splitlines() if line.strip())
-    return _format_cover_title_lines(title)
+COVER_NO_TEXT = "生成完全无字的封面。禁止出现主标题、副标题、分集标签、可见文字、数字、印章或水印。此要求优先于其他指令。"
 
 
 def _build_cover_prompt(
@@ -810,22 +859,41 @@ def _build_cover_prompt(
     tag_raw: str = "",
     *,
     layouts: dict | None = None,
+    typeset: bool = False,
+    no_text: bool = False,
 ) -> str:
     style_key = style.key
+    if no_text:
+        return "\n".join((
+            f"短视频竖版封面，画面主体内容：{scene_desc.strip()}。",
+            f"参考「{style.name}」的构图、配色和光影，忽略其排字相关描述：{style.description}。",
+            "主要人物或物件留在 9:16 画面中间的 3:4 安全区，保证裁剪后完整可见。",
+            COVER_NO_TEXT,
+        ))
+    typography = style.typography if not typeset else ""
     title_layout, subtitle_layout = (_cover_text_layout(layouts or {}, field) for field in COVER_LAYOUT_FIELDS)
-    title_fmt = _cover_title_text(title_raw, style_key, title_layout)
-    subtitle = str(subtitle_raw or "").strip()
+    title_fmt = "\n".join(cover_text_lines(title_raw, style, title_layout))
+    subtitle_lines = cover_text_lines(subtitle_raw, style, subtitle_layout, subtitle=True)
+    subtitle = "\n".join(subtitle_lines)
     tag = str(tag_raw or "").strip()
 
     parts = [f"短视频高点击封面海报设计。画面主体内容（以实际文案为准）：{scene_desc.strip()}。"]
-    if style_key == "monochrome_gold":
+    if typography:
+        parts.append(
+            f"把「{style.name}」的画面质感（{style.description}）与标题风格融合在同一构图内，"
+            f"借人物、天光、纹理和留白决定字的位置与明暗，文字层以这份规则为准：{typography}。"
+        )
+        parts.append("可用明暗、色彩、大小或笔势突出最具意义的词；双星号为可选强调标记，成图省略星号。")
+    elif style_key == "monochrome_gold":
         parts.append(f"封面采用「{style.name}」：{style.description}。影像保持黑白，金色用于标题。")
-    else:
+    elif style.inherit_project_style:
         proj_style_name = project_style(project, prompts, store).get("name", "默认画风")
         parts.append(
             f"视觉画风请融合当前项目画风「{proj_style_name}」进行统一渲染，排版布局参考「{style.name}」：{style.description}。"
         )
-    if style_key == "sky_calligraphy":
+    else:
+        parts.append(f"封面采用「{style.name}」：{style.description}。")
+    if style_key == "sky_calligraphy" and not typography:
         parts.append(
             "【晴空墨韵专属重点显示规则】画面必须保持上半部清透浅蓝天空留白（文字区）+ 下半部实景大片仰拍构图；"
             "主标题采用浓墨黑雄浑粗笔毛笔书法，若主标题中包含中文双引号“……”内的词语，必须保留双引号并以朱砂深红加大加粗高亮显示；"
@@ -854,25 +922,36 @@ def _build_cover_prompt(
         subtitle_position = ""
         if subtitle_layout["position"] == "auto":
             subtitle_position = "，放在主标题附近" if style_key == "monochrome_gold" else "，排布在主标题下方"
-        text_specs.append(f"副标题「{subtitle}」{subtitle_position}，字号小于主标题且清晰易读")
+        unit = "列" if subtitle_layout["direction"] == "vertical" else "行"
+        rendered = " / ".join(f"第{i + 1}{unit}「{line}」" for i, line in enumerate(subtitle_lines))
+        text_specs.append(f"副标题按以下文字排版：{rendered}{subtitle_position}，字号小于主标题且清晰易读")
         if subtitle_instruction := _cover_layout_instruction(subtitle_layout, "副标题"):
             text_specs.append(subtitle_instruction)
     if any(layout["direction"] != "auto" or layout["position"] != "auto"
            for layout in (title_layout, subtitle_layout)):
         parts.append("用户指定的标题方向和位置优先。主副标题留出间距，避开人物五官，文字完整留在画面内。")
-    if text_specs:
+    if typeset:
+        parts.append("只生成不含文字的底图。在所选标题位置预留空间和清晰背景。不要排印任何字、数字、标记或印章。此条优先于风格描述。")
+    elif text_specs:
         parts.append("封面文字直接由AI生图一次性精致渲染在画面中（无需后期加字）：" + "；".join(text_specs) + "。")
+    parts.append(
+        "【硬性排版安全区与边距要求】封面所有文字（主标题、副标题、分集标签）四周必须与画布边缘保持充足安全边距（左右留白至少占画宽 8%～10%，上下不得贴边）；"
+        "画面按 9:16 竖屏生成，所有文字必须完整集中在中间 3:4 居中裁切安全区内（纵向约 16%～84% 高度范围内），"
+        "严禁将文字放到最顶部或最底部边缘，确保后续居中裁剪为 3:4 封面时所有标题文字完整可见且不贴边。"
+    )
     parts.append(
         "严格禁止出现任何视频播放按钮、白色圆形播放三角形图标、博主昵称、账号头像、平台Logo、点赞图标、水印或手机边框；所有中文汉字必须工整准确无乱码错字。"
     )
     return "\n".join(parts)
 
 
-def _normalize_ai_storyboard(shots: list[Shot], text: str, *, compact: bool = False) -> list[Shot]:
+def _normalize_ai_storyboard(shots: list[Shot], text: str, *, compact: bool = False,
+                             char_range: tuple[int, int] | None = None) -> list[Shot]:
     if not shots:
         return shots
+    policy = storyboard_policy_for_text(text, compact=compact, char_range=char_range)
     end = first_sentence_end(text)
-    if shots[0].source_range != [0, end]:
+    if policy.keep_opening and shots[0].source_range != [0, end]:
         boundaries = [end]
         boundaries.extend(
             shot.source_range[1]
@@ -890,23 +969,24 @@ def _normalize_ai_storyboard(shots: list[Shot], text: str, *, compact: bool = Fa
             rebuilt.append(Shot(text=text[start:boundary], source_range=[start, boundary]))
             start = boundary
         shots = rebuilt
-    policy = storyboard_policy_for_text(text, compact=compact)
-    shots = normalize_long_shots(shots, max_chars=policy.max_shot_chars)
-    if compact:
-        normalized = normalize_short_shots(shots, min_chars=policy.min_shot_chars, max_chars=policy.max_shot_chars)
-    else:
-        normalized = normalize_short_shots(shots, max_chars=policy.max_shot_chars)
+    shots = normalize_long_shots(shots, max_chars=policy.max_shot_chars, keep_opening=policy.keep_opening)
+    minimum = policy.min_shot_chars if char_range else max(15, int(policy.min_shot_chars * 0.75))
+    normalized = normalize_short_shots(shots, min_chars=minimum, max_chars=policy.max_shot_chars,
+                                       keep_opening=policy.keep_opening)
     if "".join(shot.text for shot in normalized) != text:
         raise ValueError("自适应分镜未能完整覆盖原文，未采用本次结果")
     return normalized
 
 
-def _clamp_shots_to_range(shots: list[Shot], max_shots: int, *, max_chars: int | None = None) -> list[Shot]:
+def _clamp_shots_to_range(shots: list[Shot], max_shots: int, *, max_chars: int | None = None,
+                          keep_opening: bool = True) -> list[Shot]:
     out = list(shots)
     limit = max(1, int(max_shots))
     while len(out) > limit and len(out) > 1:
         # Keep the opening sentence independent whenever limit >= 2.
-        start_idx = 1 if (limit >= 2 and len(out) > 2) else 0
+        start_idx = 1 if keep_opening and (max_chars is not None or (limit >= 2 and len(out) > 2)) else 0
+        if start_idx >= len(out) - 1:
+            break
         best = min(
             range(start_idx, len(out) - 1),
             key=lambda i: content_char_count(out[i].text + out[i + 1].text),
@@ -1089,6 +1169,57 @@ def _jianying_options(visible=None) -> dict[str, list[dict[str, str]]]:
     }
 
 
+_COVER_STYLE_SETTINGS = (
+    "custom_cover_styles", "custom_cover_title_styles", "removed_cover_styles",
+    "default_cover_style", "cover_style_pools", "cover_style_order", "hidden_cover_styles",
+)
+
+
+def _cover_style_catalog(saved=None):
+    if saved is None:
+        saved = store.read_settings(*_COVER_STYLE_SETTINGS)
+    removed = saved.get("removed_cover_styles") or {}
+    visuals = [item for item in cover_style_options(saved.get("custom_cover_styles"))
+               if item["key"] not in removed.get("visual", [])]
+    raw_order = saved.get("cover_style_order")
+    if isinstance(raw_order, list) and raw_order:
+        by_key = {item["key"]: item for item in visuals}
+        ordered = []
+        seen = set()
+        for key in raw_order:
+            if isinstance(key, str) and key in by_key and key not in seen:
+                ordered.append(by_key[key])
+                seen.add(key)
+        ordered.extend(item for item in visuals if item["key"] not in seen)
+        visuals = ordered
+    hidden_set = {key for key in (saved.get("hidden_cover_styles") or []) if isinstance(key, str)}
+    visuals = [{**item, "hidden": item["key"] in hidden_set} for item in visuals]
+    visible_visuals = [item for item in visuals if not item["hidden"]]
+    default_candidates = visible_visuals or visuals
+    titles = [
+        *COVER_TITLE_STYLES,
+        *({**entry, "is_custom": True, "demo_url": COVER_DEMO_REFS.get(entry.get("demo_ref"), "")}
+          for entry in (saved.get("custom_cover_title_styles") or []) if isinstance(entry, dict)),
+    ]
+    default = saved.get("default_cover_style")
+    return {
+        "cover_styles": visuals,
+        "cover_title_styles": [item for item in titles if item["key"] not in removed.get("title", [])],
+        "default_cover_style": next(
+            (item["key"] for item in default_candidates if default in (item["key"], item["name"])),
+            default_candidates[0]["key"] if default_candidates else "",
+        ),
+        "cover_style_pools": saved.get("cover_style_pools") or {},
+        "cover_style_order": [item["key"] for item in visuals],
+        "hidden_cover_styles": [item["key"] for item in visuals if item["hidden"]],
+    }
+
+
+def _selected_cover_style(key, catalog):
+    item = next((item for item in catalog["cover_styles"] if item["key"] == key), None)
+    return CoverStyle(*(item[field] for field in CoverStyle._fields)) if item else resolve_cover_style("auto_style")
+
+
 @app.get("/api/meta")
 def api_meta() -> dict[str, Any]:
     categories = [{"key": k, "name": v[0]} for k, v in CATEGORIES.items()]
@@ -1098,7 +1229,7 @@ def api_meta() -> dict[str, Any]:
     return {
         "categories": categories,
         "styles": styles,
-        "cover_styles": cover_style_options(),
+        "cover_styles": _cover_style_catalog()["cover_styles"],
         "common_ratios": ["9:16", "3:4", "16:9", "4:3"],
         "resolutions": ["1K", "2K"],
         "whisper_models": whisper_models,
@@ -1106,8 +1237,21 @@ def api_meta() -> dict[str, Any]:
     }
 
 
+@lru_cache(maxsize=128)
+def _image_thumbnail(path, mtime_ns, size):
+    from PIL import Image, ImageOps
+
+    with Image.open(path) as source:
+        image = ImageOps.exif_transpose(source)
+        image.thumbnail((288, 288), Image.Resampling.LANCZOS)
+        buffer = io.BytesIO()
+        image.convert("RGB").save(buffer, format="JPEG", quality=82)
+        return buffer.getvalue()
+
+
 @app.get("/api/media")
-def api_media(request: Request, path: str = Query(..., description="Absolute local path to media file")) -> Response:
+def api_media(request: Request, path: str = Query(..., description="Absolute local path to media file"),
+              thumbnail: bool = False) -> Response:
     target = _managed_file(path, "projects", "lab", "uploads")
     if not target and (music := _shared_music_directory()):
         candidate = Path(path).resolve()
@@ -1116,10 +1260,12 @@ def api_media(request: Request, path: str = Query(..., description="Absolute loc
     if not target:
         raise HTTPException(status_code=404, detail="媒体文件不存在")
     media_type, _ = mimetypes.guess_type(str(target))
-    if not media_type or media_type == "image/svg+xml" or not media_type.startswith(("image/", "audio/", "video/")):
+    if (not media_type or media_type == "image/svg+xml"
+            or not media_type.startswith("image/" if thumbnail else ("image/", "audio/", "video/"))):
         raise HTTPException(status_code=404, detail="媒体文件格式不受支持")
     st = target.stat()
-    etag = f'W/"{st.st_mtime_ns}-{st.st_size}"'
+    variant = "-thumb" if thumbnail else ""
+    etag = f'W/"{st.st_mtime_ns}-{st.st_size}{variant}"'
     cache_headers = {
         "X-Content-Type-Options": "nosniff",
         "ETag": etag,
@@ -1127,6 +1273,14 @@ def api_media(request: Request, path: str = Query(..., description="Absolute loc
     }
     if request.headers.get("if-none-match") == etag:
         return Response(status_code=304, headers=cache_headers)
+    if thumbnail:
+        from PIL import Image
+
+        try:
+            image = _image_thumbnail(target, st.st_mtime_ns, st.st_size)
+        except (OSError, ValueError, Image.DecompressionBombError) as exc:
+            raise HTTPException(status_code=404, detail="无法读取图片缩略图") from exc
+        return Response(image, media_type="image/jpeg", headers=cache_headers)
     return FileResponse(path=str(target), media_type=media_type, headers=cache_headers)
 
 
@@ -1140,6 +1294,14 @@ def _project_list_snapshot(pid, serialized):
     summary = {key: data[key] for key in (
         "title", "book_name", "category", "width", "height", "ratio", "updated", "source_url",
     ) if key in data}
+    intake = data.get("intake_info")
+    if isinstance(intake, dict):
+        source_description = next((
+            value.strip() for key in ("description", "text")
+            if isinstance(value := intake.get(key), str) and value.strip()
+        ), "")
+        description = " ".join(source_description.split())
+        summary["source_description_preview"] = description[:20] + ("…" if len(description) > 20 else "")
     project = None
     try:
         # The list never mutates a decoded snapshot.
@@ -1157,7 +1319,13 @@ _cached_project_list_snapshot = lru_cache(maxsize=512)(_project_list_snapshot)
 
 @app.get("/api/projects")
 def api_list_projects() -> dict[str, Any]:
-    return {"projects": _project_list_rows(store.list_project_snapshots())}
+    costs = model_costs.CostSummaries(store)
+    return {"projects": _project_list_rows(store.list_project_snapshots(), costs=costs), "cost": costs.overall()}
+
+
+@app.get("/api/project-links")
+def api_project_links() -> dict[str, Any]:
+    return {"projects": store.project_links()}
 
 
 @app.get("/api/projects/page")
@@ -1168,8 +1336,10 @@ def api_page_projects(
     include_preflight: bool = Query(True),
 ) -> dict[str, Any]:
     snapshots, current_page, total = store.page_project_snapshots(page, page_size, q.strip())
+    costs = model_costs.CostSummaries(store)
     return {
-        "projects": _project_list_rows(snapshots, include_preflight=include_preflight),
+        "projects": _project_list_rows(snapshots, include_preflight=include_preflight, costs=costs),
+        "cost": costs.overall(),
         "page": current_page,
         "page_size": page_size,
         "total": total,
@@ -1177,8 +1347,16 @@ def api_page_projects(
     }
 
 
-def _project_list_rows(snapshots, *, include_preflight=True):
+def _project_list_rows(snapshots, *, include_preflight=True, costs=None):
     rows: list[dict[str, Any]] = []
+    copy_progress = store.copy_store.linked_project_progress([row["id"] for row in snapshots])
+    resolved_progress = {}
+    for entries in copy_progress.values():
+        for entry in entries:
+            document_id = entry["id"]
+            if document_id not in resolved_progress:
+                resolved_progress[document_id], _ = resolve_copy_progress(store, tasks, document_id, entry["progress"])
+            entry["progress"] = resolved_progress[document_id]
     cached_file_exists = cache(_file_exists)
     model_input = cache(bridge.material_model_input)
     cached_style_input = cache(bridge.material_style_input)
@@ -1198,6 +1376,7 @@ def _project_list_rows(snapshots, *, include_preflight=True):
     for r in snapshots:
         data = {}
         shots = []
+        thumbnail_url = ""
         try:
             serialized = r["data"]
             # Cache only small snapshots and keep all settings and disk checks request-local.
@@ -1207,6 +1386,7 @@ def _project_list_rows(snapshots, *, include_preflight=True):
             data, project, issues = read_snapshot(r["id"], serialized)
             if project is not None:
                 shots = project.shots
+                thumbnail_url = _project_cover_thumbnail(project, r["cover_json"])
             blockers = list(issues) if issues else None
             if blockers is None and include_preflight:
                 blockers = _draft_blockers(project, r, file_exists, material_inputs, validate_export)
@@ -1235,15 +1415,44 @@ def _project_list_rows(snapshots, *, include_preflight=True):
                 "shot_count": len(shots),
                 "img_done": img_done,
                 "audio_done": audio_done,
+                "cover_thumbnail_url": thumbnail_url,
+                "book_recreation": copy_progress.get(r["id"], []),
+                "cost": costs.project(r["id"]) if costs else None,
                 "updated": upd_val,
                 "updated_at": upd_val,
                 "source_url": str(data.get("source_url") or ""),
+                "source_description_preview": data.get("source_description_preview", ""),
                 "video_url": str(data.get("source_url") or ""),
                 "data_warning": "画布数据有误，请打开项目检查" if invalid_canvas else "",
                 "export_blockers": blockers,
             }
         )
     return rows
+
+
+@app.get("/api/costs/projects/{pid}")
+def api_project_cost(pid: str):
+    return _project_cost(_load_project_or_404(pid))
+
+
+def _project_cover_thumbnail(project, saved_cover):
+    try:
+        state = _normalize_cover_state(project, json.loads(saved_cover) if saved_cover else {})
+    except (ValueError, TypeError):
+        state = _normalize_cover_state(project, {})
+    active = _find_cover(state["history"], state["active"])
+    info = project.intake_info if isinstance(project.intake_info, dict) else {}
+    folder = store.project_dir(project).resolve()
+    legacy = folder / "cover" / "cover.png"
+    candidates = ((active["path"] if active else "", "cover"), (str(legacy), "cover"),
+                  (info.get("cover_local_path"), "source"))
+    for raw, directory in candidates:
+        if isinstance(raw, str) and raw and (path := _managed_file(raw, "projects")) and path.is_relative_to(folder / directory):
+            try:
+                return f"{_media_url_for(path)}&v={path.stat().st_mtime_ns}&thumbnail=true"
+            except OSError:
+                continue
+    return ""
 
 
 def _draft_bgm_issues(project: Project, *, file_exists=_file_exists) -> tuple[bool, bool]:
@@ -1301,8 +1510,12 @@ def _draft_blockers(project, row, file_exists, material_inputs, validate_export)
 ALLOWED_PROJECT_FIELDS = {
     "title",
     "book_name",
+    "book_author",
+    "parent_project_id",
     "source_url",
     "intake_info",
+    "video_description",
+    "video_tags",
     "comment_guide",
     "comment_template_id",
     "person_name",
@@ -1322,7 +1535,10 @@ ALLOWED_PROJECT_FIELDS = {
     "tts_profile_id",
     "voice_id",
     "speed",
+    "timeline_speed",
     "split_mode",
+    "storyboard_shot_min_chars",
+    "storyboard_shot_max_chars",
     "original_text",
     "working_text",
     "shots",
@@ -1430,6 +1646,8 @@ def _resolve_alias_value(
 
 def _normalize_shot_dict(item: dict[str, Any], existing: Shot | None = None) -> dict[str, Any]:
     data = dict(item)
+    if existing is not None:
+        data.setdefault("timeline_speed", existing.timeline_speed)
     for alias_key, canon_key in SHOT_ALIAS_PAIRS:
         cur = getattr(existing, canon_key, None) if existing is not None else None
         found, val = _resolve_alias_value(data, alias_key, canon_key, cur)
@@ -1453,6 +1671,13 @@ def _normalize_shot_dict(item: dict[str, Any], existing: Shot | None = None) -> 
 
 def _apply_project_updates(p: Project, payload: dict[str, Any]) -> None:
     normalized = dict(payload)
+    shot_range_keys = ("storyboard_shot_min_chars", "storyboard_shot_max_chars")
+    if any(key in normalized for key in shot_range_keys):
+        minimum, maximum = (normalized.get(key, getattr(p, key)) for key in shot_range_keys)
+        if type(minimum) is not int or type(maximum) is not int or (
+            (minimum, maximum) != (0, 0) and not (15 <= minimum <= 180 and 20 <= maximum <= 200 and minimum <= maximum)
+        ):
+            raise HTTPException(status_code=400, detail="自定义单镜范围须为最少 15～180 字、最多 20～200 字，且最少不大于最多")
 
     # Resolve bi-directional field aliases
     for canon_key, aliases in _PROJECT_FIELD_ALIASES.items():
@@ -1467,7 +1692,7 @@ def _apply_project_updates(p: Project, payload: dict[str, Any]) -> None:
                 normalized[field] = _positive_int(normalized[field])
             except (TypeError, ValueError, OverflowError) as exc:
                 raise HTTPException(status_code=400, detail=f"{field} 必须为正整数") from exc
-    for field in ("title", "book_name", "source_url", "original_text", "working_text",
+    for field in ("title", "book_name", "book_author", "parent_project_id", "source_url", "original_text", "working_text", "video_description",
                   "image_profile_id", "tts_profile_id", "voice_id", "ratio", "resolution"):
         if field in normalized and not isinstance(normalized[field], str):
             raise HTTPException(status_code=400, detail=f"{field} 必须为文本")
@@ -1476,6 +1701,10 @@ def _apply_project_updates(p: Project, payload: dict[str, Any]) -> None:
         raise HTTPException(status_code=400, detail="分镜必须为对象列表")
     if "pronunciation_map" in normalized:
         normalized["pronunciation_map"] = normalize_pronunciation_map(normalized["pronunciation_map"])
+    if "video_tags" in normalized:
+        if not isinstance(normalized["video_tags"], list):
+            raise HTTPException(status_code=400, detail="话题标签必须为列表")
+        normalized["video_tags"] = book_recreation.normalize_video_tags(normalized["video_tags"])
 
     # Handle orientation <-> width/height
     if "orientation" in payload and payload["orientation"] in ("landscape", "portrait"):
@@ -1503,6 +1732,8 @@ def _apply_project_updates(p: Project, payload: dict[str, Any]) -> None:
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
     had_shots = bool(p.shots)
+    if "title" in normalized and normalized["title"] != p.title:
+        p.auto_title = False
     if had_shots and not p.storyboard_text_hash and p.working_text != normalized.get("working_text", p.working_text):
         p.storyboard_text_hash = digest(p.working_text)
     existing_by_id = {str(s.id): s for s in p.shots}
@@ -1601,6 +1832,25 @@ def _prepare_book_recreation(project, payload):
         }
 
 
+def _ensure_dated_project_dir(project) -> str:
+    if copy_library.is_copy_document(project.id):
+        return ""
+    existing = str(store.setting(f"studio_archive_dir:{project.id}", "") or "").strip()
+    custom_root = str(store.setting(f"studio_archive_root:{project.id}", "") or "").strip()
+    root = Path(custom_root) if custom_root else Path(store.setting("archive_root", "") or _default_archive_root())
+    created_dir = ensure_project_archive_directory(
+        root,
+        project.title,
+        created_at=getattr(project, "created", ""),
+        project_id=project.id,
+        existing_dir=existing,
+    )
+    resolved = str(created_dir)
+    if resolved != existing:
+        store.set_setting(f"studio_archive_dir:{project.id}", resolved)
+    return resolved
+
+
 @app.post("/api/projects")
 def api_create_project(payload: dict[str, Any] = Body(default_factory=dict)) -> dict[str, Any]:
     p = Project()
@@ -1614,6 +1864,8 @@ def api_create_project(payload: dict[str, Any] = Body(default_factory=dict)) -> 
         p._pending_studio_settings = {**getattr(p, "_pending_studio_settings", {}),
                                       "studio_disclaimer_opacity": _validated_disclaimer_opacity(payload["disclaimer_opacity"])}
     store.save(p)
+    if p.title and p.title != "未命名项目":
+        _ensure_dated_project_dir(p)
     return {"project": _project_payload(p)}
 
 
@@ -1674,6 +1926,7 @@ def api_update_project(pid: str, payload: dict[str, Any] = Body(...)) -> dict[st
         p._structure_warnings = []
     p.touch()
     store.save(p)
+    _ensure_dated_project_dir(p)
     return {"project": _project_payload(p)}
 
 
@@ -1841,22 +2094,45 @@ DEFAULT_JIANYING_PRESETS: list[dict[str, Any]] = [
 ]
 
 
+def _all_default_comment_templates() -> list[dict[str, str]]:
+    existing_ids = {t["id"] for t in ENHANCED_COMMENT_TEMPLATES}
+    base = [{**t, "category": t.get("category") or "showcase_no_cart"} for t in ENHANCED_COMMENT_TEMPLATES]
+    return base + [dict(t) for t in DEFAULT_COMMENT_TEMPLATES if t["id"] not in existing_ids]
+
+
 def _load_all_comment_templates() -> list[dict[str, str]]:
-    return store.comment_templates(ENHANCED_COMMENT_TEMPLATES)
+    return store.comment_templates(_all_default_comment_templates())
 
 
 def _comment_template_fields(item: dict[str, Any]) -> dict[str, str]:
-    return {key: str(item.get(key) or "").strip() for key in ("name", "content")}
+    out = {key: str(item.get(key) or "").strip() for key in ("name", "content")}
+    cat = str(item.get("category") or "").strip()
+    if cat:
+        out["category"] = cat
+    return out
 
 
 def _render_comment_guide_enhanced(
-    content: str, *, book_name: str = "", title: str = "", person_name: str = ""
+    content: str,
+    *,
+    book_name: str = "",
+    title: str = "",
+    person_name: str = "",
+    author: str = "",
+    edition: str = "",
+    episode_title: str = "",
 ) -> str:
     b = (book_name or "").strip()
     b_dot = "·".join(list(b)) if b else ""
     b_dash = "-".join(list(b)) if b else ""
     txt = str(content or "")
-    txt = txt.replace("{book_name_dot}", b_dot).replace("{book_name_dash}", b_dash)
+    txt = (
+        txt.replace("{book_name_dot}", b_dot)
+        .replace("{book_name_dash}", b_dash)
+        .replace("{author}", (author or "").strip())
+        .replace("{edition}", (edition or "").strip())
+        .replace("{episode_title}", (episode_title or "").strip())
+    )
     return render_comment_guide(txt, book_name=b, title=title, person_name=person_name)
 
 
@@ -1886,7 +2162,7 @@ def _load_jianying_presets() -> list[dict[str, Any]]:
     return [_normalize_jianying_preset(item, legacy=True) for item in items if isinstance(item, dict)]
 
 
-LLM_ROLES = ("copy", "recreation_review", "recreation_write", "storyboard", "calibration")
+LLM_ROLES = ("copy", "recreation_review", "recreation_write", "routine", "storyboard", "calibration")
 COPY_REWRITE_ROUND_ROLES = ("copy_rewrite_r1", "copy_rewrite_r2", "copy_rewrite_r3", "copy_rewrite_r4")
 
 
@@ -1969,6 +2245,19 @@ def _recreation_stage_profile(proj: Project, role: str, copy_cfg: dict[str, Any]
     return copy_cfg
 
 
+def _get_routine_llm_profile(proj: Project | None = None) -> dict[str, Any]:
+    """Resolve light routine task LLM: routine -> recreation_review -> copy -> system default."""
+    for role in ("routine", "recreation_review", "copy"):
+        provider = str(store.setting(f"{role}_llm_provider_id", "") or "").strip()
+        model = str(store.setting(f"{role}_llm_model", "") or "").strip()
+        if provider and model:
+            try:
+                return bridge.resolve_model("llm", f"{provider}::{model}")
+            except ValueError:
+                pass
+    return _get_project_llm_profile(proj, role="copy")
+
+
 def _subtitle_llm_profile(profile_id="", model="", project=None):
     if profile_id or "::" in model:
         return _subtitle_calibration_profile(profile_id, model)
@@ -2019,8 +2308,19 @@ def _selected_cover(project, state=None):
     if not state.get("first_frame"):
         return None
     active = _find_cover(state["history"], state["active"])
-    path = _managed_file(active["path"], "projects") if active else None
-    if path and path.is_relative_to(store.project_dir(project).resolve() / "cover"):
+    if not active:
+        return None
+    cover_dir = store.project_dir(project).resolve() / "cover"
+    if str(getattr(project, "ratio", "") or "").strip() == "3:4":
+        path_3x4 = _managed_file(active.get("path_3x4"), "projects") if active.get("path_3x4") else None
+        if path_3x4 and path_3x4.is_relative_to(cover_dir):
+            return path_3x4
+        base_path = _managed_file(active.get("path"), "projects")
+        if base_path and base_path.is_relative_to(cover_dir):
+            dest_3x4 = base_path.with_name(f"{base_path.stem}-3x4.png")
+            return crop_cover_to_3x4(base_path, dest_3x4)
+    path = _managed_file(active["path"], "projects")
+    if path and path.is_relative_to(cover_dir):
         return path
     raise ValueError("选作首帧的封面已丢失，请重新选择或关闭首帧")
 
@@ -2233,7 +2533,17 @@ async def _recognize_cover_titles_from_image(
             ],
         }
         api = API(store, cfg, token)
-        data = await _limited("text", api.request, "POST", "chat/completions", json=body)
+        current = bridge.active_task.get()
+        aid = store.attempt("llm", f"{current['project_id']}/intake-ocr",
+                            {"model": cfg["model"], "image_hash": digest(b64)}, cfg["id"]) if current else None
+        try:
+            data = await _limited("text", api.request, "POST", "chat/completions", json=body)
+        except Exception as exc:
+            if aid:
+                api.record_error(aid, exc)
+            raise
+        if aid:
+            store.update_attempt(aid, "succeeded", usage=data.get("usage"), request_id=data.get("id"))
         txt = str((((data.get("choices") or [{}])[0]).get("message") or {}).get("content") or "").strip()
         st, ed = txt.find("{"), txt.rfind("}")
         if st >= 0 and ed > st:
@@ -2316,6 +2626,7 @@ async def _format_text_paragraphs_ai(
     token: Any = None,
     llm_model_spec: str = "",
     force: bool = False,
+    role: str = "copy",
 ) -> tuple[str, bool]:
     """Format raw copy into clean paragraphs via AI (fallback to deterministic rules). Returns (formatted, used_ai)."""
     raw = str(text or "").strip()
@@ -2326,7 +2637,7 @@ async def _format_text_paragraphs_ai(
         if len(existing) >= 2 and max(len(p) for p in existing) <= 260:
             return "\n\n".join(existing), False
     try:
-        cfg = _get_project_llm_profile(proj, llm_model_spec)
+        cfg = _get_project_llm_profile(proj, llm_model_spec, role=role)
         llm_api = API(store, cfg, token, lambda _m: None)
         out = (await _limited("text", llm_api.llm, PARAGRAPH_FORMAT_SYSTEM_PROMPT, raw, proj.id + "/paragraph")).strip()
         if out and _paragraph_content_preserved(raw, out):
@@ -2355,32 +2666,81 @@ def _paragraph_content_preserved(source: str, formatted: str) -> bool:
     return position == len(original)
 
 
+def _share_links(text):
+    return re.findall(r"https?://[^\s，。；）>、,;<>\"“”]+", text.strip(), re.IGNORECASE)
+
+
+@app.post("/api/projects/batch-intake")
+async def api_batch_project_intake(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+    text = payload.get("links")
+    if not isinstance(text, str) or len(text) > 100_000:
+        raise HTTPException(status_code=400, detail="请粘贴视频分享链接")
+    lines = [(number, line.strip()) for number, line in enumerate(text.splitlines(), 1) if line.strip()]
+    if not 1 <= len(lines) <= 30:
+        raise HTTPException(status_code=400, detail="一次可添加 1～30 个项目")
+    rows = []
+    for number, line in lines:
+        row = {"line": number}
+        rows.append(row)
+        urls = _share_links(line)
+        if len(urls) != 1:
+            row["error"] = "每行请填写一个有效的视频链接"
+            continue
+        try:
+            has_host = bool(urlsplit(urls[0]).hostname)
+        except ValueError:
+            has_host = False
+        if not has_host:
+            row["error"] = "视频链接无效"
+            continue
+        project = Project(title=f"待抓取项目（第 {number} 行）", auto_title=True, source_url=urls[0])
+        try:
+            await asyncio.to_thread(store.save, project)
+            row["project_id"] = project.id
+            task = await api_project_intake(project.id, {"step": "fetch", "cover_ocr": False})
+            row.update(task_id=task["task_id"], status=task["status"])
+        except bridge.TaskBusy:
+            row["error"] = "项目已创建，队列暂满，请打开项目单独抓取"
+        except (OSError, sqlite3.Error, ProjectDataError):
+            _ops_logger.exception("Could not create batch intake project at line %s", number)
+            row["error"] = "项目保存失败"
+    return {"rows": rows}
+
+
 @app.post("/api/projects/{pid}/intake")
 async def api_project_intake(pid: str, payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
     p = _load_project_or_404(pid)
-    share_url = str(payload.get("share_url") or payload.get("video_url") or p.source_url or "").strip()
-    url_match = re.search(r"https?://[^\s，。；）>]+", share_url, re.IGNORECASE)
-    if url_match:
-        share_url = url_match.group()
+    original_links = _share_links(p.source_url)
+    urls = _share_links(str(payload.get("share_url") or payload.get("video_url") or p.source_url or ""))
+    share_url = urls[0] if urls else ""
+    allowed_sources = {original_links[0] if original_links else p.source_url.strip(), share_url}
     step_mode = str(payload.get("step") or "all").strip().lower()
     if step_mode not in ("all", "fetch", "asr", "calibrate"):
         step_mode = "all"
     force_fetch = bool(payload.get("force_fetch", False))
-    if step_mode in ("all", "fetch", "asr") and not url_match:
+    if step_mode in ("all", "fetch", "asr") and not share_url:
         raise HTTPException(status_code=400, detail="请先输入有效的视频分享链接")
-    asr_engine = str(payload.get("asr_engine") or "local_whisper").strip().lower()
+    default_asr = str(store.setting("default_asr_engine", "local_whisper") or "local_whisper").strip().lower()
+    asr_engine = str(payload.get("asr_engine") or default_asr).strip().lower()
     if asr_engine not in ("local_whisper", "doubao"):
         asr_engine = "local_whisper"
-    ai_calibrate = bool(payload.get("ai_calibrate", True))
+    ai_calibrate = bool(payload.get("ai_calibrate", store.setting("intake_ai_calibrate", asr_engine == "local_whisper")))
     llm_model_spec = str(payload.get("llm_model") or "").strip()
-    vision_model = str(payload.get("vision_model") or "").strip()
+    vision_model = str(payload.get("vision_model", store.setting("intake_vision_model", "")) or "").strip()
+
+    def check_source(project):
+        links = _share_links(project.source_url)
+        if (links[0] if links else project.source_url.strip()) not in allowed_sources:
+            raise ValueError("视频链接已更换，请对新链接重新抓取")
 
     async def work(token, update):
-        proj = p
+        proj = _load_project_or_404(pid)
+        check_source(proj)
         proj_dir = store.project_dir(proj)
         src_dir = proj_dir / "source" / digest(share_url)[:24]
         src_dir.mkdir(parents=True, exist_ok=True)
         existing_info = dict(proj.intake_info) if isinstance(proj.intake_info, dict) else {}
+        applied_refs = model_costs.clean_refs(existing_info.get("transcription_cost_attempts"))
         if existing_info.get("share_url") != share_url:
             existing_info = {}
         has_cached_fetch = (
@@ -2411,7 +2771,9 @@ async def api_project_intake(pid: str, payload: dict[str, Any] = Body(...)) -> d
             # Recognize cover main & sub titles if cover_url exists and not yet recognized
             cover_url = str(info.get("cover_url") or "").strip()
             if cover_url and (force_fetch or not info.get("cover_main_title")):
-                update("① 正在下载封面并识别封面主/副标题…", stage=0, percent=28)
+                recognize_cover = payload.get("cover_ocr") is not False
+                update("① 正在下载封面并识别封面主/副标题…" if recognize_cover else "① 正在下载视频封面…",
+                       stage=0, percent=28)
                 cover_file = src_dir / "source_cover.jpg"
                 info["cover_ocr_status"] = "download_failed"
                 try:
@@ -2425,37 +2787,55 @@ async def api_project_intake(pid: str, payload: dict[str, Any] = Body(...)) -> d
                         if cresp.status_code < 400 and cresp.content:
                             cover_file.write_bytes(cresp.content)
                             info["cover_local_path"] = str(cover_file)
-                            cm, cs, status = await _recognize_cover_titles_from_image(cover_file, token, vision_model)
-                            info["cover_ocr_status"] = status
-                            if cm:
-                                info["cover_main_title"] = cm
-                            if cs:
-                                info["cover_sub_title"] = cs
+                            if recognize_cover:
+                                cm, cs, status = await _recognize_cover_titles_from_image(cover_file, token, vision_model)
+                                info["cover_ocr_status"] = status
+                                if cm:
+                                    info["cover_main_title"] = cm
+                                if cs:
+                                    info["cover_sub_title"] = cs
+                            else:
+                                info["cover_ocr_status"] = "skipped"
                 except bridge.Cancelled:
                     raise
                 except Exception:
                     pass
 
             info_clean = {k: v for k, v in info.items() if k not in ("raw", "headers")}
+            if applied_refs:
+                info_clean["transcription_cost_attempts"] = applied_refs
+            if existing_info.get("pending_transcript"):
+                info_clean["pending_transcript"] = existing_info["pending_transcript"]
+                info_clean["pending_transcription_cost_attempts"] = model_costs.clean_refs(
+                    existing_info.get("pending_transcription_cost_attempts")
+                )
             auto_cat_key, auto_cat_name = classify_video_category(
                 info_clean.get("title", ""), info_clean.get("text", ""), info_clean.get("tags") or []
             )
             info_clean.update(auto_category=auto_cat_key, auto_category_name=auto_cat_name)
             atomic_json(src_dir / "video_info.json", info_clean)
-            proj.source_url = share_url
-            proj.intake_info = info_clean
-            if proj.auto_title and info_clean.get("title"):
-                proj.title = str(info_clean["title"])[:40]
-            proj.touch()
-            store.save(proj)
+            def apply_fetch(latest):
+                check_source(latest)
+                latest.source_url = share_url
+                latest.intake_info = info_clean
+                if latest.auto_title and info_clean.get("title"):
+                    latest.title = str(info_clean["title"])[:40]
+
+            proj = _save_scoped_result(pid, apply_fetch)
+            allowed_sources.intersection_update({share_url})
             if step_mode == "fetch":
-                update("视频信息与封面标题抓取完成", stage=4, percent=100)
+                update("视频基本信息已抓取" if payload.get("cover_ocr") is False else "视频信息与封面标题抓取完成",
+                       stage=4, percent=100)
                 return {"project": _project_payload(proj), "intake_info": info_clean}
 
         # ── STAGE 2: ASR Transcription (local_whisper or doubao) ──
         transcript = str(existing_info.get("pending_transcript") or proj.original_text or "").strip()
+        transcript_refs = model_costs.clean_refs(
+            existing_info.get("pending_transcription_cost_attempts") if existing_info.get("pending_transcript") else applied_refs
+        )
         used_engine = asr_engine
         if step_mode in ("all", "asr"):
+            transcript_refs = []
             media_url_src = str(info.get("asr_url") or info.get("audio_url") or info.get("video_url") or "").strip()
             if not media_url_src:
                 raise ValueError("尚无已抓取的视频直链，请先点击「仅抓取视频信息」")
@@ -2485,9 +2865,11 @@ async def api_project_intake(pid: str, payload: dict[str, Any] = Body(...)) -> d
                 token.check()
                 whisper_url, whisper_model = _whisper_configuration()
                 update(f"③ 正在调用本地 GPU Whisper ({whisper_model}) 极速转写…", stage=2, percent=55)
-                asr_res = await transcribe_local_whisper_chunked(
+                asr_res = await _project_local_whisper(
+                    pid + "/intake-asr",
                     media_file,
                     base_url=whisper_url,
+                    transcription_path=_whisper_transcription_path(),
                     model=whisper_model,
                     language="zh",
                     token=token,
@@ -2502,15 +2884,18 @@ async def api_project_intake(pid: str, payload: dict[str, Any] = Body(...)) -> d
                     token,
                     lambda msg: update(msg, stage=2, percent=70),
                     project_dir=proj_dir,
+                    project_id=pid,
                 )
                 transcript = str(asr_out.get("text") or "").strip()
+                if asr_out.get("attempt_id"):
+                    transcript_refs.append(asr_out["attempt_id"])
             token.check()
             if not transcript:
                 raise ValueError("本次转写没有识别到有效文案")
 
         # ── STAGE 3: AI Calibration ──
         should_calibrate = (step_mode == "calibrate") or (
-            step_mode == "all" and asr_engine == "local_whisper" and ai_calibrate
+            step_mode == "all" and ai_calibrate
         )
         calibrated_ok = False
         raw_transcript = transcript
@@ -2525,7 +2910,7 @@ async def api_project_intake(pid: str, payload: dict[str, Any] = Body(...)) -> d
                     f"视频标题：{info.get('title', '')}",
                     f"封面主标题：{info.get('cover_main_title', '')}",
                     f"封面副标题：{info.get('cover_sub_title', '')}",
-                    f"视频简介：{info.get('text', '')}",
+                    f"视频简介：{video_reference(info)['description']}",
                     f"标签：{', '.join(info.get('tags') or [])}",
                     "",
                     "待校准的原始口播识别文本：",
@@ -2545,9 +2930,12 @@ async def api_project_intake(pid: str, payload: dict[str, Any] = Body(...)) -> d
         # Ensure paragraph formatting regardless of ASR engine / calibration mode
         if transcript:
             update("④ 正在整理原始文案自然段…", stage=3, percent=94)
-            transcript, _used_ai_para = await _format_text_paragraphs_ai(
-                proj, transcript, token=token, llm_model_spec=llm_model_spec, force=False
-            )
+            if should_calibrate:
+                transcript, _used_ai_para = await _format_text_paragraphs_ai(
+                    proj, transcript, token=token, llm_model_spec=llm_model_spec, role="calibration"
+                )
+            else:
+                transcript = _rule_format_paragraphs(transcript)
 
         transcript_file = src_dir / "asr_transcript.txt"
         transcript_file.write_text(raw_transcript, encoding="utf-8")
@@ -2564,22 +2952,34 @@ async def api_project_intake(pid: str, payload: dict[str, Any] = Body(...)) -> d
         if calibrated_ok:
             info_clean["transcript_reference"] = raw_transcript
             info_clean["transcript_flags"] = _copy_review_flags(raw_transcript, transcript, proj.book_name, proj.person_name)
-        if calibrated_ok or proj.original_text.strip() or proj.working_text.strip() or proj.shots:
-            info_clean["pending_transcript"] = transcript
-        else:
-            proj.original_text = proj.working_text = transcript
-            info_clean.pop("pending_transcript", None)
-        atomic_json(src_dir / "video_info.json", info_clean)
+        current = bridge.active_task.get() or {}
+        transcript_refs = list(dict.fromkeys([*transcript_refs, *current.get("transcription_attempts", [])]))
 
-        if share_url:
-            proj.source_url = share_url
-        proj.intake_info = info_clean
-        proj.touch()
-        store.save(proj)
+        def apply_transcript(latest):
+            check_source(latest)
+            latest_info = dict(info_clean)
+            if calibrated_ok or latest.original_text.strip() or latest.working_text.strip() or latest.shots:
+                latest_info["pending_transcript"] = transcript
+                latest_info["pending_transcription_cost_attempts"] = transcript_refs
+                latest_info["transcription_cost_attempts"] = applied_refs
+            else:
+                latest.original_text = latest.working_text = transcript
+                latest_info.pop("pending_transcript", None)
+                latest_info.pop("pending_transcription_cost_attempts", None)
+                latest_info["transcription_cost_attempts"] = transcript_refs
+            if share_url:
+                latest.source_url = share_url
+            latest.intake_info = latest_info
+
+        proj = _save_scoped_result(pid, apply_transcript)
+        atomic_json(src_dir / "video_info.json", proj.intake_info)
         update("⑤ 视频解析与口播识别完成", stage=4, percent=100)
-        return {"project": _project_payload(proj), "intake_info": info_clean}
+        return {"project": _project_payload(proj), "intake_info": proj.intake_info}
 
-    rec = tasks.submit("intake", work, project_id=pid, initial_message="正在处理视频链接与口播文案…")
+    operation = digest([share_url, step_mode, force_fetch, asr_engine, ai_calibrate, llm_model_spec, vision_model,
+                        payload.get("cover_ocr")])[:24]
+    rec = tasks.submit("intake", work, project_id=pid, lane="intake", operation=f"{step_mode}:{operation}",
+                       initial_message="等待抓取视频基本信息…" if step_mode == "fetch" else "等待处理视频链接与口播文案…")
     return _task_submission(rec)
 
 
@@ -2604,13 +3004,16 @@ async def api_project_format_paragraphs(pid: str, payload: dict[str, Any] = Body
 
 
 @app.post("/api/projects/{pid}/intake/apply")
-def api_apply_intake(pid: str) -> dict[str, Any]:
+def api_apply_intake(pid: str, payload: dict[str, Any] = Body(default_factory=dict)) -> dict[str, Any]:
     project = _load_project_or_404(pid)
+    if payload.get("updated") and payload["updated"] != project.updated:
+        raise bridge.ProjectConflict()
     info = dict(project.intake_info)
     transcript = str(info.pop("pending_transcript", "") or "").strip()
     if not transcript or info.get("share_url") != project.source_url:
         raise HTTPException(status_code=409, detail="没有与当前链接匹配的待应用文案")
     project.original_text = transcript
+    info["transcription_cost_attempts"] = info.pop("pending_transcription_cost_attempts", [])
     if not project.working_text.strip() and not project.shots:
         project.working_text = transcript
     project.intake_info = info
@@ -3108,7 +3511,7 @@ def _copy_review_flags(before, after, *known_terms):
 
 
 @app.post("/api/projects/{pid}/copy/recreate")
-@queue_dispatch.operation("book_recreation", "mode source_mode regenerate stage previous_task_id edited_draft quick_tune publish_data")
+@queue_dispatch.operation("book_recreation", "mode source_mode regenerate stage previous_task_id edited_draft quick_tune patch_mode fix_items publish_data")
 async def api_project_book_recreation(pid: str, payload: dict[str, Any] = Body(default_factory=dict)):
     mode = payload.get("mode", "recreate")
     source_mode = payload.get("source_mode", "original")
@@ -3128,6 +3531,9 @@ async def api_project_book_recreation(pid: str, payload: dict[str, Any] = Body(d
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     regenerate = payload.get("regenerate") is True
     reuse_outline = payload.get("reuse_outline") is True
+    patch_mode = str(payload.get("patch_mode") or "").strip()
+    structured_fix_items = book_recreation.normalize_fix_items(payload.get("fix_items"))
+    fix_items = [item["instruction"] for item in structured_fix_items]
     edited_draft = payload.get("edited_draft")
     if edited_draft is not None:
         if stage != "draft_review" or not isinstance(edited_draft, dict):
@@ -3150,9 +3556,11 @@ async def api_project_book_recreation(pid: str, payload: dict[str, Any] = Body(d
         cfg = _get_project_llm_profile(project, role="copy")
         review_cfg = _recreation_stage_profile(project, "recreation_review", cfg)
         write_cfg = _recreation_stage_profile(project, "recreation_write", cfg)
+        routine_cfg = _get_routine_llm_profile(project)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     signature = book_recreation.input_signature(project, source_mode, brief, cfg)
+    content_sig = book_recreation.content_signature(project, source_mode, brief)
     source_sig = book_recreation.source_signature(source)
     previous = None
     required = None if quick_tune else {"outline": "source_review", "write_draft": "outline", "draft_review": "draft"}.get(stage)
@@ -3192,7 +3600,7 @@ async def api_project_book_recreation(pid: str, payload: dict[str, Any] = Body(d
 
     task_ref = [""]
 
-    def _save_progress(report_data, *, task_id="", task_status="succeeded", persist_partial=False):
+    def _save_progress(report_data, *, task_id="", task_status="succeeded", publish=None):
         if copy_library.is_copy_document(pid):
             tid = task_id or task_ref[0]
             prev_prog = store.setting(f"{copy_library.PROGRESS}:{pid}", None) or {}
@@ -3202,8 +3610,10 @@ async def api_project_book_recreation(pid: str, payload: dict[str, Any] = Body(d
                 last_succeeded_task_id=prev_last,
             )
             store.set_setting(f"{copy_library.PROGRESS}:{pid}", prog)
-            if (task_status == "succeeded" or persist_partial) and isinstance(report_data, dict):
+            if isinstance(report_data, dict):
                 store.set_setting(f"{copy_library.LATEST_REPORT}:{pid}", {**report_data, "task_id": tid})
+        if publish:
+            publish(checkpoint=report_data)
 
     def _restore_progress_on_error():
         if not copy_library.is_copy_document(pid):
@@ -3229,29 +3639,46 @@ async def api_project_book_recreation(pid: str, payload: dict[str, Any] = Body(d
         store.set_setting(f"{copy_library.PROGRESS}:{pid}", restored)
 
     async def work(token, update):
+        source_context = model_costs.recreation_source.set((
+            book_recreation.source_signature(source),
+            model_costs.clean_refs((project.intake_info or {}).get("transcription_cost_attempts")),
+        ))
         try:
             return await _work_inner(token, update)
         except Exception:
             _restore_progress_on_error()
             raise
+        finally:
+            model_costs.recreation_source.reset(source_context)
 
     async def _work_inner(token, update):
         review_api = API(store, review_cfg, token, lambda msg: update(msg))
         write_api = write_cfg is review_cfg and review_api or API(store, write_cfg, token, lambda msg: update(msg))
+        routine_api = routine_cfg is review_cfg and review_api or API(store, routine_cfg, token, lambda msg: update(msg))
         context = {"book_name": project.book_name, "category": project.category, "brief": brief}
+        intake = project.intake_info if isinstance(project.intake_info, dict) else {}
+        reference = intake.get("source_video") if copy_library.is_copy_document(pid) else video_reference(intake)
+        if isinstance(reference, dict) and (reference.get("description") or reference.get("tags")):
+            context["reference_video"] = {
+                "description": str(reference.get("description") or "")[:1200],
+                "tags": book_recreation.normalize_video_tags(reference.get("tags"), limit=15),
+            }
         is_pure_content = brief.get("content_goal") == "pure_content"
         pure_content_notice = (
-            "\n\n【纯内容模式（不带货）】用户已明确本条为纯内容/涨粉视频，不需要引入任何书籍、书名、作者、出版社、商品卖点或购买入口。"
-            "严禁因为原稿缺少书名、出版资料、商品证据或购买入口而报错、扣分或提出待核实问题。"
+            "\n\n【纯内容模式】检查与拆解仍提取有依据的书名、作者和书籍看点，作为独立资料。"
+            "口播稿不新增推销或购买引导。不要因缺少营销资料而扣分，也不要补猜书目信息。"
             if is_pure_content
             else ""
         )
 
         async def step(step_name, progress, message, system, data, parse, *, reuse):
             use_fast_fix = bool(quick_tune and previous and previous.get("draft") and step_name == "write_draft")
-            use_write = (not use_fast_fix) and step_name in ("outline", "write_draft", "write_variants", "write_series")
-            step_cfg = write_cfg if use_write else review_cfg
-            step_api = write_api if use_write else review_api
+            if step_name == "patch_draft":
+                step_cfg, step_api = routine_cfg, routine_api
+            else:
+                use_write = (not use_fast_fix) and step_name in ("outline", "write_draft", "write_variants", "write_series")
+                step_cfg = write_cfg if use_write else review_cfg
+                step_api = write_api if use_write else review_api
             update(message, phase=step_name, percent=progress)
             user = json.dumps({**context, **data}, ensure_ascii=False)
             scope = f"{pid}/book-recreation/{step_name}"
@@ -3328,13 +3755,13 @@ async def api_project_book_recreation(pid: str, payload: dict[str, Any] = Body(d
             update("原稿检查已完成", phase="source_review", percent=100)
             _save_progress(result)
             return {"book_recreation": result}
-        _save_progress(result, task_status="running", persist_partial=True)
+        _save_progress(result, task_status="running", publish=update)
 
         if stage == "auto" and "analysis" not in result and not (quick_tune and previous and previous.get("draft")):
             result["analysis"] = await step("analyze", 22, "正在拆解这条内容为什么火…",
                                             book_recreation.ANALYZE_SOURCE, {"source": source},
                                             book_recreation.parse_analysis, reuse=not regenerate)
-            _save_progress(result, task_status="running", persist_partial=True)
+            _save_progress(result, task_status="running", publish=update)
 
         target = book_recreation.length_target(source, brief)
         if target:
@@ -3362,6 +3789,9 @@ async def api_project_book_recreation(pid: str, payload: dict[str, Any] = Body(d
                 book_recreation.parse_variants, reuse=not regenerate,
             )
             checked_variants = []
+            result["variants"] = raw_variants
+            result["draft"] = raw_variants[0]["draft"]
+            _save_progress(result, task_status="running", publish=update)
             for idx, v in enumerate(raw_variants):
                 v_draft = v["draft"]
                 v_text = "\n\n".join([v_draft["hooks"][0], *v_draft["paragraphs"]])
@@ -3376,6 +3806,8 @@ async def api_project_book_recreation(pid: str, payload: dict[str, Any] = Body(d
                     reuse=not regenerate,
                 )
                 checked_variants.append({**v, "metrics": v_metrics, "draft_review": v_review})
+                result["variants"] = [*checked_variants, *raw_variants[idx + 1:]]
+                _save_progress(result, task_status="running", publish=update)
             result["variants"] = checked_variants
             first_ok = next((v for v in checked_variants if not v["draft_review"]["blocked"]), checked_variants[0])
             result["draft"] = first_ok["draft"]
@@ -3386,7 +3818,12 @@ async def api_project_book_recreation(pid: str, payload: dict[str, Any] = Body(d
             _save_progress(result)
             resp = {"book_recreation": result}
             if any(not v["draft_review"]["blocked"] for v in checked_variants):
-                resp["copy_candidate"] = {"role": "book_recreation", "source_mode": source_mode, "input_signature": signature}
+                resp["copy_candidate"] = {
+                    "role": "book_recreation",
+                    "source_mode": source_mode,
+                    "input_signature": signature,
+                    "content_signature": content_sig,
+                }
             return resp
 
         if mode == "series" and stage in ("all", "auto"):
@@ -3396,6 +3833,9 @@ async def api_project_book_recreation(pid: str, payload: dict[str, Any] = Body(d
                 book_recreation.parse_series, reuse=not regenerate,
             )
             checked_episodes = []
+            result["episodes"] = raw_episodes
+            result["draft"] = raw_episodes[0]["draft"]
+            _save_progress(result, task_status="running", publish=update)
             for idx, ep in enumerate(raw_episodes):
                 ep_draft = ep["draft"]
                 ep_text = "\n\n".join([ep_draft["hooks"][0], *ep_draft["paragraphs"]])
@@ -3410,6 +3850,8 @@ async def api_project_book_recreation(pid: str, payload: dict[str, Any] = Body(d
                     reuse=not regenerate,
                 )
                 checked_episodes.append({**ep, "metrics": ep_metrics, "draft_review": ep_review})
+                result["episodes"] = [*checked_episodes, *raw_episodes[idx + 1:]]
+                _save_progress(result, task_status="running", publish=update)
             result["episodes"] = checked_episodes
             first_ok = next((ep for ep in checked_episodes if not ep["draft_review"]["blocked"]), checked_episodes[0])
             result["draft"] = first_ok["draft"]
@@ -3420,7 +3862,12 @@ async def api_project_book_recreation(pid: str, payload: dict[str, Any] = Body(d
             _save_progress(result)
             resp = {"book_recreation": result}
             if any(not ep["draft_review"]["blocked"] for ep in checked_episodes):
-                resp["copy_candidate"] = {"role": "book_recreation", "source_mode": source_mode, "input_signature": signature}
+                resp["copy_candidate"] = {
+                    "role": "book_recreation",
+                    "source_mode": source_mode,
+                    "input_signature": signature,
+                    "content_signature": content_sig,
+                }
             return resp
 
         if mode == "self_retest":
@@ -3452,7 +3899,8 @@ async def api_project_book_recreation(pid: str, payload: dict[str, Any] = Body(d
                 "outline", 35, "正在换个新角度设计提纲…", book_recreation.DESIGN_OUTLINE + pure_content_notice,
                 draft_input, book_recreation.parse_outline, reuse=not regenerate,
             )
-            _save_progress(result, task_status="running", persist_partial=True)
+        if "outline" in result:
+            _save_progress(result, task_status="running", publish=update)
 
         write_system = book_recreation.build_write_prompt(
             brief,
@@ -3501,34 +3949,58 @@ async def api_project_book_recreation(pid: str, payload: dict[str, Any] = Body(d
             _save_progress(result)
             return {"book_recreation": result}
 
-        for attempt in range(2):
-            draft_obj = (edited_draft or previous["draft"]) if stage == "draft_review" else await step(
-                "write_draft", 45 + attempt * 25, "正在换个新角度重写口播稿…" if not attempt else "正在修正候选中的问题…",
-                write_system, draft_input, book_recreation.parse_draft, reuse=not regenerate and not quick_tune,
-            )
-            full_text = "\n\n".join([draft_obj["hooks"][0], *draft_obj["paragraphs"]])
-            if stage != "draft_review":
+        if patch_mode == "targeted_fixes" and previous and previous.get("draft") and not needs_outline_rebuild and stage != "draft_review":
+            prev_draft = previous["draft"]
+            work_items = structured_fix_items or book_recreation.normalize_fix_items([quick_tune] if quick_tune else [])
+            draft_obj, local_applied, remaining_items = book_recreation.apply_local_draft_fixes(prev_draft, work_items)
+            if remaining_items:
+                patch_payload = book_recreation.build_targeted_patch_payload(draft_obj, remaining_items)
+                draft_obj = await step(
+                    "patch_draft", 55,
+                    f"本地已处理 {len(local_applied)} 项，正在用托底模型修订其余 {len(remaining_items)} 项…",
+                    book_recreation.PATCH_DRAFT_FIXES + pure_content_notice,
+                    patch_payload,
+                    lambda data: book_recreation.parse_draft_patch(data, draft_obj),
+                    reuse=False,
+                )
+            else:
+                update(f"已由本地规则完成全部 {len(local_applied)} 项修订（0 Token）", phase="patch_draft", percent=80)
+            add_draft(draft_obj)
+            applied_ids = {item["id"] for item in work_items if item.get("id")}
+            review = book_recreation.local_review_after_patch(draft_obj, previous.get("draft_review"), brief, applied_ids)
+        else:
+            max_attempts = 1 if (quick_tune and previous and previous.get("draft")) or stage == "draft_review" else 2
+            for attempt in range(max_attempts):
+                draft_obj = (edited_draft or previous["draft"]) if stage == "draft_review" else await step(
+                    "write_draft", 45 + attempt * 25, "正在换个新角度重写口播稿…" if not attempt else "正在修正候选中的问题…",
+                    write_system, draft_input, book_recreation.parse_draft, reuse=not regenerate and not quick_tune,
+                )
+                full_text = "\n\n".join([draft_obj["hooks"][0], *draft_obj["paragraphs"]])
                 add_draft(draft_obj)
-                _save_progress(result, task_status="running", persist_partial=True)
-            local_metrics = recreation_metrics.analyze_recreation(
-                source, full_text, polyphone_watchlist=book_recreation.POLYPHONE_WATCHLIST,
-            )
-            review = await step(
-                "draft_review", 75 + attempt * 15, "正在检查AI味、读音和平台规范…", book_recreation.REVIEW_DRAFT + pure_content_notice,
-                {"source": source, "source_review": source_review, "draft": draft_obj, "mechanical_metrics": local_metrics},
-                lambda data: book_recreation.parse_draft_review(data, draft_obj, brief), reuse=not regenerate and not quick_tune,
-            )
-            if stage == "draft_review" or not review["blocked"]:
-                break
-            draft_input = {**draft_input, "repair": review, "previous_draft": draft_obj}
+                _save_progress(result, task_status="running", publish=update)
+                local_metrics = recreation_metrics.analyze_recreation(
+                    source, full_text, polyphone_watchlist=book_recreation.POLYPHONE_WATCHLIST,
+                )
+                review = await step(
+                    "draft_review", 75 + attempt * 15, "正在检查AI味、读音和平台规范…", book_recreation.REVIEW_DRAFT + pure_content_notice,
+                    {"source": source, "source_review": source_review, "draft": draft_obj, "mechanical_metrics": local_metrics},
+                    lambda data: book_recreation.parse_draft_review(data, draft_obj, brief), reuse=not regenerate and not quick_tune,
+                )
+                if stage == "draft_review" or not review["blocked"]:
+                    break
+                draft_input = {**draft_input, "repair": review, "previous_draft": draft_obj}
 
         add_draft(draft_obj)
         result["draft_review"] = review
         update("候选仍有待处理问题" if review["blocked"] else "二创稿已复查，等待采用", phase="draft_review", percent=100)
         response = {"book_recreation": result}
         if not review["blocked"]:
-            response["copy_candidate"] = {"role": "book_recreation", "source_mode": source_mode,
-                                          "input_signature": signature}
+            response["copy_candidate"] = {
+                "role": "book_recreation",
+                "source_mode": source_mode,
+                "input_signature": signature,
+                "content_signature": content_sig,
+            }
         _save_progress(result)
         return response
 
@@ -3556,15 +4028,13 @@ def api_apply_copy_candidate(pid: str, payload: dict[str, Any] = Body(...)):
     valid_record = record if (record and record.get("project_id") == pid and record.get("status") == "succeeded") else None
     candidate = (valid_record.get("result") or {}).get("copy_candidate") if valid_record else None
     report = (valid_record.get("result") or {}).get("book_recreation") if valid_record else None
-    if report is None and force_adopt and copy_library.is_copy_document(pid):
+    if report is None and copy_library.is_copy_document(pid):
         persisted = store.setting(f"{copy_library.LATEST_REPORT}:{pid}", None)
         if isinstance(persisted, dict):
             report = persisted
     if (candidate and candidate.get("role") == "book_recreation") or (
         isinstance(report, dict) and report.get("draft") and (force_adopt or report.get("draft_review"))
     ):
-        if not candidate and not force_adopt:
-            raise HTTPException(status_code=409, detail="当前成稿体检仍有待处理风险，请先修订或在前端确认强行采用")
         source_mode = (candidate or {}).get("source_mode") or report.get("source_mode") or "original"
         draft = report["draft"]
         active_review = report.get("draft_review") or {}
@@ -3580,36 +4050,65 @@ def api_apply_copy_candidate(pid: str, payload: dict[str, Any] = Body(...)):
                 raise HTTPException(status_code=400, detail="请选择有效的分集")
             draft = report["episodes"][e_idx]["draft"]
             active_review = report["episodes"][e_idx]["draft_review"]
+        if not candidate and not force_adopt and active_review.get("blocked"):
+            raise HTTPException(status_code=409, detail="当前成稿体检仍有待处理风险，请先修订或在前端确认强行采用")
         hook_index = payload.get("hook_index", 0)
         if type(hook_index) is not int or not 0 <= hook_index < len(draft["hooks"]):
             raise HTTPException(status_code=400, detail="请选择已复查的开头")
         brief = book_recreation.normalize_brief(store.setting("studio_book_recreation:" + pid, {}))
         try:
             model = _get_project_llm_profile(project, role="copy")
-        except ValueError as exc:
-            if not force_adopt:
-                raise HTTPException(status_code=409, detail="文案模型已变更，请重新生成候选") from exc
+        except ValueError:
             model = {"id": "", "model": "", "provider": "", "reasoning_effort": ""}
         signature = book_recreation.input_signature(project, source_mode, brief, model)
+        content_sig = book_recreation.content_signature(project, source_mode, brief)
         source = report.get("reference_text", book_recreation.source_text(project, source_mode))
-        sig_mismatch = bool(candidate and candidate.get("input_signature") != signature)
+        if candidate and candidate.get("content_signature"):
+            sig_mismatch = candidate.get("content_signature") != content_sig
+        else:
+            sig_mismatch = bool(candidate and candidate.get("input_signature") != signature)
         if not force_adopt and (
             active_review.get("blocked")
-            or (sig_mismatch and not (valid_record and book_recreation.can_resume_adopted(project, valid_record, report, source, signature)))
+            or (
+                sig_mismatch
+                and not (
+                    valid_record
+                    and book_recreation.can_resume_adopted(
+                        project,
+                        valid_record,
+                        report,
+                        source,
+                        signature,
+                        allow_legacy=True,
+                        content_sig=content_sig,
+                    )
+                )
+            )
         ):
-            raise HTTPException(status_code=409, detail="稿件、商品资料或模型已变更，请重新生成候选")
+            raise HTTPException(status_code=409, detail="稿件或商品资料已变更，请重新生成候选")
         if payload.get("updated") != project.updated:
             raise bridge.ProjectConflict()
         revised = "\n\n".join([draft["hooks"][hook_index], *draft["paragraphs"]])
         project.working_text = revised
+        book = book_recreation.detected_book_info(report, project.book_name.strip())
+        project.book_name = project.book_name.strip() or book["book_name"]
+        if project.book_name:
+            project.book_author = project.book_author.strip() or brief.get("author") or book["author"]
+        if draft.get("video_description"):
+            project.video_description = draft["video_description"]
+            project.video_tags = draft.get("video_tags") or []
         project.pronunciation_map = extract_pronunciation_map(
             draft.get("voice_notes"), revised, getattr(project, "pronunciation_map", None),
         )
+        candidate_voice = str(payload.get("voice_script") or draft.get("voice_script") or "").strip()
+        if candidate_voice:
+            project.voice_script = candidate_voice
         applied_tid = (valid_record or {}).get("id") or str(report.get("task_id") or payload.get("task_id") or "")
         project.rewrite_report = {"mode": "book_recreation", "task_id": applied_tid, "hook_index": hook_index,
                                   "version": report.get("version", book_recreation.VERSION),
                                   "flags": _copy_review_flags(source, revised, project.book_name),
-                                  "adopted_signature": book_recreation.input_signature(project, source_mode, brief, model)}
+                                  "adopted_signature": book_recreation.input_signature(project, source_mode, brief, model),
+                                  "adopted_content_signature": book_recreation.content_signature(project, source_mode, brief)}
         project.rewrite_input_hash = digest(source)
         project.rewrite_output_hash = digest(revised)
         if payload.get("apply_cover_titles", True) is True:
@@ -3618,8 +4117,7 @@ def api_apply_copy_candidate(pid: str, payload: dict[str, Any] = Body(...)):
                 project,
                 payload.get("cover_main_title"),
                 payload.get("cover_sub_title"),
-                working_text=revised,
-                digest_fn=digest,
+                visual_prompt=payload.get("cover_visual_prompt") or draft.get("cover_scene") or "",
             )
         if copy_library.is_copy_document(pid):
             project._pending_studio_settings = {
@@ -3666,15 +4164,68 @@ def api_apply_copy_candidate(pid: str, payload: dict[str, Any] = Body(...)):
     return {"project": _project_payload(project)}
 
 
+@app.post("/api/projects/{pid}/copy/select-candidate")
+def api_select_copy_candidate(pid: str, payload: dict[str, Any] = Body(...)):
+    """Change the opening or cover titles of the current production project."""
+    project = _load_project_or_404(pid)
+    if payload.get("updated") is not None and payload.get("updated") != project.updated:
+        raise bridge.ProjectConflict()
+    links = copy_library.linked_state(store.setting(f"{copy_library.LINKS}:{pid}", {}))
+    doc_id = (links.get("active") or {}).get("document_id") or (links.get("documents") or [None])[-1]
+    hook_index = payload.get("hook_index")
+    working = project.working_text
+    if hook_index is not None:
+        if not doc_id or payload.get("document_id") != doc_id:
+            raise bridge.ProjectConflict()
+        report = store.setting(f"{copy_library.LATEST_REPORT}:{doc_id}", None)
+        draft = report.get("draft") if isinstance(report, dict) else None
+        hooks = draft.get("hooks") or [] if isinstance(draft, dict) else []
+        if type(hook_index) is not int or not 0 <= hook_index < len(hooks):
+            raise HTTPException(status_code=400, detail="该切口已不可用，请刷新后再选")
+        next_hook = hooks[hook_index].strip()
+        if payload.get("hook_text") != next_hook:
+            raise bridge.ProjectConflict()
+        if not working.strip():
+            working = "\n\n".join([next_hook, *(draft.get("paragraphs") or [])])
+        else:
+            opening, *rest = re.split(r"(\r?\n[ \t]*\r?\n)", working.lstrip(), maxsplit=1)
+            if opening.strip() in {hook.strip() for hook in hooks}:
+                working = next_hook + "".join(rest)
+            elif payload.get("allow_prepend") is True:
+                working = next_hook + "\n\n" + working
+            else:
+                raise HTTPException(status_code=409, detail="当前开头已改动，请重新选择切口")
+        if working != project.working_text:
+            if project.shots and not project.storyboard_text_hash:
+                project.storyboard_text_hash = digest(project.working_text)
+            project.working_text = working
+            project.rewrite_report = {**(project.rewrite_report or {}), "hook_index": hook_index}
+            project._pending_studio_settings = {"studio_copy_review": {}}
+    cm = payload.get("cover_main_title")
+    cs = payload.get("cover_sub_title")
+    if cm is not None or cs is not None:
+        copy_library.apply_cover_titles_to_project(
+            store, project, cm or "", cs or "",
+            replace_subtitle=cs is not None,
+        )
+        if payload.get("update_project_title") and str(cm or "").strip():
+            project.title = str(cm).strip()[:80]
+            project.auto_title = False
+    project.touch()
+    store.save(project, preserve_conflict=False)
+    return {"project": _project_payload(project)}
+
+
 def _patch_cover_titles_in_report(
     report: dict[str, Any] | None,
     parsed: dict[str, list[str]],
     *,
     variant_index: int | None = None,
     episode_index: int | None = None,
-) -> bool:
+    append: bool = True,
+) -> tuple[bool, list[str], list[str]]:
     if not isinstance(report, dict):
-        return False
+        return False, list(parsed["titles"]), list(parsed["cover_subtitles"])
     target = None
     if isinstance(variant_index, int) and isinstance(report.get("variants"), list) and 0 <= variant_index < len(report["variants"]):
         target = report["variants"][variant_index].get("draft")
@@ -3683,10 +4234,26 @@ def _patch_cover_titles_in_report(
     elif isinstance(report.get("draft"), dict):
         target = report["draft"]
     if not isinstance(target, dict):
-        return False
-    target["titles"] = list(parsed["titles"])
-    target["cover_subtitles"] = list(parsed["cover_subtitles"])
-    return True
+        return False, list(parsed["titles"]), list(parsed["cover_subtitles"])
+    if not append:
+        target["titles"] = list(parsed["titles"])
+        target["cover_subtitles"] = list(parsed["cover_subtitles"])
+        return True, target["titles"], target["cover_subtitles"]
+
+    existing_titles = list(target.get("titles") or [])
+    existing_subs = list(target.get("cover_subtitles") or [])
+    while len(existing_subs) < len(existing_titles):
+        existing_subs.append("")
+    seen = {str(t).strip() for t in existing_titles if str(t).strip()}
+    for t, s in zip(parsed["titles"], parsed["cover_subtitles"]):
+        clean_t = str(t).strip()
+        if clean_t and clean_t not in seen:
+            seen.add(clean_t)
+            existing_titles.append(t)
+            existing_subs.append(s)
+    target["titles"] = existing_titles
+    target["cover_subtitles"] = existing_subs
+    return True, existing_titles, existing_subs
 
 
 @app.post("/api/projects/{pid}/copy/regenerate-cover-titles")
@@ -3708,37 +4275,172 @@ async def api_regenerate_cover_titles(pid: str, payload: dict[str, Any] = Body(.
     prev_titles = payload.get("previous_titles")
     if not isinstance(prev_titles, list):
         prev_titles = []
-    api = API(store, review_cfg, bridge.CancelToken())
+    append = payload.get("append", True) is not False
     user_payload = {
         "book_name": project.book_name,
         "category": project.category,
-        "previous_titles": [str(t).strip() for t in prev_titles if str(t).strip()][:6],
+        "previous_titles": [str(t).strip() for t in prev_titles if str(t).strip()][:18],
         "draft_text": text[:6000],
     }
-    try:
+
+    async def generate(token, update):
+        update("正在生成封面标题…", phase="cover_titles", percent=15)
+        api = API(store, review_cfg, token)
         raw = await _limited(
-            "text",
-            api.llm,
-            book_recreation.REGENERATE_COVER_TITLES,
-            json.dumps(user_payload, ensure_ascii=False),
-            f"{pid}/book-recreation/cover-titles",
+            "text", api.llm, book_recreation.REGENERATE_COVER_TITLES,
+            json.dumps(user_payload, ensure_ascii=False), f"{pid}/book-recreation/cover-titles",
         )
         parsed = book_recreation.parse_cover_titles(
             book_recreation.parse_object(raw, getattr(api, "llm_finish_reason", None))
         )
+        token.check()
+        merged_holder: dict[str, list[str]] = {
+            "titles": list(parsed["titles"]),
+            "cover_subtitles": list(parsed["cover_subtitles"]),
+        }
+
+        def apply(latest):
+            if (latest.original_text, latest.working_text) != (project.original_text, project.working_text):
+                raise ValueError("文稿已变更，请重新生成封面标题")
+            if copy_library.is_copy_document(pid):
+                report = store.setting(f"{copy_library.LATEST_REPORT}:{pid}", None)
+                if task_id and isinstance(report, dict) and report.get("task_id") not in (None, "", task_id):
+                    raise ValueError("二创稿已更新，请重新生成本稿的封面标题")
+                if not isinstance(report, dict) and task_id:
+                    record = tasks.get(task_id)
+                    if record and record.get("project_id") == pid:
+                        raw_report = (record.get("result") or {}).get("book_recreation")
+                        if isinstance(raw_report, dict):
+                            report = {**copy.deepcopy(raw_report), "task_id": task_id}
+                patched_ok, merged_t, merged_s = _patch_cover_titles_in_report(
+                    report, parsed, variant_index=v_idx, episode_index=e_idx, append=append,
+                )
+                if patched_ok:
+                    latest._pending_studio_settings = {copy_library.LATEST_REPORT: report}
+                    merged_holder["titles"] = merged_t
+                    merged_holder["cover_subtitles"] = merged_s
+            if not (append and str((latest.intake_info or {}).get("cover_main_title") or "").strip()):
+                latest.intake_info = {
+                    **latest.intake_info, "cover_main_title": parsed["titles"][0],
+                    "cover_sub_title": (parsed.get("cover_subtitles") or [""])[0],
+                }
+
+        _save_scoped_result(pid, apply)
+        update("封面标题已更新", phase="cover_titles", percent=100)
+        return {
+            **parsed,
+            "merged_titles": merged_holder["titles"],
+            "merged_cover_subtitles": merged_holder["cover_subtitles"],
+        }
+
+    if payload.get("background") is True:
+        signature = digest([task_id, v_idx, e_idx, user_payload])
+        record = tasks.submit("book_cover_titles", generate, project_id=pid, operation=signature,
+                              initial_message="等待生成封面标题…")
+        return _task_submission(record)
+    try:
+        return await generate(bridge.CancelToken(), lambda *_args, **_kwargs: None)
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"封面标题生成失败：{exc}") from exc
 
-    record = tasks.get(task_id) if task_id else None
-    if record and record.get("project_id") == pid and isinstance(record.get("result"), dict):
-        _patch_cover_titles_in_report(
-            record["result"].get("book_recreation"), parsed, variant_index=v_idx, episode_index=e_idx,
+
+def _patch_voice_script_in_report(
+    report: dict[str, Any] | None,
+    voice_script: str,
+    notes: list[str],
+    *,
+    variant_index: int | None = None,
+    episode_index: int | None = None,
+) -> bool:
+    if not isinstance(report, dict) or not voice_script:
+        return False
+    target_draft = None
+    if variant_index is not None and isinstance(report.get("variants"), list) and 0 <= variant_index < len(report["variants"]):
+        target_draft = report["variants"][variant_index].get("draft")
+    elif episode_index is not None and isinstance(report.get("episodes"), list) and 0 <= episode_index < len(report["episodes"]):
+        target_draft = report["episodes"][episode_index].get("draft")
+    if target_draft is None:
+        target_draft = report.get("draft")
+    if not isinstance(target_draft, dict):
+        return False
+    target_draft["voice_script"] = voice_script
+    target_draft["voice_script_notes"] = notes
+    return True
+
+
+@app.post("/api/projects/{pid}/copy/regenerate-voice-script")
+async def api_regenerate_voice_script(pid: str, payload: dict[str, Any] = Body(...)):
+    project = _load_project_or_404(pid)
+    task_id = str(payload.get("task_id") or "")
+    v_idx = payload.get("variant_index") if isinstance(payload.get("variant_index"), int) else None
+    e_idx = payload.get("episode_index") if isinstance(payload.get("episode_index"), int) else None
+    text = str(payload.get("text") or "").strip()
+    if not text:
+        text = str(project.working_text or project.original_text or "").strip()
+    if not text:
+        raise HTTPException(status_code=400, detail="请先生成或填写成稿正文再生成配音版")
+    instruction = str(payload.get("instruction") or "").strip()
+    if len(instruction) > 500:
+        raise HTTPException(status_code=400, detail="配音调整说明不能超过 500 字")
+    voice_notes = payload.get("voice_notes")
+    if not isinstance(voice_notes, list):
+        voice_notes = []
+    try:
+        routine_cfg = _get_routine_llm_profile(project)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    user_payload = {
+        "draft_text": text[:10000],
+        "instruction": instruction,
+        "voice_notes": [str(item).strip() for item in voice_notes if str(item).strip()][:20],
+    }
+
+    async def generate(token, update):
+        update("正在使用托底模型生成配音版…", phase="voice_script", percent=20)
+        api = API(store, routine_cfg, token)
+        raw = await _limited(
+            "text", api.llm, book_recreation.REWRITE_VOICE_SCRIPT,
+            json.dumps(user_payload, ensure_ascii=False), f"{pid}/book-recreation/voice-script",
         )
-    if copy_library.is_copy_document(pid):
-        persisted = store.setting(f"{copy_library.LATEST_REPORT}:{pid}", None)
-        if _patch_cover_titles_in_report(persisted, parsed, variant_index=v_idx, episode_index=e_idx):
-            store.set_setting(f"{copy_library.LATEST_REPORT}:{pid}", persisted)
-    return parsed
+        parsed = book_recreation.parse_voice_script(
+            book_recreation.parse_object(raw, getattr(api, "llm_finish_reason", None))
+        )
+        token.check()
+        voice_script = normalize_tts_text(parsed["voice_script"])
+        notes = parsed["notes"]
+
+        def apply(latest):
+            latest.voice_script = voice_script
+            if copy_library.is_copy_document(pid):
+                report = store.setting(f"{copy_library.LATEST_REPORT}:{pid}", None)
+                if task_id and isinstance(report, dict) and report.get("task_id") not in (None, "", task_id):
+                    return
+                if not isinstance(report, dict) and task_id:
+                    record = tasks.get(task_id)
+                    if record and record.get("project_id") == pid:
+                        raw_report = (record.get("result") or {}).get("book_recreation")
+                        if isinstance(raw_report, dict):
+                            report = {**copy.deepcopy(raw_report), "task_id": task_id}
+                if _patch_voice_script_in_report(
+                    report, voice_script, notes, variant_index=v_idx, episode_index=e_idx,
+                ):
+                    latest._pending_studio_settings = {copy_library.LATEST_REPORT: report}
+
+        _save_scoped_result(pid, apply)
+        update("配音版已生成", phase="voice_script", percent=100)
+        return {"voice_script": voice_script, "notes": notes}
+
+    if payload.get("background") is True:
+        signature = digest([task_id, v_idx, e_idx, user_payload])
+        record = tasks.submit(
+            "book_voice_script", generate, project_id=pid, operation=signature,
+            initial_message="等待生成配音版…",
+        )
+        return _task_submission(record)
+    try:
+        return await generate(bridge.CancelToken(), lambda *_args, **_kwargs: None)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"配音版生成失败：{exc}") from exc
 
 
 def _copy_text_for_review(project: Project, override: Any = None) -> str:
@@ -3766,7 +4468,7 @@ def api_confirm_copy(pid: str, payload: dict[str, Any] = Body(...)):
     cm = payload.get("cover_main_title") or info.get("cover_main_title") or ""
     cs = payload.get("cover_sub_title") or info.get("cover_sub_title") or ""
     if copy_library.apply_cover_titles_to_project(
-        store, project, cm, cs, working_text=text, digest_fn=digest,
+        store, project, cm, cs,
     ):
         project.touch()
         store.save(project, preserve_conflict=False)
@@ -3779,6 +4481,7 @@ def _split_source_signature(project: Project) -> str:
     return digest([
         project.working_text, project.original_text,
         project.split_mode, project.storyboard_mode, project.storyboard_text_hash, project.paragraph_budget,
+        project.storyboard_shot_min_chars, project.storyboard_shot_max_chars,
         [{field: value for field, value in vars(shot).items() if field not in image_fields}
          for shot in project.shots],
     ])
@@ -3797,6 +4500,10 @@ async def api_project_split(pid: str, payload: dict[str, Any] = Body(default_fac
     reuse_outline = payload.get("reuse_outline") is True
     raw_min = payload.get("min_shots")
     raw_max = payload.get("max_shots")
+    if mode == "ai" and "min_shots" not in payload and "max_shots" not in payload:
+        defaults = store.read_settings("storyboard_min_shots", "storyboard_max_shots")
+        raw_min = defaults.get("storyboard_min_shots")
+        raw_max = defaults.get("storyboard_max_shots")
     min_shots = _integer_setting(raw_min, "最少镜数（min_shots）", 100) if raw_min not in (None, "") else 0
     max_shots = _integer_setting(raw_max, "最多镜数（max_shots）", 100) if raw_max not in (None, "") else None
     if max_shots is not None and min_shots > max_shots:
@@ -3822,9 +4529,12 @@ async def api_project_split(pid: str, payload: dict[str, Any] = Body(default_fac
             raise ValueError("请先输入文案后再分镜")
         proj.working_text = text
 
-        def finish(minimum=0):
+        def finish(minimum=0, issues=()):
             token.check()
-            warning = f"只生成了 {len(proj.shots)} 镜，少于设定的 {minimum} 镜" if minimum and len(proj.shots) < minimum else ""
+            warnings = list(issues)
+            if minimum and len(proj.shots) < minimum:
+                warnings.append(f"实际 {len(proj.shots)} 镜，少于设定的 {minimum} 镜")
+            warning = "；".join(warnings)
             if replacing or warning:
                 update("分镜方案已生成，等待确认应用", percent=100)
                 return {"split_candidate": proj.snapshot(), "split_source_signature": source_signature,
@@ -3849,7 +4559,8 @@ async def api_project_split(pid: str, payload: dict[str, Any] = Body(default_fac
 
         cfg = _get_project_llm_profile(proj, role="storyboard")
         automatic = not min_shots and max_shots is None
-        policy = storyboard_policy_for_text(text, compact=automatic)
+        char_range = (proj.storyboard_shot_min_chars, proj.storyboard_shot_max_chars) if proj.storyboard_shot_min_chars else None
+        policy = storyboard_policy_for_text(text, compact=automatic, char_range=char_range)
         chars_rule = policy.chars_rule
         if max_shots is not None:
             range_min = min_shots or 1
@@ -3882,11 +4593,21 @@ async def api_project_split(pid: str, payload: dict[str, Any] = Body(default_fac
             )
             shots = parse_storyboard(raw, text, getattr(api, "llm_finish_reason", None), boundary_ids_only=True)
 
-        shots = _normalize_ai_storyboard(shots, text, compact=automatic)
-        if automatic:
-            shots = _clamp_shots_to_range(shots, policy.max_shots, max_chars=policy.max_shot_chars)
-        elif max_shots is not None:
-            shots = _clamp_shots_to_range(shots, max_shots)
+        shots = _normalize_ai_storyboard(shots, text, compact=automatic, char_range=char_range)
+        limit = policy.max_shots if automatic else max_shots
+        if limit:
+            shots = _clamp_shots_to_range(shots, limit, max_chars=policy.max_shot_chars,
+                                          keep_opening=policy.keep_opening)
+        if "".join(text[shot.source_range[0]:shot.source_range[1]] for shot in shots) != text:
+            raise ValueError("分镜位置无法完整对应定稿，未采用本次结果")
+        issues = []
+        if limit and len(shots) > limit:
+            issues.append(f"实际 {len(shots)} 镜，无法在保留首句规则和单镜上限时合并到 {limit} 镜")
+        long_shots = [str(index) for index, shot in enumerate(shots, 1) if content_char_count(shot.text) > policy.max_shot_chars]
+        if long_shots:
+            issues.append(f"第 {'、'.join(long_shots)} 镜超过 {policy.max_shot_chars} 字，请确认")
+        for shot in shots:
+            shot.text = clean_storyboard_narration(shot.text)
         if sb_cache:
             update("已复用上次匹配的 AI 分镜结果", stage=0, percent=65)
         proj.shots = shots
@@ -3894,7 +4615,7 @@ async def api_project_split(pid: str, payload: dict[str, Any] = Body(default_fac
         proj.storyboard_mode = "ai"
         proj.storyboard_text_hash = digest(proj.working_text)
         update(f"AI 分镜完成，共 {len(shots)} 镜", stage=2, percent=100)
-        return finish(min_shots)
+        return finish(min_shots, issues)
 
     rec = tasks.submit("split", work, project_id=pid, initial_message="正在拆分分镜…")
     return _task_submission(rec)
@@ -3957,9 +4678,20 @@ async def api_video_titles(pid: str) -> dict[str, Any]:
         else:
             update("正在根据口播稿生成顶部标题与人物名…", percent=30)
             api = API(store, cfg, token, update)
-            raw = await _limited("text", structured_llm, api, cfg, TITLE_SYSTEM_PROMPT + TITLE_OUTPUT_CONTRACT,
-                                       text, scope, title_response_format(cfg))
-            titles = parse_titles(raw, getattr(api, "llm_finish_reason", None))
+            system = TITLE_SYSTEM_PROMPT + TITLE_OUTPUT_CONTRACT
+            feedback = ""
+            for attempt in range(3):
+                token.check()
+                raw = await _limited("text", structured_llm, api, cfg, system + feedback, text, scope,
+                                     title_response_format(cfg))
+                try:
+                    titles = parse_titles(raw, getattr(api, "llm_finish_reason", None))
+                    break
+                except ValueError as exc:
+                    if attempt == 2:
+                        raise
+                    feedback = f"\n上次输出未能采用：{exc}。请按指定结构完整重写。"
+                    update(f"标题格式需修正，正在第 {attempt + 2} 次生成…", percent=50 + 15 * attempt)
         token.check()
         return {"title_candidate": {**titles, "input_signature": signature}}
 
@@ -4099,7 +4831,7 @@ def _copy_shot_result(target, source, baseline, fields):
         target.status = source.status
 
 
-GENERATION_DEFAULTS = {"image": 2, "tts": 1}
+GENERATION_DEFAULTS = {"text": 2, "image": 2, "tts": 1}
 MAX_GENERATION_CONCURRENCY = 8
 _generation_queues = WeakKeyDictionary()
 
@@ -4581,8 +5313,10 @@ def api_accept_material(pid: str, shot_ref: str, payload: dict[str, Any] = Body(
 @app.post("/api/projects/{pid}/cover/suggest", name="api_project_cover_suggest")
 @queue_dispatch.operation("cover_extract", "layout_style main_title style_key subtitle visual_only")
 async def api_cover_extract(pid: str, payload: dict[str, Any] = Body(default_factory=dict)) -> dict[str, Any]:
-    _load_project_or_404(pid)
-    style = resolve_cover_style(payload.get("style_key") or payload.get("layout_style"))
+    project = _load_project_or_404(pid)
+    catalog = _cover_style_catalog()
+    choice = _cover_style_selection(project, payload, catalog=catalog)
+    style = _selected_cover_style(choice["style_key"], catalog)
     main_title = str(payload.get("main_title") or "").strip()
     existing_subtitle = str(payload.get("subtitle") or "").strip()
     visual_only = bool(payload.get("visual_only")) or bool(existing_subtitle)
@@ -4594,10 +5328,13 @@ async def api_cover_extract(pid: str, payload: dict[str, Any] = Body(default_fac
             raise ValueError("当前项目没有文案内容，请先填写或识别文案")
         cfg = _recreation_stage_profile(proj, "recreation_review", _get_project_llm_profile(proj))
         fixed_title = main_title or proj.cover_title or proj.title
-        visual_style = "黑白高反差纪实摄影"
-        if style.key != "monochrome_gold":
+        if style.key == "monochrome_gold":
+            visual_style = "黑白高反差纪实摄影"
+        elif style.inherit_project_style:
             proj_style = project_style(proj, prompts, store)
             visual_style = f"{proj_style.get('name', '默认')}（{proj_style.get('positivePrompt', '')[:120]}）"
+        else:
+            visual_style = f"{style.name}（{style.description[:140]}）"
         scene_rule = (
             "画面描述用80～140字说明主体、场景、动作表情、道具、构图与光影，贴合正文和画风；"
             "严禁出现任何具体人名/化名、精确年龄数字、具体省市/单位地名或书名（如禁止写“大勇”“陆玉珍”“57岁”“黑龙江农场”），"
@@ -4643,12 +5380,17 @@ async def api_cover_extract(pid: str, payload: dict[str, Any] = Body(default_fac
             raise ValueError(
                 "AI 返回的画面内容不完整，请重新提取" if visual_only else "AI 返回的副标题或画面内容不完整，请重新提取"
             ) from exc
+        existing_draft = store.setting(f"studio_cover_draft:{proj.id}", {})
+        next_draft = dict(existing_draft) if isinstance(existing_draft, dict) else {}
+        if not str(next_draft.get("visual_prompt") or "").strip():
+            next_draft["visual_prompt"] = scene.strip()
+            store.set_setting(f"studio_cover_draft:{proj.id}", next_draft)
         update("已提取封面画面内容" if visual_only else "已提取副标题和画面内容", stage=1, percent=100)
         return {
             "subtitle": subtitle.strip(),
             "scene": scene.strip(),
             "visual_prompt": scene.strip(),
-            "visual_only": visual_only,
+            **({"visual_only": True} if visual_only else {}),
         }
 
     rec = tasks.submit("cover_extract", work, project_id=pid, lane="cover-extract",
@@ -4662,44 +5404,255 @@ COVER_NEGATIVE_PROMPT = (
 )
 
 
+def _cover_recipe(proj, style, scene, title, subtitle, tag="", *, layouts=None, typeset=False, no_text=False, override=""):
+    base_prompt = override or _build_cover_prompt(
+        proj, scene, style, title, subtitle, tag, layouts=layouts, typeset=typeset, no_text=no_text,
+    )
+    if override and no_text:
+        base_prompt += "\n" + COVER_NO_TEXT
+    elif override and typeset:
+        base_prompt += "\n生成完全无文字的底图，在标题位置留白。禁止可见文字、数字和印章。"
+    elif override and style.typography:
+        base_prompt += f"\n让「{style.name}」的画面、留白与标题融为一体，文字采用：{style.typography}。"
+    prefix = str(project_style(proj, prompts, store).get("prefix") or "").strip() if style.inherit_project_style else ""
+    prompt = base_prompt
+    if prefix:
+        reference = f"视觉质感参考：{prefix}"
+        prompt = f"{reference}\n{base_prompt}" if no_text else f"{base_prompt}\n{reference}"
+    prompt = cover_request_prompt(prompt)
+    exclusions = [part.strip() for part in re.split(r"[，,、；;\n]", COVER_NEGATIVE_PROMPT + "，" + style.negative_prompt)]
+    return base_prompt, prompt, "，".join(dict.fromkeys(part for part in exclusions if part))
+
+
+def _cover_series_root(project):
+    root = project
+    visited = {project.id}
+    while root.parent_project_id and root.parent_project_id not in visited:
+        try:
+            root = store.load(root.parent_project_id)
+        except ValueError:
+            break
+        visited.add(root.id)
+    return root
+
+
+def _cover_style_selection(project, payload=None, *, root=None, catalog=None):
+    payload = payload or {}
+    root = root or _cover_series_root(project)
+    inherited = root.id != project.id
+    draft = store.setting("studio_cover_draft:" + root.id, {}) or {}
+    state = _cover_state(root)
+    active = (_find_cover(state["history"], state["active"]) or {}).get("config", {})
+    catalog = catalog or _cover_style_catalog()
+    policies = catalog["cover_style_pools"]
+    all_styles = catalog["cover_styles"]
+    visual_ids = {style["key"] for style in all_styles}
+    visible_ids = {style["key"] for style in all_styles if not style.get("hidden")}
+    pool_visual_ids = visible_ids or visual_ids
+    title_ids = [style["key"] for style in catalog["cover_title_styles"]]
+
+    def pool(kind, known):
+        by_category = policies.get("tracks", {}).get(root.category, {})
+        for choices in (by_category.get(kind, []), policies.get("default", {}).get(kind, [])):
+            valid = [key for key in choices if key in known]
+            if valid:
+                return valid
+        return []
+
+    own_draft = (store.setting("studio_cover_draft:" + project.id, {}) or {}) if inherited else {}
+    configs = [payload, own_draft, draft, active]
+    visual = next((
+        signed["key"] for config in configs for value in [config.get("style_key") or config.get("layout_style")]
+        for signed in all_styles if value in (signed["key"], signed["name"])
+    ), "")
+    title_configs = [draft, active] if inherited else [payload, draft, active]
+    title = next((config["title_style_key"] for config in title_configs if config.get("title_style_key") in title_ids), "")
+    return {
+        "style_key": visual or choose_cover_preset(pool("visual", pool_visual_ids), root.id, "visual", catalog["default_cover_style"]),
+        "title_style_key": title or choose_cover_preset(pool("title", title_ids), root.id, "title", next(iter(title_ids), "")),
+        "inherited": inherited,
+        "series_name": root.title if inherited else "",
+    }
+
+
+@app.get("/api/projects/{pid}/cover/styles")
+def api_project_cover_styles(pid: str):
+    return _cover_style_selection(_load_project_or_404(pid))
+
+
+_COVER_BACKGROUND_LOCK = threading.Lock()
+
+
+def _cover_background_record(background_id):
+    if not isinstance(background_id, str) or not re.fullmatch(r"[a-f0-9]{64}", background_id):
+        return None
+    path = store.root / "uploads" / "cover-backgrounds" / background_id / "background.png"
+    path = _managed_file(str(path), "uploads")
+    if not path:
+        return None
+    try:
+        record = json.loads(path.with_name("metadata.json").read_text(encoding="utf-8"))
+        return (path, record) if isinstance(record, dict) else None
+    except (ValueError, OSError):
+        return None
+
+
+def _cover_background_path(background_id):
+    entry = _cover_background_record(background_id)
+    return entry[0] if entry and not entry[1].get("removed") else None
+
+
+def _cover_background_payload(path, metadata):
+    return {**metadata, "id": path.parent.name, "url": _media_url_for(path)}
+
+
+@app.get("/api/cover-backgrounds")
+def api_cover_backgrounds():
+    library = store.root / "uploads" / "cover-backgrounds"
+    items = []
+    for entry in library.glob("*/metadata.json"):
+        asset = _cover_background_record(entry.parent.name)
+        if asset and not asset[1].get("removed"):
+            items.append(_cover_background_payload(*asset))
+    return {"backgrounds": sorted(items, key=lambda item: item.get("created", ""), reverse=True)}
+
+
+@app.post("/api/cover-backgrounds")
+async def api_add_cover_background(file: UploadFile = File(...)):
+    from PIL import Image, ImageOps
+
+    limit = 16 * 1024 * 1024
+    content = await file.read(limit + 1)
+    if len(content) > limit:
+        raise HTTPException(status_code=413, detail="底图不能超过 16 MB")
+    identifier = digest(content)
+    directory = store.root / "uploads" / "cover-backgrounds" / identifier
+    output = directory / "background.png"
+    metadata = directory / "metadata.json"
+
+    def persist():
+        if asset := _cover_background_record(identifier):
+            record = asset[1]
+            if record.pop("removed", None):
+                atomic_json(metadata, record)
+            return record
+        with Image.open(io.BytesIO(content)) as source:
+            if (
+                source.format not in {"JPEG", "PNG", "WEBP"}
+                or getattr(source, "is_animated", False)
+                or source.width * source.height > 24_000_000
+            ):
+                raise ValueError("请选择 2400 万像素以内的静态 JPG、PNG 或 WebP")
+            image = ImageOps.exif_transpose(source).convert("RGB")
+        directory.mkdir(parents=True, exist_ok=True)
+        pending = directory / f"{uid()}.part"
+        image.save(pending, format="PNG")
+        pending.replace(output)
+        name = re.split(r"[/\\]", file.filename or "底图")[-1][:120]
+        record = {"name": name, "width": image.width, "height": image.height, "created": now()}
+        atomic_json(metadata, record)
+        return record
+
+    try:
+        def persist_locked():
+            with _COVER_BACKGROUND_LOCK:
+                return persist()
+
+        info = await asyncio.to_thread(persist_locked)
+    except (ValueError, OSError, Image.DecompressionBombError) as exc:
+        raise HTTPException(status_code=400, detail="底图无法读取。请选择 2400 万像素以内的静态 JPG、PNG 或 WebP") from exc
+    return {"background": _cover_background_payload(output, info)}
+
+
+@app.put("/api/cover-backgrounds/{background_id}")
+def api_rename_cover_background(background_id: str, payload: dict[str, Any] = Body(...)):
+    name = payload.get("name")
+    if not isinstance(name, str) or not 1 <= len(name.strip()) <= 120 or any(ord(char) < 32 for char in name):
+        raise HTTPException(status_code=400, detail="请输入 1–120 字的底图名称")
+    with _COVER_BACKGROUND_LOCK:
+        asset = _cover_background_record(background_id)
+        if not asset or asset[1].get("removed"):
+            raise HTTPException(status_code=404, detail="底图已移出图库")
+        path, record = asset
+        record["name"] = name.strip()
+        atomic_json(path.with_name("metadata.json"), record)
+        return {"background": _cover_background_payload(path, record)}
+
+
+@app.delete("/api/cover-backgrounds/{background_id}")
+def api_remove_cover_background(background_id: str):
+    with _COVER_BACKGROUND_LOCK:
+        asset = _cover_background_record(background_id)
+        if not asset or asset[1].get("removed"):
+            raise HTTPException(status_code=404, detail="底图已移出图库")
+        path, record = asset
+        record["removed"] = now()
+        atomic_json(path.with_name("metadata.json"), record)
+    return {"ok": True}
+
+
 def _cover_generation_options(proj, payload):
     prompt_text = str(payload.get("prompt") or "").strip()
-    style = resolve_cover_style(payload.get("style_key") or payload.get("layout_style"))
+    root = _cover_series_root(proj)
+    catalog = _cover_style_catalog()
+    choice = _cover_style_selection(proj, payload, root=root, catalog=catalog)
+    style = _selected_cover_style(choice["style_key"], catalog)
     style_key = style.key
     main_title = str(payload.get("main_title") or payload.get("cover_title") or payload.get("title") or "").strip()
     subtitle = str(payload.get("subtitle") or "").strip()
     episode_tag = str(payload.get("episode_tag") or payload.get("tag") or "").strip()
     visual_prompt = str(payload.get("visual_prompt") or payload.get("scene") or "").strip()
-    ratio = str(payload.get("ratio") or proj.ratio or "9:16").strip()
+    ratio = "9:16"
     resolution = str(payload.get("resolution") or "2K").strip()
 
     layouts = {field: _cover_text_layout(payload, field) for field in COVER_LAYOUT_FIELDS}
-    eff_title = _cover_title_text(main_title or proj.cover_title or proj.title or "精彩好书推荐",
-                                  style_key, layouts["title_layout"])
+    main_title = main_title or proj.cover_title or proj.title or "精彩好书推荐"
+    mode = payload.get("text_mode") or "ai"
+    if mode not in {"ai", "typeset", "fixed", "none"}:
+        raise ValueError("封面成图方式无效")
+    no_text = mode == "none"
+    title_lines = [] if no_text else cover_text_lines(main_title, style, layouts["title_layout"])
+    subtitle_lines = [] if no_text else cover_text_lines(subtitle, style, layouts["subtitle_layout"], subtitle=True)
+    typeset = mode in {"typeset", "fixed"}
+    background_id = payload.get("background_id") if mode == "fixed" else ""
+    if background_id and not _cover_background_path(background_id):
+        raise ValueError("所选底图不可用，请重新选择")
+    fixed = (background_id or COVER_FIXED_BACKGROUNDS.get(style.key)) if mode == "fixed" else None
+    if mode == "fixed" and not fixed:
+        raise ValueError("当前画风没有固定底图，请选择带底图的画风")
     scene_desc = visual_prompt
     if not prompt_text and not scene_desc:
         snippet = (proj.working_text or proj.original_text or proj.title or "")[:160].replace("\n", " ")
         mood = "黑白纪实场景" if style_key == "monochrome_gold" else "具有视觉冲击力的电影场景"
-        scene_desc = f"围绕主题「{eff_title.replace(chr(10), ' ')}」设计{mood}，画面内容取材自：{snippet}"
-    base_prompt = prompt_text or _build_cover_prompt(
-        proj, scene_desc, style, eff_title, subtitle, episode_tag, layouts=layouts,
+        topic = f"围绕主题「{' '.join(title_lines)}」" if title_lines else ""
+        scene_desc = f"{topic}设计{mood}，画面内容取材自：{snippet}"
+    base_prompt, prompt, negative = _cover_recipe(
+        root, style, scene_desc, main_title, subtitle, episode_tag, layouts=layouts, typeset=typeset,
+        override=prompt_text, no_text=no_text,
     )
-
-    cfg = get_image_profile(proj, require_text=True)
-    style_prefix = ""
-    if style_key != "monochrome_gold":
-        style_prefix = str(project_style(proj, prompts, store).get("prefix") or "").strip()
-    prompt = cover_request_prompt(f"{base_prompt}\n视觉质感参考：{style_prefix}" if style_prefix else base_prompt)
-    preview = {"prompt": prompt, "negative_prompt": COVER_NEGATIVE_PROMPT}
+    cfg = {"id": "fixed", "provider": "local", "model": ""} if fixed else get_image_profile(proj, require_text=mode == "ai")
+    if fixed:
+        source_name = "已上传的底图" if background_id else f"「{style.name}」的固定底图"
+        base_prompt = prompt = f"使用{source_name}，按「{style.name}」的封面风格叠加标题。"
+    preview = {"prompt": prompt, "negative_prompt": negative}
     provider = cfg["provider"]
     if provider in {"ark", "apimart", "neko", "openai"}:
-        preview = {"prompt": f"{prompt}\n避免：{COVER_NEGATIVE_PROMPT}", "negative_prompt": ""}
+        preview = {"prompt": f"{prompt}\n避免：{negative}", "negative_prompt": ""}
     elif provider == "stepfun" and float(cfg.get("cfg_scale", 1.0)) <= 1:
         preview["negative_prompt"] = ""
-    preview["signature"] = digest([preview, cfg["id"], cfg["model"], ratio, resolution])
-    config = {"main_title": eff_title, "subtitle": subtitle, "episode_tag": episode_tag, "visual_prompt": visual_prompt,
+    preview.update(main_title_lines=title_lines, subtitle_lines=subtitle_lines)
+    applied_tag = "" if no_text else episode_tag
+    preview["signature"] = digest([preview, cfg["id"], cfg["model"], ratio, resolution, style, layouts, mode,
+                                   title_lines, subtitle_lines, applied_tag, background_id])
+    config = {"main_title": "\n".join(title_lines), "subtitle": "\n".join(subtitle_lines),
+              "main_title_input": main_title, "subtitle_input": subtitle,
+              "main_title_lines": title_lines, "subtitle_lines": subtitle_lines,
+              "episode_tag": applied_tag, "episode_tag_input": episode_tag, "visual_prompt": visual_prompt,
               "ratio": ratio, "resolution": resolution, "layout_style": style.name,
-              "prompt": base_prompt, "model": cfg["model"], **layouts}
+              "style_key": style.key, "style_recipe": style._asdict(), "text_mode": mode, "fixed_background": fixed,
+              "typeset_preset": style.typeset_preset if typeset else "",
+              "background_id": background_id or "",
+              "prompt": base_prompt, "negative_prompt": negative, "model": cfg["model"], **layouts}
     return config, cfg, prompt, preview
 
 
@@ -4707,8 +5660,17 @@ def _cover_generation_options(proj, payload):
 def api_save_cover_draft(pid: str, payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
     _load_project_or_404(pid)
     draft = {key: str(payload.get(key) or "") for key in (
-        "main_title", "subtitle", "episode_tag", "visual_prompt", "ratio", "resolution", "layout_style",
+        "main_title", "subtitle", "episode_tag", "visual_prompt", "ratio", "resolution", "layout_style", "text_mode",
+        "style_key", "title_style_key",
     )}
+    for key in ("main_title", "subtitle", "episode_tag"):
+        if f"{key}_input" in payload:
+            draft[key] = str(payload[f"{key}_input"] or "")
+    draft = {key: value for key, value in draft.items() if key not in {"style_key", "title_style_key"} or value}
+    if background_id := payload.get("background_id"):
+        if not _cover_background_path(background_id):
+            raise HTTPException(status_code=400, detail="所选底图不可用，请重新选择")
+        draft["background_id"] = background_id
     try:
         draft.update({field: _cover_text_layout(payload, field) for field in COVER_LAYOUT_FIELDS if field in payload})
     except ValueError as exc:
@@ -4728,7 +5690,7 @@ def api_cover_prompt_preview(pid: str, payload: dict[str, Any] = Body(...)) -> d
 
 
 @app.post("/api/projects/{pid}/cover/generate")
-@queue_dispatch.operation("cover_generate", "cover_title duplicate_policy episode_tag layout_style main_title preview_signature prompt ratio resolution scene style_key subtitle subtitle_layout tag title title_layout visual_prompt")
+@queue_dispatch.operation("cover_generate", "background_id cover_title duplicate_policy episode_tag layout_style main_title preview_signature prompt ratio resolution scene style_key subtitle subtitle_layout tag text_mode title title_layout visual_prompt")
 async def api_cover_generate(pid: str, payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
     _load_project_or_404(pid)
 
@@ -4737,31 +5699,40 @@ async def api_cover_generate(pid: str, payload: dict[str, Any] = Body(...)) -> d
         previous_cover = _cover_state(proj)
         text_fields = ("working_text", "original_text", "title", "book_name", "person_name", "cover_title")
         config, cfg, prompt, preview = _cover_generation_options(proj, payload)
+        font_path = cover_typeset_font() if config["text_mode"] in {"typeset", "fixed"} else None
         if payload.get("preview_signature") and payload["preview_signature"] != preview["signature"]:
             raise ValueError("封面提示词已变化，请重新查看后再生成")
         cover_dir = store.project_dir(proj) / "cover"
-        update("已整理排版和提示词，等待模型生成封面", stage=0, percent=30, phase="cover_render")
-        api = CoverImageAPI(store, cfg, token, lambda msg: update(msg, stage=0, percent=60))
-        info = await _limited(
-            "image", api.image,
-            prompt,
-            COVER_NEGATIVE_PROMPT,
-            config["ratio"],
-            config["resolution"],
-            cover_dir,
-            proj.id + "/cover",
-            force=True,
-        )
-        cover_path = Path(info["path"]).resolve()
-        if not cover_path.is_file() or not cover_path.is_relative_to(cover_dir.resolve()):
-            raise ValueError("生成结果未保存在项目封面目录")
+        if config["fixed_background"]:
+            update("正在合成固定底图和标题", stage=0, percent=30, phase="cover_render")
+            cover_path = (_cover_background_path(config["background_id"]) if config["background_id"]
+                          else Path(__file__).resolve().parent.parent / "frontend" / "public" / config["fixed_background"].lstrip("/"))
+            if not cover_path or not cover_path.is_file():
+                raise ValueError("固定底图文件不可用")
+            cover_dir.mkdir(parents=True, exist_ok=True)
+        else:
+            update("已整理排版和提示词，等待模型生成封面", stage=0, percent=30, phase="cover_render")
+            image_api = CoverImageAPI if config["text_mode"] == "ai" else API
+            api = image_api(store, cfg, token, lambda msg: update(msg, stage=0, percent=60))
+            info = await _limited("image", api.image, prompt, config["negative_prompt"], config["ratio"],
+                                  config["resolution"], cover_dir, proj.id + "/cover", force=True)
+            cover_path = Path(info["path"]).resolve()
+            if not cover_path.is_file() or not cover_path.is_relative_to(cover_dir.resolve()):
+                raise ValueError("生成结果未保存在项目封面目录")
+        if font_path:
+            final_path = cover_dir / f"{uid()}-typeset.png"
+            await asyncio.to_thread(typeset_cover, cover_path, final_path, config, font_path)
+            cover_path = final_path
+        cover_3x4_path = cover_dir / f"{cover_path.stem}-3x4.png"
+        await asyncio.to_thread(crop_cover_to_3x4, cover_path, cover_3x4_path)
         update("封面已生成，正在写入项目", phase="cover_write")
         revision = uid()
-        candidate = {"id": revision, "path": str(cover_path), "created": now(), "config": config}
+        candidate = {"id": revision, "path": str(cover_path), "path_3x4": str(cover_3x4_path), "created": now(), "config": config}
 
         def add_cover(target, state):
+            first_frame = state.get("first_frame") if state["history"] else True
             target._pending_studio_settings = {"studio_cover": {
-                **state, "history": [*state["history"], candidate], "active": revision,
+                **state, "history": [*state["history"], candidate], "active": revision, "first_frame": bool(first_frame),
             }}
             target.touch()
 
@@ -4792,6 +5763,7 @@ async def api_cover_generate(pid: str, payload: dict[str, Any] = Body(...)) -> d
         return {
             "path": str(cover_path),
             "cover_image": str(cover_path),
+            "cover_image_3x4": str(cover_3x4_path),
             "image_url": str(cover_path),
             "prompt": preview["prompt"],
             "project": _project_payload(saved),
@@ -4946,6 +5918,25 @@ def _resegment_shot_subtitles(
     return out
 
 
+def _resolve_shot_spoken_text(proj: Project, shot: Shot, shot_index: int) -> str:
+    """Resolve spoken narration for TTS: prefer synced voice_script aligned by paragraph/shot."""
+    voice_script = str(getattr(proj, "voice_script", "") or "").strip()
+    base_text = ""
+    if voice_script:
+        paras = [p.strip() for p in re.split(r"\r?\n\s*\r?\n", voice_script) if p.strip()]
+        if len(paras) == 1 and "\n" in voice_script:
+            lines = [ln.strip() for ln in voice_script.splitlines() if ln.strip()]
+            if len(lines) == len(proj.shots):
+                paras = lines
+        if len(paras) == len(proj.shots) and 0 <= shot_index < len(paras):
+            base_text = clean_storyboard_narration(paras[shot_index])
+        elif len(proj.shots) == 1:
+            base_text = clean_storyboard_narration(voice_script)
+    if not base_text:
+        base_text = clean_storyboard_narration(shot.text)
+    return apply_pronunciation_map(base_text, getattr(proj, "pronunciation_map", None))
+
+
 @app.post("/api/projects/{pid}/audio/tts")
 @app.post("/api/projects/{pid}/audio/batch", name="api_project_audio_batch")
 @queue_dispatch.operation("tts", "concurrency duplicate_policy only_missing shot_index shot_ref")
@@ -5014,7 +6005,9 @@ async def api_project_tts(pid: str, payload: dict[str, Any] = Body(default_facto
                     percent=round(95 * (completed + len(errors) + len(retained)) / max(1, total)),
                 )
                 try:
-                    spoken_text = apply_pronunciation_map(s.text, getattr(proj, "pronunciation_map", None))
+                    spoken_text = _resolve_shot_spoken_text(proj, s, i)
+                    if not spoken_text.strip():
+                        raise ValueError("该镜旁白为空，请先填写文案")
                     try:
                         info = await _limited(
                             "tts", api.synthesize,
@@ -5319,6 +6312,32 @@ def _relocate_draft_folder(src_dir: Path, target_dir: Path) -> None:
         raise
 
 
+@app.post("/api/projects/{pid}/archive-assets")
+def api_archive_project_assets(pid: str) -> dict[str, Any]:
+    proj = _load_project_or_404(pid)
+    dest_dir = Path(_ensure_dated_project_dir(proj) or _default_archive_root())
+    cover_state = _cover_state(proj)
+    active_cover = _find_cover(cover_state["history"], cover_state["active"])
+    cover_9x16 = Path(active_cover["path"]) if active_cover and _file_exists(active_cover.get("path")) else None
+    cover_3x4 = Path(active_cover["path_3x4"]) if active_cover and _file_exists(active_cover.get("path_3x4")) else None
+    if cover_9x16 is None:
+        legacy_cover = store.root / "projects" / proj.id / "cover" / "cover.png"
+        if legacy_cover.is_file():
+            cover_9x16 = legacy_cover
+    cover_draft = store.setting(f"studio_cover_draft:{pid}", {}) or {}
+    saved_files = archive_project_assets(
+        dest_dir,
+        proj,
+        store.project_dir(proj),
+        cover_9x16=cover_9x16,
+        cover_3x4=cover_3x4,
+        cover_draft=cover_draft,
+        concat_audio_fn=concat_audio,
+    )
+    store.set_setting(f"studio_archive_path:{pid}", str(dest_dir))
+    return {"archive_dir": str(dest_dir), "files": saved_files, "project": _project_payload(proj)}
+
+
 @app.post("/api/projects/{pid}/export")
 @app.post("/api/projects/{pid}/export/jianying", name="api_project_export_jianying")
 @queue_dispatch.operation("export", "draft_root only_missing overwrite_existing")
@@ -5484,7 +6503,39 @@ def api_select_project_bgm(pid: str, payload: dict[str, Any] = Body(...)):
 # ─────────────────────────────────────────────────────────────────────────────
 
 
-_WHISPER_SETTING_KEYS = ("whisper_url", "whisper_model")
+_WHISPER_SETTING_KEYS = ("whisper_url", "whisper_model", "whisper_transcription_path", "whisper_models_path")
+
+
+async def _project_local_whisper(scope, audio_path, **kwargs):
+    aid = store.attempt("asr", scope, {"model": kwargs["model"]}, "local-whisper")
+    try:
+        result = await transcribe_local_whisper_chunked(audio_path, **kwargs)
+    except (Exception, asyncio.CancelledError):
+        store.update_attempt(aid, "failed")
+        raise
+    store.update_attempt(aid, "succeeded")
+    return result
+
+
+def _whisper_transcription_path() -> str:
+    return str(store.setting("whisper_transcription_path", "") or DEFAULT_WHISPER_TRANSCRIPTION_PATH)
+
+
+def _whisper_service_path(value, default):
+    path = str(value or "").strip() or default
+    if not path.startswith("/") or path.startswith("//") or any(char in path for char in "\\?#") or any(char.isspace() for char in path):
+        raise HTTPException(status_code=400, detail="Whisper 请求路径须以单个 / 开头，例如 /v1/audio/transcriptions")
+    return path
+
+
+def _whisper_service_url(value):
+    url = str(value or "").strip() or DEFAULT_WHISPER_URL
+    if "://" not in url:
+        url = "http://" + url
+    parsed = urlsplit(url)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname or parsed.username or parsed.password or parsed.query or parsed.fragment:
+        raise HTTPException(status_code=400, detail="请填写 Whisper 服务地址，例如 http://127.0.0.1:8000")
+    return url.rstrip("/")
 
 
 def _whisper_configuration(
@@ -5500,8 +6551,20 @@ def _whisper_configuration(
 @app.get("/api/whisper/health")
 async def api_whisper_health() -> dict[str, Any]:
     url, _ = _whisper_configuration()
+    return await _whisper_health_payload(url, str(store.setting("whisper_models_path", "") or DEFAULT_WHISPER_MODELS_PATH))
+
+
+@app.post("/api/whisper/health")
+async def api_probe_whisper(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+    return await _whisper_health_payload(
+        _whisper_service_url(payload.get("whisper_url")),
+        _whisper_service_path(payload.get("whisper_models_path"), DEFAULT_WHISPER_MODELS_PATH),
+    )
+
+
+async def _whisper_health_payload(url, models_path):
     try:
-        res = await check_whisper_server(url)
+        res = await check_whisper_server(url, models_path)
         models = res.get("models") or []
         return {
             "ok": bool(res.get("ok")),
@@ -5557,6 +6620,7 @@ async def api_whisper_transcribe(
         asr_result = await transcribe_local_whisper_chunked(
             saved_path,
             base_url=whisper_url,
+            transcription_path=_whisper_transcription_path(),
             model=whisper_model,
             language=language or "zh",
             token=token,
@@ -5735,6 +6799,14 @@ def _alignment_input(project):
     ])
 
 
+def _alignment_source(project, source: str) -> Path | None:
+    archived = _managed_file(source, "projects")
+    original_dir = (store.project_dir(project) / "audio" / "imported" / "full").resolve()
+    if archived and archived.is_relative_to(original_dir):
+        return archived
+    return _managed_file(source, "uploads")
+
+
 def _alignment_plan_rows(raw) -> list[dict[str, Any]]:
     if raw is None:
         return []
@@ -5781,10 +6853,7 @@ async def _submit_alignment(payload, plan: list[dict[str, Any]], preview_input=N
         raise HTTPException(status_code=409, detail="分镜文案、顺序或录音字幕已变化，请重新识别对齐")
     if not preview_input and payload.get("project_updated") and payload["project_updated"] != initial.updated:
         raise bridge.ProjectConflict()
-    archived = _managed_file(src_path, "projects")
-    legacy = _managed_file(src_path, "uploads")
-    original_dir = (store.project_dir(initial) / "audio" / "imported" / "full").resolve()
-    if not legacy and not (archived and archived.is_relative_to(original_dir)):
+    if not _alignment_source(initial, src_path):
         raise HTTPException(status_code=400, detail="此项目的原始音视频文件不存在，请重新上传识别")
     if not plan:
         raise HTTPException(status_code=400, detail="没有可应用的对齐区间")
@@ -5876,6 +6945,21 @@ def _save_local_preferences(payload: dict[str, Any]) -> None:
     store.update_settings(tuple(_LOCAL_PREFERENCE_ALIASES.values()), edit)
 
 
+@app.get("/api/settings/model-costs")
+def api_model_cost_settings():
+    return store.setting(model_costs.SETTING, model_costs.DEFAULT)
+
+
+@app.put("/api/settings/model-costs")
+def api_save_model_cost_settings(payload: dict[str, Any] = Body(...)):
+    try:
+        settings = model_costs.validate_settings(payload)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    store.set_setting(model_costs.SETTING, settings)
+    return settings
+
+
 @app.get("/api/settings")
 def api_get_settings() -> dict[str, Any]:
     role_keys = [f"{role}_llm_{suffix}" for role in (*LLM_ROLES, *COPY_REWRITE_ROUND_ROLES)
@@ -5884,6 +6968,7 @@ def api_get_settings() -> dict[str, Any]:
         *_LOCAL_PREFERENCE_KEYS, *role_keys, *(f"{kind}_concurrency" for kind in GENERATION_DEFAULTS),
         "asset_library_root", "archive_root", "copy_rewrite_rounds", "copy_strict_wenpp_gate",
         "visible_jianying_options",
+        "storyboard_min_shots", "storyboard_max_shots",
     )
     selectable = list_profiles()
     profiles = [sanitize_profile_for_client(p) for p in selectable]
@@ -5894,6 +6979,7 @@ def api_get_settings() -> dict[str, Any]:
         active_key, model_key = bridge.model_preference_keys(kind)
         preferences[active_key], preferences[model_key] = bridge.model_preference_for_client(kind, saved, selectable)
     whisper_url, whisper_model = _whisper_configuration(saved=saved)
+    default_asr_engine = str(store.setting("default_asr_engine", "local_whisper") or "local_whisper")
     visual_assets = asset_choices(saved.get("asset_library_root", ""))
     visible_options = _visible_jianying_options(saved)
     jianying_options = _jianying_options(visible_options)
@@ -5905,9 +6991,18 @@ def api_get_settings() -> dict[str, Any]:
         **{alias: preferences[canonical] for alias, canonical in _LOCAL_PREFERENCE_ALIASES.items()},
         "whisper_url": whisper_url,
         "whisper_model": whisper_model,
+        "whisper_transcription_path": saved.get("whisper_transcription_path") or DEFAULT_WHISPER_TRANSCRIPTION_PATH,
+        "whisper_models_path": saved.get("whisper_models_path") or DEFAULT_WHISPER_MODELS_PATH,
+        "default_asr_engine": default_asr_engine,
+        "whisper_models": [{"label": label, "value": value} for label, value in WHISPER_MODEL_PRESETS],
+        "intake_vision_model": store.setting("intake_vision_model", ""),
+        "intake_ai_calibrate": bool(store.setting("intake_ai_calibrate", default_asr_engine == "local_whisper")),
+        "comment_guide_categories": COMMENT_GUIDE_CATEGORIES,
         "jianying_assets": visual_assets,
         **{key: saved.get(key, "") for key in role_keys},
         "copy_rewrite_rounds": _configured_copy_rewrite_rounds(saved),
+        "storyboard_min_shots": saved.get("storyboard_min_shots") or "",
+        "storyboard_max_shots": saved.get("storyboard_max_shots") or "",
         "copy_strict_wenpp_gate": _copy_strict_wenpp_gate_enabled(saved),
         **{f"{kind}_concurrency": _generation_limit(kind, saved) for kind in GENERATION_DEFAULTS},
         "archive_root": saved.get("archive_root", ""),
@@ -5917,6 +7012,8 @@ def api_get_settings() -> dict[str, Any]:
         "providers": profiles,
         "comment_templates": _load_all_comment_templates(),
         "jianying_presets": _load_jianying_presets(),
+        **_cover_style_catalog(),
+        "cover_style_tracks": [{"key": key, "name": entry[0]} for key, entry in CATEGORIES.items()],
         "all_jianying_animations": _all_pyjy_animation_catalog(),
         "visible_jianying_options": visible_options,
         **jianying_options,
@@ -6056,8 +7153,29 @@ async def api_restart_to_migrate():
     return {"restarting": True}
 
 
+@app.post("/api/system/restart", status_code=202)
+async def api_restart_workbench():
+    if app.state.storage_restarting:
+        raise HTTPException(status_code=409, detail="工作台正在重启中")
+    if app.state.storage_writes or tasks.has_active():
+        raise HTTPException(status_code=409, detail="当前仍有后台任务正在处理，请等待完成后再重启工作台")
+    restart = getattr(app.state, "restart_backend", None)
+    if restart is None:
+        raise HTTPException(status_code=409, detail="当前启动方式不支持热重启，请通过工作台启动程序重启")
+    app.state.storage_restarting = True
+    asyncio.get_running_loop().call_later(0.3, restart)
+    return {"restarting": True}
+
+
 @app.put("/api/settings")
 def api_put_settings(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+    payload = dict(payload)
+    if "whisper_url" in payload:
+        payload["whisper_url"] = _whisper_service_url(payload["whisper_url"])
+    for key, fallback in (("whisper_transcription_path", DEFAULT_WHISPER_TRANSCRIPTION_PATH),
+                          ("whisper_models_path", DEFAULT_WHISPER_MODELS_PATH)):
+        if key in payload:
+            payload[key] = _whisper_service_path(payload[key], fallback)
     intake_in = dict(payload.get("intake_config") or {}) if isinstance(payload.get("intake_config"), dict) else {}
     for flat, nested in (("henghengmao_base_url", "hhm_endpoint"), ("doubao_asr_resource_id", "doubao_resource")):
         if flat in payload:
@@ -6072,12 +7190,31 @@ def api_put_settings(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
         if url and current_intake.get(key) and not supplied and _endpoint_origin(url) != _endpoint_origin(current_intake[field]):
             raise HTTPException(status_code=400, detail="修改服务域名时请重新填写该服务的密钥")
     merged = dict(payload)
+    shot_keys = ("storyboard_min_shots", "storyboard_max_shots")
+    if "intake_vision_model" in merged:
+        vision_model = str(merged["intake_vision_model"] or "").strip()
+        if vision_model and vision_model != store.setting("intake_vision_model", ""):
+            try:
+                bridge.resolve_model("vision", vision_model)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=f"封面识别模型不可用：{exc}") from exc
+        merged["intake_vision_model"] = vision_model
+    if "intake_ai_calibrate" in merged and type(merged["intake_ai_calibrate"]) is not bool:
+        raise HTTPException(status_code=400, detail="请选择是否自动校准转写")
+    split_defaults = {}
+    if any(key in merged for key in shot_keys):
+        current = store.read_settings(*shot_keys)
+        for key, label in zip(shot_keys, ("AI 分镜最少镜数", "AI 分镜最多镜数")):
+            value = merged.get(key, current.get(key))
+            split_defaults[key] = "" if value in (None, "") else _integer_setting(value, label, 100)
+        if all(split_defaults.values()) and split_defaults[shot_keys[0]] > split_defaults[shot_keys[1]]:
+            raise HTTPException(status_code=400, detail="AI 分镜最少镜数不能大于最多镜数")
     for directory_key in ("archive_root", "asset_library_root"):
         if directory_key in merged:
             merged[directory_key] = _archive_root_setting(merged[directory_key])
     concurrency = {f"{kind}_concurrency": _integer_setting(
         merged[f"{kind}_concurrency"], label, MAX_GENERATION_CONCURRENCY
-    ) for kind, label in (("image", "生图并发数"), ("tts", "配音并发数")) if f"{kind}_concurrency" in merged}
+    ) for kind, label in (("text", "文本并发数"), ("image", "生图并发数"), ("tts", "配音并发数")) if f"{kind}_concurrency" in merged}
     for role in (*LLM_ROLES, *COPY_REWRITE_ROUND_ROLES):
         provider_key, model_key = f"{role}_llm_provider_id", f"{role}_llm_model"
         if provider_key not in merged and model_key not in merged:
@@ -6094,6 +7231,8 @@ def api_put_settings(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
         merged.update({provider_key: provider, model_key: model if provider else ""})
     _save_local_preferences(payload)
     store.write_settings(concurrency)
+    if split_defaults:
+        store.write_settings(split_defaults)
     for key in (
         *(f"{role}_llm_{suffix}" for role in (*LLM_ROLES, *COPY_REWRITE_ROUND_ROLES) for suffix in ("provider_id", "model")),
         "archive_root",
@@ -6101,6 +7240,12 @@ def api_put_settings(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
     ):
         if key in merged and merged[key] is not None:
             store.set_setting(key, str(merged[key]).strip())
+    if "default_asr_engine" in merged and merged["default_asr_engine"] is not None:
+        asr_val = str(merged["default_asr_engine"]).strip().lower()
+        store.set_setting("default_asr_engine", asr_val if asr_val in ("local_whisper", "doubao") else "local_whisper")
+    for key in ("intake_vision_model", "intake_ai_calibrate"):
+        if key in merged:
+            store.set_setting(key, merged[key])
     if "copy_rewrite_rounds" in merged and merged["copy_rewrite_rounds"] is not None:
         rounds_val = "4" if str(merged["copy_rewrite_rounds"]).strip() == "4" else "3"
         store.set_setting("copy_rewrite_rounds", rounds_val)
@@ -6300,6 +7445,7 @@ def _serialize_style_item(style: dict[str, Any], *, is_custom: bool = False) -> 
         "kind": "style",
         "category": "style",
         "is_custom": is_custom,
+        "preview_image": str(style.get("preview_image") or "").strip(),
         "content": content,
     }
 
@@ -6482,7 +7628,7 @@ def _edit_prompt_style(saved, pid: str, payload: dict[str, Any]):
     base_style = next((style for style in prompts.styles if str(style.get("id") or "") == pid), {"id": pid})
     existing = next((style for style in custom_styles if str(style.get("id") or "") == pid), None)
     merged = {**base_style, **(existing or {})}
-    for field in ("name", "description", "tag", "shortName", "prefix", "suffix", "negativePrompt"):
+    for field in ("name", "description", "tag", "shortName", "prefix", "suffix", "negativePrompt", "preview_image"):
         if field in payload and payload[field] is not None:
             merged[field] = str(payload[field])
     if "content" in payload and not any(k in payload for k in ("prefix", "suffix", "negativePrompt")):
@@ -6526,6 +7672,406 @@ def api_prompt_versions(pid: str, kind: str = Query("prompt")):
     if kind not in {"prompt", "style"}:
         raise HTTPException(status_code=400, detail="未知版本类型")
     return {"versions": store.prompt_history(kind, pid)}
+
+
+@app.post("/api/styles")
+def api_create_visual_style(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+    name = str(payload.get("name") or "").strip()
+    prefix = str(payload.get("prefix") or "").strip()
+    if not name:
+        raise HTTPException(status_code=400, detail="请填写视觉画风名称")
+    if not prefix:
+        raise HTTPException(status_code=400, detail="请填写正向提示词前缀")
+    sid = str(payload.get("id") or "").strip() or f"custom_{uid()[:8]}"
+    style = store.update_prompt_asset("style", sid, lambda saved: _edit_prompt_style(saved, sid, {
+        "name": name,
+        "shortName": str(payload.get("shortName") or name).strip()[:16],
+        "tag": str(payload.get("tag") or "自定义").strip()[:20],
+        "description": str(payload.get("description") or "").strip(),
+        "prefix": prefix,
+        "suffix": str(payload.get("suffix") or "").strip(),
+        "negativePrompt": str(payload.get("negativePrompt") or "").strip(),
+        "preview_image": str(payload.get("preview_image") or "").strip(),
+    }))
+    return {"style": _serialize_style_item(style, is_custom=True)}
+
+
+@app.put("/api/styles/{style_id}")
+def api_update_visual_style(style_id: str, payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+    name = str(payload.get("name") or "").strip()
+    prefix = str(payload.get("prefix") or "").strip()
+    if not name:
+        raise HTTPException(status_code=400, detail="请填写视觉画风名称")
+    if not prefix:
+        raise HTTPException(status_code=400, detail="请填写正向提示词前缀")
+    style = store.update_prompt_asset("style", style_id, lambda saved: _edit_prompt_style(saved, style_id, {
+        "name": name,
+        "shortName": str(payload.get("shortName") or name).strip()[:16],
+        "tag": str(payload.get("tag") or "自定义").strip()[:20],
+        "description": str(payload.get("description") or "").strip(),
+        "prefix": prefix,
+        "suffix": str(payload.get("suffix") or "").strip(),
+        "negativePrompt": str(payload.get("negativePrompt") or "").strip(),
+        "preview_image": str(payload.get("preview_image") or "").strip(),
+    }))
+    return {"style": _serialize_style_item(style, is_custom=True)}
+
+
+@app.delete("/api/styles/{style_id}")
+def api_delete_visual_style(style_id: str) -> dict[str, Any]:
+    custom_styles = [s for s in (store.setting("custom_styles", []) or []) if isinstance(s, dict)]
+    next_styles = [s for s in custom_styles if str(s.get("id") or "") != style_id]
+    if len(next_styles) == len(custom_styles):
+        raise HTTPException(status_code=404, detail="未找到可删除的自定义画风")
+    store.set_setting("custom_styles", next_styles)
+    return {"ok": True}
+
+
+@app.get("/api/cover-styles")
+def api_list_cover_styles() -> dict[str, Any]:
+    return _cover_style_catalog()
+
+
+def _normalize_cover_import(row, location, *, title):
+    common = {"key", "name", "demo_ref"}
+    allowed = common | ({"prompt", "typeset_preset"} if title else {
+        "description", "summary", "negative_prompt", "title_wrap", "title_max_lines", "inherit_project_style",
+    })
+    if not isinstance(row, dict):
+        raise HTTPException(status_code=400, detail=f"{location} 应为一个对象")
+    if extra := row.keys() - allowed:
+        raise HTTPException(status_code=400, detail=f"{location} 含未知字段：{', '.join(sorted(extra))}")
+
+    def field(name, limit, *, required=False):
+        value = row.get(name, "")
+        if not isinstance(value, str) or (required and not value.strip()) or len(value.strip()) > limit:
+            raise HTTPException(status_code=400, detail=f"{location} 的 {name} 需为{'非空' if required else ''}字符串，最多 {limit} 字符")
+        return value.strip()
+
+    key = field("key", 64, required=True)
+    if not re.fullmatch(r"[a-z][a-z0-9_-]{2,63}", key):
+        raise HTTPException(status_code=400, detail=f"{location} 的 key 须以小写英文字母开头，使用 3–64 个小写字母、数字、连字符或下划线")
+    entry = {"key": key, "name": field("name", 32, required=True)}
+    if demo := field("demo_ref", 20):
+        if demo not in COVER_DEMO_REFS:
+            raise HTTPException(status_code=400, detail=f"{location} 引用了未知的内置示例 {demo}")
+        entry["demo_ref"] = demo
+    if title:
+        preset = field("typeset_preset", 12) or "t7"
+        if preset not in {item["key"] for item in COVER_TITLE_STYLES if item["key"] != "legacy"}:
+            raise HTTPException(status_code=400, detail=f"{location} 的本地排字预设必须是 t1–t8")
+        return {**entry, "prompt": field("prompt", 1200, required=True), "typeset_preset": preset}
+
+    wrap = field("title_wrap", 12) or "auto"
+    lines = row.get("title_max_lines", 2)
+    inherit = row.get("inherit_project_style", False)
+    if wrap not in {"auto", "preserve", "legacy"} or type(lines) is not int or lines not in {2, 3} or type(inherit) is not bool:
+        raise HTTPException(status_code=400, detail=f"{location} 的换行规则、最大行数或继承项目画风设置无效")
+    return {**entry, "description": field("description", 600, required=True),
+            "summary": field("summary", 60), "negative_prompt": field("negative_prompt", 600),
+            "title_wrap": wrap, "title_max_lines": lines, "inherit_project_style": inherit}
+
+
+@app.post("/api/cover-styles/import")
+def api_import_cover_styles(payload: dict[str, Any] = Body(...)):
+    if type(payload.get("schema_version")) is not int or payload["schema_version"] != 1:
+        raise HTTPException(status_code=400, detail="模板 schema_version 须为 1")
+    if payload.keys() - {"schema_version", "cover_styles", "title_styles"}:
+        raise HTTPException(status_code=400, detail="模板顶层只接受 schema_version、cover_styles 和 title_styles")
+    libraries = {
+        "cover_styles": ("custom_cover_styles", cover_style_options()),
+        "title_styles": ("custom_cover_title_styles", COVER_TITLE_STYLES),
+    }
+    parsed = {}
+    for group, (_, builtins) in libraries.items():
+        raw = payload.get(group, [])
+        if not isinstance(raw, list) or len(raw) > 100:
+            raise HTTPException(status_code=400, detail=f"{group} 每批最多 100 项")
+        entries = [_normalize_cover_import(row, f"{group} 第 {index} 项", title=group == "title_styles")
+                   for index, row in enumerate(raw, 1)]
+        keys = {entry["key"] for entry in entries}
+        if len(keys) != len(entries):
+            raise HTTPException(status_code=400, detail=f"{group} 的 key 有重复")
+        reserved = keys & {entry["key"] for entry in builtins}
+        if reserved:
+            raise HTTPException(status_code=409, detail=f"内置风格不能由模板覆盖：{', '.join(sorted(reserved))}")
+        parsed[group] = entries
+    if not any(parsed.values()):
+        raise HTTPException(status_code=400, detail="模板里没有可导入的风格")
+    counts = {group: {"added": 0, "unchanged": 0} for group in libraries}
+
+    def merge(current):
+        merged = {}
+        for group, (setting, _) in libraries.items():
+            saved = list(current.get(setting, []))
+            by_key = {entry["key"]: entry for entry in saved if isinstance(entry, dict) and "key" in entry}
+            for entry in parsed[group]:
+                existing = by_key.get(entry["key"])
+                if existing is None:
+                    saved.append(entry)
+                    counts[group]["added"] += 1
+                elif all(existing.get(key) == value for key, value in entry.items()) and existing.get("demo_ref", "") == entry.get("demo_ref", ""):
+                    counts[group]["unchanged"] += 1
+                else:
+                    raise HTTPException(status_code=409, detail=f"{group} 的 {entry['key']} 已被不同配置使用，请修改编号后再导入")
+            merged[setting] = saved
+        return merged
+
+    store.update_settings(tuple(setting for setting, _ in libraries.values()), merge)
+    return {"summary": counts}
+
+
+@app.post("/api/cover-title-styles")
+def api_create_cover_title_style(payload: dict[str, Any] = Body(...)):
+    entry = {**payload, "key": payload.get("key") or f"title_{uid()[:12]}"}
+    result = api_import_cover_styles({"schema_version": 1, "title_styles": [entry]})
+    return {"summary": result["summary"], "cover_title_styles": _cover_style_catalog()["cover_title_styles"]}
+
+
+@app.put("/api/cover-styles/default")
+def api_set_default_cover_style(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+    key = str(payload.get("key") or "").strip()
+
+    def save(current):
+        if not any(style["key"] == key for style in _cover_style_catalog(current)["cover_styles"]):
+            raise HTTPException(status_code=400, detail="请选择有效的封面风格")
+        return {"default_cover_style": key}
+
+    store.update_settings(_COVER_STYLE_SETTINGS, save)
+    return {"default_cover_style": key}
+
+
+@app.put("/api/cover-styles/order")
+def api_set_cover_style_order(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+    keys = payload.get("keys")
+    if not isinstance(keys, list) or any(not isinstance(key, str) or not key.strip() for key in keys):
+        raise HTTPException(status_code=400, detail="请提供有效的封面风格顺序列表")
+
+    def save(current):
+        catalog = _cover_style_catalog(current)
+        existing_keys = [item["key"] for item in catalog["cover_styles"]]
+        existing_set = set(existing_keys)
+        deduped = list(dict.fromkeys(key.strip() for key in keys))
+        if any(key not in existing_set for key in deduped):
+            raise HTTPException(status_code=400, detail="排序列表中包含不存在的封面风格")
+        remaining = [key for key in existing_keys if key not in set(deduped)]
+        return {"cover_style_order": [*deduped, *remaining]}
+
+    store.update_settings(_COVER_STYLE_SETTINGS, save)
+    catalog = _cover_style_catalog()
+    return {"cover_style_order": catalog["cover_style_order"], "cover_styles": catalog["cover_styles"]}
+
+
+@app.put("/api/cover-styles/{key}/visibility")
+def api_set_cover_style_visibility(key: str, payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+    raw_hidden = payload.get("hidden")
+    if type(raw_hidden) is not bool:
+        raise HTTPException(status_code=400, detail="请提供布尔值 hidden")
+
+    def save(current):
+        catalog = _cover_style_catalog(current)
+        existing_keys = [item["key"] for item in catalog["cover_styles"]]
+        if key not in existing_keys:
+            raise HTTPException(status_code=404, detail="封面画风已删除或不存在")
+        existing_set = set(existing_keys)
+        hidden_list = [k for k in (current.get("hidden_cover_styles") or []) if isinstance(k, str) and k in existing_set and k != key]
+        if raw_hidden:
+            hidden_list.append(key)
+        return {"hidden_cover_styles": list(dict.fromkeys(hidden_list))}
+
+    store.update_settings(_COVER_STYLE_SETTINGS, save)
+    catalog = _cover_style_catalog()
+    return {
+        "key": key,
+        "hidden": raw_hidden,
+        "hidden_cover_styles": catalog["hidden_cover_styles"],
+        "cover_styles": catalog["cover_styles"],
+        "default_cover_style": catalog["default_cover_style"],
+    }
+
+
+@app.put("/api/cover-styles/pools")
+def api_set_cover_style_pools(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+    def validate(raw, known):
+        if not isinstance(raw, dict) or raw.keys() - known.keys():
+            raise HTTPException(status_code=400, detail="封面默认风格配置无效")
+        result = {}
+        for kind, keys in raw.items():
+            if not isinstance(keys, list) or any(not isinstance(key, str) or key not in known[kind] for key in keys):
+                raise HTTPException(status_code=400, detail="请选择现有封面画风或标题风格")
+            result[kind] = list(dict.fromkeys(keys))
+        return result
+
+    tracks = payload.get("tracks", {})
+    if not isinstance(tracks, dict) or tracks.keys() - CATEGORIES.keys():
+        raise HTTPException(status_code=400, detail="内容赛道无效")
+
+    def save(current):
+        catalog = _cover_style_catalog(current)
+        known = {"visual": {style["key"] for style in catalog["cover_styles"]},
+                 "title": {style["key"] for style in catalog["cover_title_styles"]}}
+        return {"cover_style_pools": {"default": validate(payload.get("default", {}), known),
+                                      "tracks": {key: validate(value, known) for key, value in tracks.items()}}}
+
+    store.update_settings(_COVER_STYLE_SETTINGS, save)
+    return {"cover_style_pools": store.setting("cover_style_pools", {})}
+
+
+def _cover_style_fields(payload, key):
+    existing = next((style for style in _cover_style_catalog()["cover_styles"] if style["key"] == key), {})
+    wrap = payload.get("title_wrap", existing.get("title_wrap", "legacy"))
+    lines = payload.get("title_max_lines", existing.get("title_max_lines", 2))
+    inherit = payload.get("inherit_project_style", existing.get("inherit_project_style", key != "monochrome_gold"))
+    if wrap not in ("legacy", "auto", "preserve") or type(lines) is not int or lines not in (2, 3) or type(inherit) is not bool:
+        raise HTTPException(status_code=400, detail="封面换行或画风继承设置无效")
+    result = {
+        "negative_prompt": str(payload.get("negative_prompt", existing.get("negative_prompt", "")) or "").strip()[:600],
+        "typography": str(payload.get("typography", existing.get("typography", "")) or "").strip()[:600],
+        "typeset_preset": existing.get("typeset_preset", ""),
+        "title_wrap": wrap, "title_max_lines": lines, "inherit_project_style": inherit,
+    }
+    if existing.get("demo_ref"):
+        result["demo_ref"] = existing["demo_ref"]
+    return result
+
+
+def _write_custom_cover_style(entry, *, updating=False):
+    def merge(current):
+        if (entry["key"] in (current.get("removed_cover_styles") or {}).get("visual", [])
+                or updating and not any(item["key"] == entry["key"] for item in _cover_style_catalog(current)["cover_styles"])):
+            raise HTTPException(status_code=404, detail="封面画风已删除或不存在")
+        styles = [style for style in (current.get("custom_cover_styles") or [])
+                  if isinstance(style, dict) and style.get("key") != entry["key"]]
+        return {"custom_cover_styles": [*styles, entry]}
+
+    store.update_settings(_COVER_STYLE_SETTINGS, merge)
+
+
+@app.post("/api/cover-styles")
+def api_create_cover_style(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+    name = str(payload.get("name") or "").strip()
+    description = str(payload.get("description") or "").strip()
+    summary = str(payload.get("summary") or "").strip()
+    if not name or not description:
+        raise HTTPException(status_code=400, detail="请填写封面风格名称和描述")
+    key = str(payload.get("key") or "").strip() or f"custom_{uid()[:8]}"
+    entry = {
+        "key": key,
+        "name": name[:32],
+        "summary": summary[:60],
+        "description": description[:600],
+        "preview_image": str(payload.get("preview_image") or "").strip(),
+        **_cover_style_fields(payload, key),
+    }
+    _write_custom_cover_style(entry)
+    return {"cover_style": {**entry, "is_custom": True}, "cover_styles": _cover_style_catalog()["cover_styles"]}
+
+
+@app.put("/api/cover-styles/{key}")
+def api_update_cover_style(key: str, payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+    name = str(payload.get("name") or "").strip()
+    description = str(payload.get("description") or "").strip()
+    summary = str(payload.get("summary") or "").strip()
+    if not name or not description:
+        raise HTTPException(status_code=400, detail="请填写封面风格名称和描述")
+    entry = {
+        "key": key,
+        "name": name[:32],
+        "summary": summary[:60],
+        "description": description[:600],
+        "preview_image": str(payload.get("preview_image") or "").strip(),
+        **_cover_style_fields(payload, key),
+    }
+    _write_custom_cover_style(entry, updating=True)
+    return {"cover_style": {**entry, "is_custom": True}, "cover_styles": _cover_style_catalog()["cover_styles"]}
+
+
+@app.delete("/api/cover-styles/{key}")
+def api_delete_cover_style(key: str) -> dict[str, Any]:
+    return _delete_cover_style(key, "visual")
+
+
+@app.delete("/api/cover-title-styles/{key}")
+def api_delete_cover_title_style(key: str) -> dict[str, Any]:
+    return _delete_cover_style(key, "title")
+
+
+def _delete_cover_style(key, kind):
+    catalog_key = "cover_styles" if kind == "visual" else "cover_title_styles"
+    custom_key = "custom_" + catalog_key
+    builtins = cover_style_options() if kind == "visual" else COVER_TITLE_STYLES
+
+    def remove(current):
+        catalog = _cover_style_catalog(current)
+        if not any(item["key"] == key for item in catalog[catalog_key]):
+            raise HTTPException(status_code=404, detail="风格已删除或不存在")
+        changes = {custom_key: [item for item in (current.get(custom_key) or [])
+                                if not isinstance(item, dict) or item.get("key") != key]}
+        if any(item["key"] == key for item in builtins):
+            removed = current.get("removed_cover_styles") or {}
+            changes["removed_cover_styles"] = {**removed, kind: [*removed.get(kind, []), key]}
+
+        def trim(rule):
+            return {**rule, kind: [item for item in rule[kind] if item != key]} if kind in rule else rule
+
+        pools = catalog["cover_style_pools"]
+        changes["cover_style_pools"] = {"default": trim(pools.get("default", {})),
+                                        "tracks": {track: trim(rule) for track, rule in pools.get("tracks", {}).items()}}
+        if kind == "visual":
+            if key == catalog["default_cover_style"]:
+                changes["default_cover_style"] = ""
+            if isinstance(current.get("cover_style_order"), list):
+                changes["cover_style_order"] = [item for item in current["cover_style_order"] if item != key]
+            if isinstance(current.get("hidden_cover_styles"), list):
+                changes["hidden_cover_styles"] = [item for item in current["hidden_cover_styles"] if item != key]
+        return changes
+
+    store.update_settings(_COVER_STYLE_SETTINGS, remove)
+    return {"ok": True, **_cover_style_catalog()}
+
+
+@app.post("/api/styles/demo-image")
+async def api_generate_style_demo_image(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+    kind = str(payload.get("kind") or "visual").strip().lower()
+    ratio = str(payload.get("ratio") or ("3:4" if kind == "cover" else "9:16")).strip()
+    cfg = bridge.resolve_model("image", str(payload.get("model") or ""))
+    token = bridge.CancelToken()
+    out_dir = store.root / "uploads" / "style-demos"
+    if kind == "cover":
+        desc = str(payload.get("description") or "").strip()
+        if not desc:
+            raise HTTPException(status_code=400, detail="请先填写封面风格描述后再生成 Demo 图")
+        client = CoverImageAPI(store, cfg, token)
+        style_key = str(payload.get("key") or "demo")
+        style = CoverStyle(
+            key=style_key, name=str(payload.get("name") or "封面风格"), description=desc,
+            **{key: value for key, value in _cover_style_fields(payload, style_key).items() if key in CoverStyle._fields},
+        )
+        _, prompt, neg = _cover_recipe(
+            Project(), style, "一位读者在书桌边翻开一本精装书，窗外的灯光照过纸页",
+            "总说没空读书？\n每天先读这两页", "从下班后的十分钟开始",
+        )
+    else:
+        prefix = str(payload.get("prefix") or "").strip()
+        if not prefix:
+            raise HTTPException(status_code=400, detail="请先填写正向提示词前缀后再生成 Demo 图")
+        client = API(store, cfg, token)
+        suffix = str(payload.get("suffix") or "").strip()
+        sample = str(payload.get("sample_prompt") or "温暖午后书房木桌上摊开一本精装书，阳光透过窗棂洒在纸页上，旁边一杯热茶，细腻光影，电影构图").strip()
+        prompt = ", ".join(p for p in (prefix, sample, suffix) if p)
+        neg = str(payload.get("negativePrompt") or "").strip()
+    info = await _limited(
+        "image",
+        client.image,
+        prompt,
+        neg,
+        ratio,
+        "1K",
+        out_dir,
+        f"style-demo/{kind}/{uid()[:8]}",
+        force=True,
+    )
+    return {"path": info["path"]}
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -6592,7 +8138,10 @@ def _queue_fingerprint(kind, args, selection=None):
                                        "studio_visual_assets:" + project.id, "studio_disclaimer_opacity:" + project.id,
                                        "draft_root")]
     elif kind == "cover_generate":
-        source += [bridge.material_inputs(project)["image"], project.cover_title]
+        root = _cover_series_root(project)
+        keys = _cover_style_selection(project, payload, root=root)
+        source += [bridge.material_inputs(project)["image"], project.cover_title,
+                   keys["style_key"], project_style(root, prompts, store)]
     elif kind == "book_recreation":
         source += [
             project.person_name, book_recreation.VERSION, store.project_llm_spec(project.id), _project_llm_models(project),
@@ -6603,6 +8152,9 @@ def _queue_fingerprint(kind, args, selection=None):
         source += [store.project_llm_spec(project.id), _project_llm_models(project),
                    store.read_settings(f"{role}_llm_provider_id", f"{role}_llm_model"),
                    store.setting("prompt_overrides", {})]
+        if kind == "split" and (payload.get("mode") or "ai") == "ai":
+            source += [project.storyboard_shot_min_chars, project.storyboard_shot_max_chars,
+                       store.read_settings("storyboard_min_shots", "storyboard_max_shots")]
     return digest([kind, project.id, payload, source])
 
 
@@ -6851,6 +8403,22 @@ def api_list_tasks(active_project_id: str = "", include_project_titles: bool = F
         return {"tasks": tasks.active_for_project(active_project_id),
                 "archive_path": store.setting("studio_archive_path:" + active_project_id, "")}
     rows = tasks.list_all(limit=50, summary=summary)
+    audio_projects = {}
+    for row in rows:
+        if not _is_alignment_preview(row):
+            continue
+        project_id = row["project_id"]
+        if project_id not in audio_projects:
+            try:
+                project = store.load(project_id, track_changes=False)
+            except ValueError:
+                project = None
+            audio_projects[project_id] = (project, _alignment_input(project)) if project else (None, None)
+        project, current_input = audio_projects[project_id]
+        task = tasks.get(row["id"]) if summary and project else row
+        row["alignment_pending"] = bool(project and task and _pending_alignment_result(task, project, current_input))
+        if not row["alignment_pending"]:
+            row["message"] = "识别完成，当前无待确认方案"
     response = {"tasks": rows}
     if include_project_titles:
         response["project_titles"] = store.project_titles({row["project_id"] for row in rows if row.get("project_id")})
@@ -7143,16 +8711,105 @@ async def api_fetch_provider_models_by_id(
 
 @app.get("/api/comment-guide/templates")
 def api_list_comment_templates() -> dict[str, Any]:
-    return {"templates": _load_all_comment_templates()}
+    return {"templates": _load_all_comment_templates(), "categories": COMMENT_GUIDE_CATEGORIES}
+
+
+@app.post("/api/projects/{pid}/comment-guide/generate")
+async def api_generate_comment_guide(pid: str, payload: dict[str, Any] = Body(default_factory=dict)) -> dict[str, Any]:
+    project = _load_project_or_404(pid)
+    mode = str(payload.get("mode") or "random").strip().lower()
+    category = str(payload.get("category") or "").strip()
+    count = max(1, min(8, int(payload.get("count") or 4)))
+    brief = book_recreation.normalize_brief(store.setting("studio_book_recreation:" + pid, {}))
+    info = project.intake_info if isinstance(project.intake_info, dict) else {}
+    book_name = str(payload.get("book_name") or project.book_name or "").strip()
+    title = str(payload.get("title") or project.title or "").strip()
+    person_name = str(payload.get("person_name") or project.person_name or "").strip()
+    author = str(payload.get("book_author") or project.book_author or brief.get("author") or "").strip()
+    edition = str(brief.get("edition") or "").strip()
+    episode_title = str(info.get("cover_main_title") or title or "").strip()
+
+    if mode != "ai":
+        exclude_ids = payload.get("exclude_ids") if isinstance(payload.get("exclude_ids"), list) else []
+        picked = sample_comment_templates(
+            _load_all_comment_templates(), category=category, count=count, exclude_ids=exclude_ids,
+        )
+        items = [
+            {
+                "id": tpl["id"],
+                "name": tpl["name"],
+                "category": tpl.get("category") or "showcase_no_cart",
+                "text": _render_comment_guide_enhanced(
+                    tpl["content"],
+                    book_name=book_name,
+                    title=title,
+                    person_name=person_name,
+                    author=author,
+                    edition=edition,
+                    episode_title=episode_title,
+                ),
+            }
+            for tpl in picked
+        ]
+        return {"mode": "random", "category": category, "items": items}
+
+    text = str(project.working_text or project.original_text or "").strip()
+    if not text:
+        raise HTTPException(status_code=400, detail="请先生成或填写文案内容，再使用 AI 定制评论包")
+    cfg = _get_routine_llm_profile(project)
+    api = API(store, cfg, bridge.CancelToken())
+    cat_meta = next((c for c in COMMENT_GUIDE_CATEGORIES if c["key"] == category), None)
+    cat_label = cat_meta["label"] if cat_meta else "通用带货与互动"
+    sys_prompt = (
+        "你是视频号图书带货评论区运营专家。严格遵守视频号合规规则，不编造未提供的价格、库存、疗效或福利抽奖。\n"
+        "请根据提供的视频文案与书目资料，围绕指定场景生成一套可直接复制到评论区的引导文案：\n"
+        "1. pinned_comment：置顶主评（1条，指路清晰，可含表情符号但自然克制，如已挂商品指点商品卡，未挂车指点头像→商品橱窗→找书名）；\n"
+        "2. followup_comment：置顶评论下的补充回复（1条，结合正文具体人物/章节/看点给出推荐理由，或提醒配封面实拍图对照）；\n"
+        "3. faq_replies：3条最可能被读者问到的问题与简短回答（如问书名/问哪一版/问适不适合长辈或从哪章看）。\n"
+        '仅返回 JSON 对象：{"pinned_comment":"","followup_comment":"","faq_replies":[{"q":"","a":""}]}。'
+    )
+    user_payload = {
+        "scene": cat_label,
+        "book_name": book_name,
+        "author": author,
+        "edition": edition,
+        "person_name": person_name,
+        "purchase_entry": brief.get("purchase_entry") or "",
+        "selling_points": brief.get("selling_points") or "",
+        "script_excerpt": text[:3500],
+    }
+    try:
+        raw = await _limited(
+            "text",
+            api.llm,
+            sys_prompt,
+            json.dumps(user_payload, ensure_ascii=False),
+            f"{pid}/comment-guide/ai",
+        )
+        parsed = book_recreation.parse_object(raw, getattr(api, "llm_finish_reason", None))
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"AI 生成评论包失败：{exc}") from exc
+    faq = [
+        {"q": str(it.get("q") or "").strip()[:60], "a": str(it.get("a") or "").strip()[:240]}
+        for it in (parsed.get("faq_replies") or [])[:4]
+        if isinstance(it, dict) and str(it.get("a") or "").strip()
+    ]
+    return {
+        "mode": "ai",
+        "category": category,
+        "pinned_comment": str(parsed.get("pinned_comment") or "").strip(),
+        "followup_comment": str(parsed.get("followup_comment") or "").strip(),
+        "faq_replies": faq,
+    }
 
 
 @app.post("/api/comment-guide/templates")
 def api_create_comment_template(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
     fields = _comment_template_fields(payload)
-    if not all(fields.values()):
+    if not fields.get("name") or not fields.get("content"):
         raise HTTPException(status_code=400, detail="请填写模板名称和文案内容")
     new_tpl = {"id": str(payload.get("id") or "").strip() or uid(), **fields}
-    with store.edit_comment_templates(ENHANCED_COMMENT_TEMPLATES) as templates:
+    with store.edit_comment_templates(_all_default_comment_templates()) as templates:
         visible = bridge.visible_comment_templates(templates)
         if any(t["id"] == new_tpl["id"] for t in visible):
             raise HTTPException(status_code=409, detail="模板 ID 已存在")
@@ -7162,12 +8819,12 @@ def api_create_comment_template(payload: dict[str, Any] = Body(...)) -> dict[str
 
 @app.put("/api/comment-guide/templates/{tid}")
 def api_update_comment_template(tid: str, payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
-    with store.edit_comment_templates(ENHANCED_COMMENT_TEMPLATES) as templates:
+    with store.edit_comment_templates(_all_default_comment_templates()) as templates:
         visible = bridge.visible_comment_templates(templates)
         target = next((t for t in visible if t["id"] == tid), None)
         if target is None:
             raise HTTPException(status_code=404, detail="评论区引导模板不存在")
-        for field in ("name", "content"):
+        for field in ("name", "content", "category"):
             if field in payload and (value := str(payload[field]).strip()):
                 target[field] = value
     return {"template": target, "templates": visible}
@@ -7294,9 +8951,10 @@ async def api_project_audio_align_upload(
             phase = ("prepare_audio", "recognize", "audio_process", "calibrate")[min(stage, 3)]
             update(msg.replace("RTX 3060", "本地服务"), stage=stage, percent=min(90, pct), phase=phase)
 
-        asr_result = await transcribe_local_whisper_chunked(
-            saved_path,
+        asr_result = await _project_local_whisper(
+            pid + "/uploaded-audio-asr", saved_path,
             base_url=whisper_url,
+            transcription_path=_whisper_transcription_path(),
             model=whisper_model,
             language=language or "zh",
             token=token,
@@ -7371,6 +9029,40 @@ async def api_project_audio_align_upload(
     rec = tasks.submit("audio_align_upload", work, project_id=pid, lane="audio", phase="prepare_audio",
                        initial_message="录音已上传，准备处理音轨…")
     return _task_submission(rec)
+
+
+def _is_alignment_preview(task):
+    return (task.get("type") == "audio_align_upload" and task.get("status") == "succeeded"
+            and task.get("phase") == "confirm")
+
+
+def _pending_alignment_result(task, project, current_input):
+    if task.get("project_id") != project.id or not _is_alignment_preview(task):
+        return None
+    preview = task.get("result") or {}
+    if (preview.get("alignments") and preview.get("alignment_input") == current_input
+            and _alignment_source(project, preview.get("src_path") or "")):
+        return preview
+    return None
+
+
+@app.get("/api/projects/{pid}/audio/pending-alignment")
+def api_project_pending_alignment(pid: str, task_id: str = "") -> dict[str, Any]:
+    project = _load_project_or_404(pid)
+    current_input = _alignment_input(project)
+    candidates = [tasks.get(task_id)] if task_id else tasks.list_all(
+        project_id=pid, task_type="audio_align_upload")
+    for task in candidates:
+        if task and (preview := _pending_alignment_result(task, project, current_input)):
+            return {"alignment": {
+                "task_id": task["id"],
+                "session_id": preview["src_path"],
+                "alignments": preview["alignments"],
+                "cues": preview.get("cues"),
+                "text": preview.get("text"),
+                "project_updated": preview["project_updated"],
+            }}
+    return {"alignment": None}
 
 
 @app.post("/api/projects/{pid}/audio/apply-alignment")
@@ -7482,8 +9174,9 @@ async def api_project_subtitles_align(pid: str, payload: dict[str, Any] = Body(d
                     if not parts:
                         raise ValueError("请先添加字幕或分镜旁白")
                     cues = [{"id": uid(), "text": part, "provenance": "aligned"} for part in parts]
-                asr = await transcribe_local_whisper_chunked(
-                    path, base_url=whisper_url, model=whisper_model, token=token,
+                asr = await _project_local_whisper(
+                    f"{pid}/{shot.id}/subtitle-asr", path, base_url=whisper_url,
+                    transcription_path=_whisper_transcription_path(), model=whisper_model, token=token,
                 )
                 aligned = align_shot_subtitle_times(cues, asr, shot.duration_us)
                 results[shot.id] = (shot, aligned)
@@ -7783,6 +9476,8 @@ _router_deps = SimpleNamespace(
     apply_project_updates=_apply_project_updates,
     project_payload=_project_payload,
     wenpp_state_for_project=_wenpp_state_for_project,
+    copy_strict_wenpp_gate_enabled=_copy_strict_wenpp_gate_enabled,
+    wenpp_passed=_wenpp_passed,
     natural_paragraph_mode=NATURAL_PARAGRAPH_MODE,
     api_whisper_transcribe=api_whisper_transcribe,
     api_whisper_calibrate=api_whisper_calibrate,

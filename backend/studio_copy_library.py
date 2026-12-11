@@ -36,12 +36,15 @@ def linked_state(value):
     }
 
 
-def compute_revision_hash(original_text: str, working_text: str, cover_main_title: str = "", cover_sub_title: str = "") -> str:
-    payload = json.dumps(
-        [str(original_text or ""), str(working_text or ""), str(cover_main_title or ""), str(cover_sub_title or "")],
-        ensure_ascii=False,
-        separators=(",", ":"),
-    )
+def compute_revision_hash(original_text: str, working_text: str, cover_main_title: str = "", cover_sub_title: str = "",
+                          video_description: str = "", video_tags: list[str] | None = None,
+                          book_name: str = "", book_author: str = "") -> str:
+    content = [str(original_text or ""), str(working_text or ""), str(cover_main_title or ""), str(cover_sub_title or "")]
+    if video_description or video_tags:
+        content.extend((video_description or "", video_tags or []))
+    if book_name or book_author:
+        content.append({"book_name": book_name, "book_author": book_author})
+    payload = json.dumps(content, ensure_ascii=False, separators=(",", ":"))
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:24]
 
 
@@ -53,6 +56,10 @@ def revision_hash_for(entry: dict[str, Any]) -> str:
         entry.get("working_text", ""),
         entry.get("cover_main_title", ""),
         entry.get("cover_sub_title", ""),
+        entry.get("video_description", ""),
+        entry.get("video_tags", []),
+        entry.get("book_name", ""),
+        entry.get("book_author", ""),
     )
 
 
@@ -196,37 +203,37 @@ def apply_cover_titles_to_project(
     main_title: Any = "",
     sub_title: Any = "",
     *,
-    working_text: str = "",
-    digest_fn: Any = None,
+    replace_subtitle: bool = False,
+    visual_prompt: Any = "",
+    replace_visual_prompt: bool = False,
 ) -> bool:
-    """Sync cover main/sub titles into project intake_info, main title, and studio_cover_draft."""
+    """Sync cover main/sub titles and visual_prompt into project intake_info, main title, and studio_cover_draft."""
     cm = str(main_title or "").strip()[:40]
     cs = str(sub_title or "").strip()[:60]
-    if not cm and not cs:
+    vp = str(visual_prompt or "").strip()[:500]
+    if not cm and not cs and not vp and not replace_subtitle and not replace_visual_prompt:
         return False
 
     info = dict(project.intake_info) if isinstance(getattr(project, "intake_info", None), dict) else {}
     if cm:
         info["cover_main_title"] = cm
-    if cs:
+    if cs or replace_subtitle:
         info["cover_sub_title"] = cs
+    if vp or replace_visual_prompt:
+        info["cover_visual_prompt"] = vp
     project.intake_info = info
 
     if cm:
         project.cover_title = cm
-        project.hook_title = cm
-        if getattr(project, "title_template_version", 0) == 0:
-            project.title_template_version = 1
-            project.hook_title_enabled = True
-        if working_text and digest_fn:
-            project.title_source_hash = digest_fn(working_text)
 
     existing_draft = store.setting(f"studio_cover_draft:{project.id}", {})
     next_draft = dict(existing_draft) if isinstance(existing_draft, dict) else {}
     if cm:
         next_draft["main_title"] = cm
-    if cs:
+    if cs or replace_subtitle:
         next_draft["subtitle"] = cs
+    if vp or replace_visual_prompt:
+        next_draft["visual_prompt"] = vp
     project._pending_studio_settings = {
         **getattr(project, "_pending_studio_settings", {}),
         "studio_cover_draft": next_draft,

@@ -106,9 +106,17 @@ if (-not (Test-BackendHealth)) {
 $EdgeExe = Resolve-EdgeExe
 if ($EdgeExe) {
     Write-Host "[BingVBox Studio] Opening desktop window via Edge App Mode..."
+    Add-Type -AssemblyName System.Windows.Forms
+    $screen = [System.Windows.Forms.Screen]::PrimaryScreen
+    $area = $screen.WorkingArea
+    $width = [Math]::Min(2166, $area.Width)
+    $height = $screen.Bounds.Height
+    $left = $area.Left + [int][Math]::Floor(($area.Width - $width) / 2)
+    $top = $screen.Bounds.Top
     Start-Process -FilePath $EdgeExe -ArgumentList @(
         "--app=$BaseUrl",
-        "--window-size=1180,780"
+        "--window-size=$width,$height",
+        "--window-position=$left,$top"
     )
 } else {
     Write-Host "[BingVBox Studio] Microsoft Edge not found, opening in default browser..."

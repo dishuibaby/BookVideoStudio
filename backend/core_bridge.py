@@ -59,7 +59,7 @@ from app.providers import (  # noqa: E402
     profile_supports_kind,
     retired_profile_reason,
 )
-from project_validation import decode_project_snapshot, parse_project_snapshot, require_valid_project
+from project_validation import ProjectDataError, decode_project_snapshot, parse_project_snapshot, require_valid_project
 from studio_copy_library import DOCUMENT_PREFIX, LINKS, is_copy_document
 
 logger = logging.getLogger(__name__)
@@ -151,8 +151,13 @@ class StudioStore(Store):
     on_materials_saved = None
 
     def attempt(self, kind, scope, inputs, provider):
-        attempt_id = super().attempt(kind, scope, inputs, provider)
+        from app.model_costs import snapshot
+
         current = active_task.get()
+        billing = snapshot(self, kind, scope, inputs, provider, current)
+        attempt_id = super().attempt(kind, scope, inputs, provider, billing=billing)
+        if current and billing and billing["purpose"] == "transcription":
+            current.setdefault("transcription_attempts", []).append(attempt_id)
         if current and current.get("durable"):
             current.setdefault("provider_attempts", []).append(attempt_id)
             tasks.queue.save_task(current)
@@ -275,6 +280,14 @@ class StudioStore(Store):
             titles.update({key.removeprefix(DOCUMENT_PREFIX): value.get("title") or "未命名文案"
                            for key, value in documents.items()})
             return titles
+
+    def project_links(self):
+        with closing(self.connect()) as connection:
+            rows = connection.execute("""
+                SELECT id, title, json_extract(data, '$.parent_project_id') AS parent_project_id
+                FROM projects WHERE json_valid(data) ORDER BY title, id
+            """).fetchall()
+        return [dict(row) for row in rows]
 
     def copy_documents(self):
         with closing(self.connect()) as connection:
@@ -523,6 +536,20 @@ class StudioStore(Store):
                 if preserve_conflict:
                     preserve_task_candidate(project)
                 raise ProjectConflict()
+            if not document and project.parent_project_id != (previous.get("parent_project_id") or ""):
+                parent_id = project.parent_project_id
+                visited = {project.id}
+                while parent_id:
+                    if parent_id in visited:
+                        raise ProjectDataError("请选择同系列的前一集，不能选当前项目或后续项目")
+                    visited.add(parent_id)
+                    parent = connection.execute("""
+                        SELECT json_extract(data, '$.parent_project_id') AS parent_id
+                        FROM projects WHERE id=? AND json_valid(data)
+                    """, (parent_id,)).fetchone()
+                    if parent is None:
+                        raise ProjectDataError("选中的上集项目不存在")
+                    parent_id = parent["parent_id"]
             stamp = now()
             project.updated = stamp
             data = project.snapshot()
@@ -1155,6 +1182,7 @@ class TaskManager:
             "progress": record.get("progress", 0),
             "message": record.get("message", ""),
             "error": record.get("error", ""),
+            "checkpoint_revision": record.get("checkpoint_revision", 0),
             "updated": record.get("updated", ""),
         })
 
@@ -1272,6 +1300,7 @@ class TaskManager:
             percent: int | None = None,
             phase: str | None = None,
             work: tuple[int, int, str] | None = None,
+            checkpoint: dict[str, Any] | None = None,
         ) -> None:
             nonlocal last_persisted
             with self._lock:
@@ -1293,8 +1322,11 @@ class TaskManager:
                     pct = max(0, min(100, int(percent)))
                     record["percent"] = pct
                     record["progress"] = pct
+                if checkpoint is not None:
+                    record["checkpoint"] = copy.deepcopy(checkpoint)
+                    record["checkpoint_revision"] = record.get("checkpoint_revision", 0) + 1
                 record["updated"] = now()
-                if phase_changed or time.monotonic() - last_persisted >= 2:
+                if checkpoint is not None or phase_changed or time.monotonic() - last_persisted >= 2:
                     self._persist_progress(record)
                     last_persisted = time.monotonic()
 
@@ -1341,6 +1373,8 @@ class TaskManager:
                         elif not record["message"] or record["message"] == initial_message:
                             completion["message"] = "已完成"
                     record.update(completion, updated=now())
+                    if record["status"] == "succeeded":
+                        record.pop("checkpoint", None)
                     self._persist_progress(record)
                 self._tokens.pop(tid, None)
                 self._handles.pop(tid, None)
@@ -1362,6 +1396,12 @@ class TaskManager:
                 for other in busy
                 if self._conflicts(entry, other)
             ]
+            if not blockers and entry["type"] == "intake":
+                active_intakes = [other for other in busy if other["type"] == "intake"
+                                  and other["status"] in EXECUTING_TASK_STATUSES]
+                if len(active_intakes) >= 3:
+                    blockers = [{key: other[key] for key in ("id", "type", "operation", "status")}
+                                for other in active_intakes]
             if blockers:
                 if entry["waiting_for"] != blockers:
                     entry["waiting_for"] = blockers
@@ -1426,12 +1466,17 @@ class TaskManager:
                 return durable["record"]
             return self._read_record(tid)
 
-    def list_all(self, limit: int = 50, *, project_id: str = "", summary: bool = False) -> list[dict[str, Any]]:
+    def list_all(self, limit: int = 50, *, project_id: str = "", summary: bool = False,
+                 task_type: str = "") -> list[dict[str, Any]]:
         if limit <= 0:
             return []
+        def matches(record):
+            return (not project_id or record.get("project_id") == project_id) and (
+                not task_type or record.get("type") == task_type)
+
         with self._lock:
             recent = {tid: record for tid, record in self._tasks.copy().items()
-                      if not project_id or record["project_id"] == project_id}
+                      if matches(record)}
             paths = []
             for path in self._journal_dir.glob("*.json"):
                 try:
@@ -1441,7 +1486,7 @@ class TaskManager:
             remaining = limit
             for _, path in sorted(paths, key=lambda item: item[0], reverse=True):
                 record = recent.get(path.stem) or self._read_record(path.stem)
-                if record is None or (project_id and record.get("project_id") != project_id):
+                if record is None or not matches(record):
                     continue
                 recent[path.stem] = record
                 remaining -= 1
@@ -1449,13 +1494,14 @@ class TaskManager:
                     break
             rows = sorted(recent.values(), key=lambda r: r["created"], reverse=True)
             if not project_id and hasattr(self, "_queue"):
-                recent.update({row["id"]: row for row in self.queue.recent_tasks(limit) if row["id"] not in self._tasks})
+                recent.update({row["id"]: row for row in self.queue.recent_tasks(limit)
+                               if row["id"] not in self._tasks and matches(row)})
                 rows = sorted(recent.values(), key=lambda row: row["created"], reverse=True)
             return [copy.deepcopy(self._list_summary(row) if summary else row) for row in rows[:limit]]
 
     @staticmethod
     def _list_summary(row):
-        summary = {key: value for key, value in row.items() if key != "result"}
+        summary = {key: value for key, value in row.items() if key not in ("result", "checkpoint")}
         result = row.get("result")
         if not isinstance(result, dict):
             return summary

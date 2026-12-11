@@ -55,7 +55,7 @@ export function ProjectQueueEntry({ projectId, save, notify, onQueued }) {
   if (!open) {
     return (
       <button type="button" onClick={() => setOpen(true)} className="wb-btn-secondary py-1.5 text-xs">
-        加入项目队列
+        加入队列
       </button>
     );
   }
@@ -72,11 +72,11 @@ export function ProjectQueueEntry({ projectId, save, notify, onQueued }) {
             setError('');
           }}>
             <option value="materials">生成素材</option>
-            <option value="export">生成素材并导出剪映草稿</option>
+            <option value="export">生成素材并导出草稿</option>
           </select>
         </label>
         <button type="button" className="wb-btn-secondary py-1.5 text-xs" disabled={busy} onClick={handlePreview}>
-          查看入队预览
+          入队预览
         </button>
         <button type="button" className="wb-btn-secondary py-1.5 text-xs" disabled={busy} onClick={() => {
           setOpen(false);
@@ -117,7 +117,7 @@ export function ProjectQueueList({ plans, onControl, onOpen }) {
         const active = ['queued', 'running'].includes(plan.status);
         const jobs = Object.values(plan.jobs || {});
         return (
-          <li key={plan.id} className="space-y-2 py-3 text-xs">
+          <li key={plan.id} className="min-h-[6.75rem] space-y-2 py-3 text-xs">
             <div className="flex items-start justify-between gap-3">
               <button type="button" className="min-w-0 break-words text-left font-semibold text-indigo-800 hover:underline"
                 onClick={() => onOpen(plan.project_id)}>{plan.title || '未命名项目'}</button>
@@ -146,7 +146,7 @@ export function ProjectQueueList({ plans, onControl, onOpen }) {
               {canResume ? <button type="button" className="wb-btn-secondary py-1 text-xs" onClick={() => onControl(plan, 'resume')}>
                 {plan.status === 'failed' ? '重试失败项' : '继续'}
               </button> : null}
-              {active || canResume ? <button type="button" className="wb-btn-secondary py-1 text-xs" onClick={() => onControl(plan, 'cancel')}>取消后续步骤</button> : null}
+              {active || canResume ? <button type="button" className="wb-btn-secondary py-1 text-xs" onClick={() => onControl(plan, 'cancel')}>取消</button> : null}
             </div>
           </li>
         );
