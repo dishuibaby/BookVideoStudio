@@ -36,6 +36,7 @@ import {
   Sliders,
   Download,
 } from 'lucide-react';
+import MusicLibrary from '../components/MusicLibrary';
 import { api, pollTask, mediaUrl } from '../api';
 import { useAutoSavePreference } from '../autoSave';
 import { getProjectPathValue, rebaseProjectEdit, resolveProjectEdit, saveProjectOnce, updateProjectLocal } from '../projectMerge';
@@ -271,17 +272,6 @@ export default function StudioPage({
 }) {
   const confirm = useConfirm();
   const [step, setStep] = useState(() => copyWorkspace ? 2 : needsIntakeConfirmation(project) ? 1 : initialStep);
-  const [sharedTracks, setSharedTracks] = useState([]);
-  const [musicSearch, setMusicSearch] = useState('');
-  useEffect(() => {
-    if (step !== 4) return;
-    const controller = new AbortController();
-    api.get('/api/assets/music', { signal: controller.signal })
-      .then(({ tracks }) => setSharedTracks(tracks || []))
-      .catch((error) => { if (!controller.signal.aborted) notify?.(error.message, 'error'); });
-    return () => controller.abort();
-  }, [step, notify]);
-
   const [editState, setEditState] = useState({ local: project, base: project, conflicts: [] });
   const { local: localProj, base: savedProject, conflicts } = editState;
   const [loadedCost, setLoadedCost] = useState(null);
@@ -2174,19 +2164,6 @@ export default function StudioPage({
       receiveProject(fresh);
       onProjectUpdated?.(fresh);
       return true;
-    } catch (error) {
-      notify?.(error.message, 'error');
-    }
-  };
-
-  const renameCachedTrack = async (track) => {
-    const title = window.prompt('配乐名称', track.name)?.trim();
-    if (!title || title === track.name) return;
-    try {
-      const renamed = await api.put('/api/assets/music/title', { filename: track.filename, title });
-      setSharedTracks((tracks) => tracks.map((item) => item.filename === renamed.filename
-        ? { ...item, name: renamed.title } : item));
-      notify?.('配乐名称已保存', 'success');
     } catch (error) {
       notify?.(error.message, 'error');
     }
@@ -5019,7 +4996,7 @@ export default function StudioPage({
               <div className="flex items-center justify-between">
                 <div className="flex items-center gap-1.5 font-bold text-slate-800">
                   <Music className="h-3.5 w-3.5 text-[#0D9488]" />
-                  <span>背景音乐（原版配置）</span>
+                  <span>背景音乐</span>
                 </div>
                 <span className="text-[11px] text-slate-400">
                   {localProj.bgm_mode === 'none'
@@ -5050,12 +5027,8 @@ export default function StudioPage({
                     <ol className="space-y-2">
                       {(localProj.bgm_playlist?.length ? localProj.bgm_playlist : [localProj.bgm]).map((path, index, tracks) => (
                         <li key={path} className="flex flex-wrap items-center gap-2 rounded-lg border border-slate-200 p-2">
-                          <span className="min-w-0 flex-1 truncate" title={path}>{index + 1}. {sharedTracks.find((track) => track.path === path)?.name || path.split(/[\\/]/).pop()}</span>
+                          <span className="min-w-0 flex-1 truncate" title={path}>{index + 1}. {path.split(/[\\/]/).pop()}</span>
                           <audio aria-label={'试听配乐 ' + (index + 1)} controls preload="none" src={mediaUrl(path)} className="h-8 w-40" />
-                          {sharedTracks.find((track) => track.path === path) ? (
-                            <button type="button" className="wb-btn-secondary py-1 text-xs"
-                              onClick={() => renameCachedTrack(sharedTracks.find((track) => track.path === path))}>改名</button>
-                          ) : null}
                           {tracks.length > 1 ? (
                             <button type="button" className="wb-btn-secondary py-1 text-xs"
                               onClick={() => selectBgm(tracks.filter((_, i) => i !== index))}>移除</button>
@@ -5076,27 +5049,20 @@ export default function StudioPage({
                         onChange={handleBgmUpload}
                       />
                     </label>
-                    {localProj.bgm_options?.length || sharedTracks.length ? (
-                      <div className="space-y-1">
-                        {sharedTracks.length ? (
-                          <input aria-label="搜索配乐" className="wb-input py-1 text-xs" placeholder="搜索素材库配乐"
-                            value={musicSearch} onChange={(event) => setMusicSearch(event.target.value)} />
-                        ) : null}
-                        <select aria-label="添加配乐" className="wb-select py-1.5 text-xs" value=""
-                          onChange={(event) => {
-                            const path = event.target.value;
-                            const current = localProj.bgm_mode === 'custom' && localProj.bgm
-                              ? (localProj.bgm_playlist?.length ? localProj.bgm_playlist : [localProj.bgm]) : [];
-                            if (path && !current.includes(path)) selectBgm([...current, path]);
-                          }}>
-                          <option value="">添加配乐</option>
-                          {[...(localProj.bgm_options || []), ...sharedTracks]
-                            .filter((track) => track.name.toLowerCase().includes(musicSearch.trim().toLowerCase()))
-                            .map((track) => <option key={track.path} value={track.path}>{track.name}</option>)}
-                        </select>
-                      </div>
-                    ) : null}
+                    {localProj.bgm_options?.length > 0 && (
+                      <select aria-label="添加项目配乐" className="wb-select text-xs" value=""
+                        onChange={(event) => {
+                          const path = event.target.value;
+                          const current = localProj.bgm_mode === 'custom' && localProj.bgm
+                            ? (localProj.bgm_playlist?.length ? localProj.bgm_playlist : [localProj.bgm]) : [];
+                          if (path && !current.includes(path)) selectBgm([...current, path]);
+                        }}>
+                        <option value="">添加项目配乐</option>
+                        {localProj.bgm_options.map(track => <option key={track.path} value={track.path}>{track.name}</option>)}
+                      </select>
+                    )}
                   </div>
+                  <MusicLibrary key={localProj.id} project={localProj} onSelect={selectBgm} />
                 </div>
                 <div className={`col-span-2 ${localProj.bgm_mode === 'none' ? 'opacity-45 pointer-events-none' : ''}`}>
                   <label className="mb-1 block text-slate-600">配乐增益 ({localProj.bgm_volume ?? 3}×)</label>
