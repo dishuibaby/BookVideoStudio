@@ -256,6 +256,37 @@ def check_draft():
         task = export()
         assert task["status"] == "succeeded", task["error"]
 
+        # Only the six book music pools supply new shared selections.
+        legacy = root / "assets" / "music" / "old.wav"
+        legacy.parent.mkdir(parents=True)
+        legacy.write_bytes(audio.read_bytes())
+        server.store.set_setting("asset_library_root", str(legacy.parent.parent))
+        data = client.get("/api/assets/music").raise_for_status().json()
+        assert not data["tracks"] and len(data["catalog"]) == 6
+        assert sum(map(len, data["catalog"].values())) == 23
+        song = Path(data["root"]) / "历史厚重" / "故宫的记忆.wav"
+        song.parent.mkdir(parents=True, exist_ok=True)
+        song.write_bytes(audio.read_bytes())
+        ignored = song.parent.parent / "other.wav"
+        ignored.write_bytes(audio.read_bytes())
+        [track] = client.get("/api/assets/music").raise_for_status().json()["tracks"]
+        assert track["path"] == str(song)
+        assert client.get("/api/media", params={"path": str(song)}).content == song.read_bytes()
+        assert client.get("/api/media", params={"path": str(ignored)}).status_code == 404
+
+        def select(*paths):
+            return client.put(f"/api/projects/{project.id}/bgm", json={
+                "updated": server.store.load(project.id).updated, "paths": list(map(str, paths))})
+
+        assert select(legacy).status_code == select(ignored).status_code == 400
+        server.store.set_setting(f"studio_bgm_playlist:{project.id}", [str(legacy)])
+        assert select(legacy, song).raise_for_status().json()["project"]["bgm_playlist"] == [str(legacy), str(song)]
+        assert select(song).raise_for_status().json()["project"]["bgm"] == str(song)
+        task = export()
+        assert task["status"] == "succeeded", task["error"]
+        draft = Path(task["result"]["export_path"]) / "draft_content.json"
+        assert len(json.loads(draft.read_text(encoding="utf-8"))["materials"]["audios"]) >= 2
+
 
 if __name__ == "__main__":
     asyncio.run(check_queue_wakeup())

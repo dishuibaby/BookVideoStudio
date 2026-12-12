@@ -118,6 +118,7 @@ from app.core import (
     validate_subtitles,
 )
 from app.bgm_library import resolve_project_bgm
+from studio_music import music_library, pool_file
 from app.draft import DEFAULT_DISCLAIMER_OPACITY, build_draft, draft_picture_issue, validate_project as validate_draft_project
 from app.draft_state import draft_content_hash
 from app.dynamics import ANIMATIONS, DEFAULT_ANIMATIONS, KEYFRAME_MOTIONS, normalize_dynamics
@@ -586,10 +587,15 @@ def _project_music_file(project, value):
     if not isinstance(value, str) or not value:
         return None
     path = Path(value).resolve()
+    if pool_file(store, path, BGM_EXTENSIONS):
+        return path
     shared = _shared_music_directory()
     local = store.project_dir(project).resolve() / "bgm"
     if path.suffix.lower() in BGM_EXTENSIONS and path.is_file() and (
-        _is_selectable_bgm(path, local) or (shared is not None and path.parent == shared)
+        _is_selectable_bgm(path, local) or (
+            shared is not None and path.parent == shared
+            and str(path) in [project.bgm, *_music_playlist(project)]
+        )
     ):
         return path
     return None
@@ -599,43 +605,9 @@ def _music_playlist(project):
     return store.setting("studio_bgm_playlist:" + project.id, [])
 
 
-def _cached_music_path(filename):
-    root = _shared_music_directory()
-    if not root or not isinstance(filename, str) or Path(filename).name != filename:
-        return None
-    path = (root / filename).resolve()
-    return path if path.parent == root and path.is_file() and path.suffix.lower() in BGM_EXTENSIONS else None
-
-
 @app.get("/api/assets/music")
 def api_shared_music():
-    root = _shared_music_directory()
-    if not root or not root.is_dir():
-        return {"tracks": []}
-    names_path = root.parent / "music-index.json"
-    names = json.loads(names_path.read_text(encoding="utf-8")) if names_path.is_file() else {}
-    aliases = store.setting("studio_music_titles", {})
-    tracks = []
-    for path in sorted(root.iterdir()):
-        if not _cached_music_path(path.name):
-            continue
-        label = names.get(path.name) or ""
-        if not label or re.fullmatch(r"[0-9a-fA-F]{24,}", label):
-            label = f"缓存配乐 {len(tracks) + 1:03d}"
-        tracks.append({"path": str(path), "name": aliases.get(path.name) or label, "filename": path.name})
-    return {"tracks": tracks}
-
-
-@app.put("/api/assets/music/title")
-def api_rename_cached_music(payload: dict[str, Any] = Body(...)):
-    path = _cached_music_path(payload.get("filename"))
-    title = str(payload.get("title") or "").strip()
-    if not path or not title or len(title) > 100:
-        raise HTTPException(status_code=400, detail="请填写 1～100 字的配乐名称")
-    titles = store.setting("studio_music_titles", {})
-    titles[path.name] = title
-    store.set_setting("studio_music_titles", titles)
-    return {"filename": path.name, "title": title}
+    return music_library(store, BGM_EXTENSIONS)
 
 
 def _disclaimer_opacity(project):
@@ -1268,6 +1240,8 @@ def _image_thumbnail(path, mtime_ns, size):
 def api_media(request: Request, path: str = Query(..., description="Absolute local path to media file"),
               thumbnail: bool = False) -> Response:
     target = _managed_file(path, "projects", "lab", "uploads")
+    if not target and pool_file(store, Path(path).resolve(), BGM_EXTENSIONS):
+        target = Path(path).resolve()
     if not target and (music := _shared_music_directory()):
         candidate = Path(path).resolve()
         if candidate.parent == music and candidate.suffix.lower() in BGM_EXTENSIONS and candidate.is_file():
