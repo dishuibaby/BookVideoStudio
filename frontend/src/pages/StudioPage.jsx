@@ -41,6 +41,13 @@ import { useAutoSavePreference } from '../autoSave';
 import { getProjectPathValue, rebaseProjectEdit, resolveProjectEdit, saveProjectOnce, updateProjectLocal } from '../projectMerge';
 import { jianyingOptions } from '../jianyingOptions';
 import {
+  buildAsrSelectOptions,
+  describeEffectiveAsr,
+  isBailianModelAsync,
+  parseAsrSelection,
+  resolveEffectiveAsr,
+} from '../asrModels';
+import {
   SegGroup,
   ProgressBanner,
   CoverModal,
@@ -52,6 +59,7 @@ import {
 } from '../components/UiKit';
 import ShotSubtitlePanel from '../components/ShotSubtitlePanel';
 import BookRecreationPanel from '../components/BookRecreationPanel';
+import CopyAssociation from '../components/CopyAssociation';
 import ProjectCopyPanel from '../components/ProjectCopyPanel';
 import DraftReviewModal from '../components/DraftReviewModal';
 import { ProjectCosts, RecreationCosts } from '../components/CostSummary';
@@ -301,6 +309,7 @@ export default function StudioPage({
   const [saving, setSaving] = useState(false);
   const pendingProjectSaves = useRef(new Map());
   const conflictPanelRef = useRef(null);
+  const [linkRevision, setLinkRevision] = useState(0);
   const [relatedProjects, setRelatedProjects] = useState([]);
   useEffect(() => {
     if (!project?.id || !onOpenRelatedProject || (step !== 1 && step !== 2)) return undefined;
@@ -336,6 +345,35 @@ export default function StudioPage({
   const [guideAiPack, setGuideAiPack] = useState(null);
   const [guideGenerating, setGuideGenerating] = useState('');
   const [directSendingToCopy, setDirectSendingToCopy] = useState(false);
+  const [extractingDesc, setExtractingDesc] = useState(false);
+
+  const handleExtractVideoDescription = async () => {
+    if (!localProj?.id || extractingDesc) return;
+    setExtractingDesc(true);
+    try {
+      const saved = await saveProject(null, true);
+      if (!saved) return;
+      const res = await api.post(`/api/projects/${localProj.id}/video-description/extract`, {
+        working_text: localProj.draft_text || localProj.working_text || '',
+      });
+      if (res?.project) {
+        setLocalProj((prev) => (prev ? { ...prev, ...res.project } : res.project));
+      } else if (res?.video_description) {
+        updateField({
+          video_description: res.video_description,
+          ...(Array.isArray(res.video_tags) ? { video_tags: res.video_tags } : {}),
+        });
+      }
+      notify?.(
+        res?.used_source_tags ? '已提取视频简介并同步对标标签' : '已提取视频简介',
+        'success',
+      );
+    } catch (err) {
+      notify?.(err.message || '提取视频简介失败', 'error');
+    } finally {
+      setExtractingDesc(false);
+    }
+  };
 
   const handleGenerateCommentGuides = async (mode = 'random', cat = guideCategory) => {
     if (!localProj?.id || guideGenerating) return;
@@ -373,9 +411,29 @@ export default function StudioPage({
     try {
       const saved = await saveForNextStep();
       if (!saved) return;
-      const res = await api.post(`/api/projects/${saved.id}/copy-library/send`, {
+      let res = await api.post(`/api/projects/${saved.id}/copy-library/send`, {
         updated: saved.updated,
       });
+      if (res?.source_diff) {
+        const diff = res.source_diff;
+        const choice = await confirm(
+          `视频制作中的对标原文（${diff.project_chars} 字）与二创文档「${diff.document_title || '关联文案'}」当前原文（${diff.document_chars} 字）不一致。\n\n是否用最新识别/修改的原文替换二创页面中的原文？（已保存的二创历史版本与工作稿不会丢失）`,
+          {
+            title: '检测到对标原文已更新',
+            confirmLabel: '替换为最新原文',
+            alternateLabel: '保留二创旧原文',
+          },
+        );
+        if (choice === false) return;
+        if (choice === true) {
+          res = await api.post(`/api/projects/${saved.id}/copy-library/send`, {
+            updated: res.project?.updated || saved.updated,
+            document_id: res.document_id,
+            replace_source: true,
+          });
+          notify?.('已将最新对标原文同步到二创页面', 'success');
+        }
+      }
       if (res?.project) {
         receiveProject(res.project);
         onProjectUpdated?.(res.project);
@@ -452,6 +510,9 @@ export default function StudioPage({
   const [alignCalibrateModal, setAlignCalibrateModal] = useState(false);
   const [alignCalibrateMode, setAlignCalibrateMode] = useState('local');
   const [alignLlmModel, setAlignLlmModel] = useState('');
+  const [intakeAsrChoice, setIntakeAsrChoice] = useState('');
+  const [alignAsrChoice, setAlignAsrChoice] = useState('');
+  const [subtitleAlignAsrChoice, setSubtitleAlignAsrChoice] = useState('');
   const [pendingAlignment, setPendingAlignment] = useState(null);
   const [reviewingAlignment, setReviewingAlignment] = useState(null);
   const handledAlignmentRequest = useRef(null);
@@ -524,7 +585,24 @@ export default function StudioPage({
   const [selectedCandidates, setSelectedCandidates] = useState({});
   const [adoptingCandidates, setAdoptingCandidates] = useState(false);
   const [staleExpanded, setStaleExpanded] = useState(true);
+  const [confirmingReminders, setConfirmingReminders] = useState(false);
+  const [ignoredReminders, setIgnoredReminders] = useState({});
   const [duplicateTaskPrompt, setDuplicateTaskPrompt] = useState(null);
+
+  useEffect(() => {
+    const pid = localProj?.id;
+    if (!pid) {
+      setIgnoredReminders({});
+      return;
+    }
+    try {
+      const raw = window.localStorage?.getItem(`studio_ignored_reminders:${pid}`);
+      const parsed = raw ? JSON.parse(raw) : {};
+      setIgnoredReminders(parsed && typeof parsed === 'object' ? parsed : {});
+    } catch {
+      setIgnoredReminders({});
+    }
+  }, [localProj?.id]);
 
   useEffect(() => {
     if (project) receiveProject(project);
@@ -667,7 +745,22 @@ export default function StudioPage({
 
   const updateField = (patch) => {
     setPendingSplit(null);
-    setLocalProj((prev) => ({ ...prev, ...patch }));
+    setLocalProj((prev) => {
+      if (!prev) return prev;
+      const nextPatch = { ...(typeof patch === 'function' ? patch(prev) : patch) };
+      if ('draft_text' in nextPatch && !('working_text' in nextPatch)) {
+        nextPatch.working_text = nextPatch.draft_text;
+      } else if ('working_text' in nextPatch && !('draft_text' in nextPatch)) {
+        nextPatch.draft_text = nextPatch.working_text;
+      }
+      const nextDraft = 'draft_text' in nextPatch ? nextPatch.draft_text : prev.draft_text;
+      const nextWorking = 'working_text' in nextPatch ? nextPatch.working_text : prev.working_text;
+      const textChanged = nextDraft !== prev.draft_text || nextWorking !== prev.working_text;
+      if (textChanged && !('voice_script' in nextPatch)) {
+        nextPatch.voice_script = '';
+      }
+      return { ...prev, ...nextPatch };
+    });
   };
 
   const updateEditCfg = (patch) => {
@@ -745,10 +838,18 @@ export default function StudioPage({
     }
     setIntakeLoading(true);
     const startedAt = Date.now();
+    const { asr_engine: pickedEngine, asr_model: pickedModel } = parseAsrSelection(intakeAsrChoice);
+    const effIntake = resolveEffectiveAsr(settings, intakeAsrChoice, { mode: 'intake' });
+    const engineLabelMap = {
+      local_whisper: `本地 GPU Whisper (${effIntake.model})`,
+      bailian: `阿里云百炼 (${effIntake.model})`,
+      doubao: '豆包 V3 云端',
+    };
+    const effEngineLabel = engineLabelMap[effIntake.engine] || engineLabelMap.local_whisper;
     const titleMap = {
-      all: asrEngine === 'local_whisper' ? '一键抓取并通过本地 GPU Whisper 识别文案' : '一键抓取并通过豆包云端识别文案',
+      all: `一键抓取并通过${effEngineLabel}识别文案`,
       fetch: forceFetch ? '强制重新抓取视频信息与封面标题' : '抓取视频信息与封面标题',
-      asr: asrEngine === 'local_whisper' ? '本地 GPU Whisper 语音转文案' : '豆包 V3 云端语音转文案',
+      asr: `${effEngineLabel}语音转文案`,
       calibrate: 'AI 大模型校准原文错别字与标点',
     };
     setIntakeTask({
@@ -761,11 +862,14 @@ export default function StudioPage({
     });
     try {
       if (!(await saveProject(null, true))) throw new Error('请先保存项目');
-      const res = await api.post(`/api/projects/${localProj.id}/intake`, {
+      const intakePayload = {
         video_url: (localProj.video_url || '').trim(),
         step: stepMode,
         force_fetch: forceFetch,
-      });
+      };
+      if (pickedEngine) intakePayload.asr_engine = pickedEngine;
+      if (pickedModel) intakePayload.asr_model = pickedModel;
+      const res = await api.post(`/api/projects/${localProj.id}/intake`, intakePayload);
       const taskId = res?.task_id || res?.id;
       if (taskId) {
         await pollTask(taskId, (t) => {
@@ -1161,6 +1265,73 @@ export default function StudioPage({
   const videoTitlesStale = Boolean(localProj?.hook_title || localProj?.person_name)
     && (localProj.video_titles_stale || (localProj.title_source_hash && videoTitleText !== savedTitleText));
 
+  const staleEntries = useMemo(
+    () => shots.flatMap((shot, index) => (localProj?.stale_materials?.[shot.id] || []).map((kind) => ({
+      shotId: shot.id,
+      index,
+      kind,
+    }))),
+    [shots, localProj?.stale_materials],
+  );
+  const staleImageCount = staleEntries.filter((item) => item.kind === 'image').length;
+  const staleAudioCount = staleEntries.filter((item) => item.kind === 'audio').length;
+  const materialsSig = staleEntries.map((item) => `${item.shotId}:${item.kind}`).join(',');
+  const storyboardStale = Boolean(localProj?.storyboard_stale);
+  const storyboardSig = storyboardStale
+    ? `${localProj?.storyboard_text_hash || ''}:${(localProj?.draft_text || '').length}:${(localProj?.draft_text || '').slice(0, 40)}`
+    : '';
+  const titlesSig = videoTitlesStale
+    ? `${localProj?.hook_title || ''}|${localProj?.person_name || ''}|${videoTitleText.length}:${videoTitleText.slice(0, 40)}`
+    : '';
+  const longShotsSig = (localProj?.long_shot_warnings || []).map((w) => `${w.shot_index}:${w.char_count}`).join(',');
+  const alignmentSig = pendingAlignment
+    ? `${pendingAlignment.task_id || ''}:${pendingAlignment.alignments?.length || 0}`
+    : '';
+
+  const materialsIgnored = Boolean(materialsSig && ignoredReminders.materials === materialsSig);
+  const storyboardIgnored = Boolean(storyboardSig && ignoredReminders.storyboard === storyboardSig);
+  const titlesIgnored = Boolean(titlesSig && ignoredReminders.titles === titlesSig);
+  const longShotsIgnored = Boolean(longShotsSig && ignoredReminders.longShots === longShotsSig);
+  const alignmentIgnored = Boolean(alignmentSig && ignoredReminders.alignment === alignmentSig);
+  const ignoredCount = [
+    materialsIgnored,
+    storyboardIgnored,
+    titlesIgnored,
+    longShotsIgnored,
+    alignmentIgnored,
+  ].filter(Boolean).length;
+
+  const saveIgnoredReminders = (nextMap) => {
+    setIgnoredReminders(nextMap);
+    const pid = localProj?.id;
+    if (!pid) return;
+    try {
+      window.localStorage?.setItem(`studio_ignored_reminders:${pid}`, JSON.stringify(nextMap));
+    } catch {
+      // Ignore storage quota errors
+    }
+  };
+
+  const ignoreReminderKeys = (keys) => {
+    const sigMap = {
+      materials: materialsSig,
+      storyboard: storyboardSig,
+      titles: titlesSig,
+      longShots: longShotsSig,
+      alignment: alignmentSig,
+    };
+    const next = { ...ignoredReminders };
+    for (const key of keys) {
+      if (sigMap[key]) next[key] = sigMap[key];
+    }
+    saveIgnoredReminders(next);
+    notify?.('已忽略所选变更提醒（内容再次变化时会自动恢复提醒）', 'info');
+  };
+
+  const restoreIgnoredReminders = () => {
+    saveIgnoredReminders({});
+  };
+
   const generateVideoTitles = async () => {
     setTitleLoading(true);
     setTitleCandidate(null);
@@ -1460,10 +1631,33 @@ export default function StudioPage({
   const updateActiveShot = (patch) => {
     if (!activeShot) return;
     setPendingSplit(null);
-    setLocalProj((prev) => ({
-      ...prev,
-      shots: (prev.shots || []).map((s, idx) => (idx === activeShotIdx ? { ...s, ...patch } : s)),
-    }));
+    setLocalProj((prev) => {
+      const nextShots = (prev.shots || []).map((s, idx) => (idx === activeShotIdx ? { ...s, ...patch } : s));
+      let nextVoiceScript = prev.voice_script;
+      if (patch.narration !== undefined && patch.narration !== activeShot.narration && prev.voice_script?.trim()) {
+        const rawVs = prev.voice_script.trim();
+        let sep = '\n\n';
+        let paras = rawVs.split(/\r?\n\s*\r?\n/).map((p) => p.trim()).filter(Boolean);
+        if (paras.length === 1 && rawVs.includes('\n')) {
+          const lines = rawVs.split(/\r?\n/).map((ln) => ln.trim()).filter(Boolean);
+          if (lines.length === nextShots.length) {
+            paras = lines;
+            sep = '\n';
+          }
+        }
+        if (paras.length === nextShots.length && activeShotIdx >= 0 && activeShotIdx < paras.length) {
+          paras[activeShotIdx] = String(patch.narration || '').trim().replace(TWO_BEFORE_MEASURE_RE, '两');
+          nextVoiceScript = paras.join(sep);
+        } else {
+          nextVoiceScript = '';
+        }
+      }
+      return {
+        ...prev,
+        shots: nextShots,
+        voice_script: nextVoiceScript,
+      };
+    });
   };
 
   const handleSingleShotPrompt = async () => {
@@ -1544,6 +1738,11 @@ export default function StudioPage({
       const form = new FormData();
       form.append('file', pendingAudioFile);
       form.append('calibrate_mode', alignCalibrateMode);
+      if (alignAsrChoice) {
+        const parsedAlignAsr = parseAsrSelection(alignAsrChoice);
+        if (parsedAlignAsr.asr_engine) form.append('asr_engine', parsedAlignAsr.asr_engine);
+        if (parsedAlignAsr.asr_model) form.append('model', parsedAlignAsr.asr_model);
+      }
       if (alignCalibrateMode === 'llm' && alignLlmModel) {
         form.append('llm_model', alignLlmModel);
       }
@@ -1959,6 +2158,15 @@ export default function StudioPage({
       }
       return;
     }
+    if (localProj?.storyboard_stale || Object.keys(localProj?.stale_materials || {}).length > 0) {
+      const ok = await confirm(
+        '当前仍有未确认的变更项（分镜或画风/配音素材），是否立即一键确认沿用并继续导出剪映草稿？',
+        { title: '确认沿用并导出', confirmLabel: '一键确认并导出' },
+      );
+      if (!ok) return;
+      const confirmedProj = await confirmAllReminders();
+      if (!confirmedProj) return;
+    }
     setExporting(true);
     setFallbackExportPath('');
     try {
@@ -2014,7 +2222,13 @@ export default function StudioPage({
     beginTask(key, title, 'recognize');
     try {
       if (!(await saveProject(null, true))) throw new Error('请先保存项目');
-      const response = await api.post(`/api/projects/${localProj.id}/subtitles/align`, shot ? { shot_id: shot.id } : {});
+      const alignBody = shot ? { shot_id: shot.id } : {};
+      if (subtitleAlignAsrChoice) {
+        const parsedSubAsr = parseAsrSelection(subtitleAlignAsrChoice);
+        if (parsedSubAsr.asr_engine) alignBody.asr_engine = parsedSubAsr.asr_engine;
+        if (parsedSubAsr.asr_model) alignBody.asr_model = parsedSubAsr.asr_model;
+      }
+      const response = await api.post(`/api/projects/${localProj.id}/subtitles/align`, alignBody);
       const { result } = await followTask(key, response);
       if (result.updated_shots) {
         const fresh = await refreshProject();
@@ -2155,7 +2369,14 @@ export default function StudioPage({
   const saveCoverDraft = (draft) => {
     const pending = coverDraftWrites.current.then(async () => {
       try {
-        await api.put(`/api/projects/${localProj.id}/cover/draft`, draft);
+        const { draft: savedDraft } = await api.put(`/api/projects/${localProj.id}/cover/draft`, draft);
+        // Saving a cover draft doesn't advance the project's revision.
+        setEditState((current) => {
+          if (current.base.id !== localProj.id) return current;
+          const base = { ...current.base, cover_draft: savedDraft };
+          const local = current.local === current.base ? base : { ...current.local, cover_draft: savedDraft };
+          return { ...current, base, local };
+        });
         return true;
       } catch (err) {
         notify?.(err.message || '保存封面设置失败', 'error');
@@ -2215,6 +2436,80 @@ export default function StudioPage({
       notify?.('已确认沿用素材', 'success');
     } catch (error) {
       notify?.(error.message, 'error');
+    }
+  };
+
+  const acceptAllMaterials = async (kind = 'all') => {
+    setConfirmingReminders(true);
+    try {
+      const saved = await saveProject(null, true);
+      if (!saved) return null;
+      const { project: fresh } = await api.post(`/api/projects/${saved.id}/shots/accept-materials`, { kind, updated: saved.updated });
+      receiveProject(fresh);
+      onProjectUpdated?.(fresh);
+      const label = kind === 'image' ? '已一键沿用全部图片' : kind === 'audio' ? '已一键沿用全部配音' : '已一键确认全部素材';
+      notify?.(label, 'success');
+      return fresh;
+    } catch (error) {
+      notify?.(error.message || '确认素材失败', 'error');
+      return null;
+    } finally {
+      setConfirmingReminders(false);
+    }
+  };
+
+  const confirmCurrentStoryboard = async () => {
+    setConfirmingReminders(true);
+    try {
+      const saved = await saveProject(null, true);
+      if (!saved) return null;
+      const { project: fresh } = await api.post(`/api/projects/${saved.id}/storyboard/confirm`, { updated: saved.updated });
+      receiveProject(fresh);
+      onProjectUpdated?.(fresh);
+      notify?.('已确认沿用当前分镜', 'success');
+      return fresh;
+    } catch (error) {
+      notify?.(error.message || '确认分镜失败', 'error');
+      return null;
+    } finally {
+      setConfirmingReminders(false);
+    }
+  };
+
+  const confirmAllReminders = async () => {
+    setConfirmingReminders(true);
+    try {
+      let currentProj = await saveProject(null, true);
+      if (!currentProj) return null;
+      if (currentProj.storyboard_stale && currentProj.shots?.length) {
+        const res = await api.post(`/api/projects/${currentProj.id}/storyboard/confirm`, { updated: currentProj.updated });
+        if (res?.project) currentProj = res.project;
+      }
+      if (Object.keys(currentProj.stale_materials || {}).length > 0) {
+        const res = await api.post(`/api/projects/${currentProj.id}/shots/accept-materials`, { kind: 'all', updated: currentProj.updated });
+        if (res?.project) currentProj = res.project;
+      }
+      if (videoTitlesStale && (currentProj.hook_title?.trim() || currentProj.person_name?.trim())) {
+        const res = await api.post(`/api/projects/${currentProj.id}/video-titles/apply`, {
+          updated: currentProj.updated,
+          keep_current: true,
+        });
+        if (res?.project) currentProj = res.project;
+      }
+      receiveProject(currentProj);
+      onProjectUpdated?.(currentProj);
+      const nextIgnored = { ...ignoredReminders };
+      delete nextIgnored.materials;
+      delete nextIgnored.storyboard;
+      delete nextIgnored.titles;
+      saveIgnoredReminders(nextIgnored);
+      notify?.('已一键确认沿用当前变更项', 'success');
+      return currentProj;
+    } catch (error) {
+      notify?.(error.message || '一键确认失败', 'error');
+      return null;
+    } finally {
+      setConfirmingReminders(false);
     }
   };
 
@@ -2384,9 +2679,13 @@ export default function StudioPage({
     localProj.tts_profile_id || localProj.audio_model,
     `默认(${defaultAudioModelLabel})`,
   );
-  const effectiveAsrLabel = asrEngine === 'doubao'
-    ? '豆包云端 ASR'
-    : `本地 Whisper (${settings?.whisper_model || 'faster-whisper-large-v3'})`;
+  const intakeAsrOptions = useMemo(() => buildAsrSelectOptions(settings, { mode: 'intake' }), [settings]);
+  const localSubtitleAsrOptions = useMemo(() => buildAsrSelectOptions(settings, { mode: 'local_subtitle' }), [settings]);
+  const effectiveIntakeAsr = useMemo(
+    () => resolveEffectiveAsr(settings, intakeAsrChoice, { mode: 'intake' }),
+    [settings, intakeAsrChoice],
+  );
+  const effectiveAsrLabel = describeEffectiveAsr(settings, intakeAsrChoice, { mode: 'intake' });
   const projectParent = relatedProjects.find((item) => item.id === localProj.parent_project_id);
   const projectChildren = relatedProjects.filter((item) => item.parent_project_id === localProj.id);
   const invalidParents = new Set([localProj.id]);
@@ -2424,6 +2723,8 @@ export default function StudioPage({
           <span className="rounded-md bg-[#EEF2FF] px-2 py-0.5 text-[11px] font-semibold text-[#4338CA] shrink-0">
             {isLandscape ? '横屏' : '竖屏'} · {localProj.aspect_ratio || '9:16'}
           </span>
+          <CopyAssociation key={localProj.id} anchor={localProj.id} revision={savedProject.updated + ':' + linkRevision}
+            notify={notify} onChanged={() => { setLinkRevision((v) => v + 1); onDismissReturnedCopy?.(); }} />
         </div>
 
         <div className="flex flex-wrap items-center gap-1.5">
@@ -2555,13 +2856,19 @@ export default function StudioPage({
         </div>
       ) : null}
 
-      {pendingAlignment ? (
+      {pendingAlignment && !alignmentIgnored ? (
         <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-200 bg-amber-50 px-3.5 py-2 text-sm text-amber-900">
           <span>外部配音已匹配 {pendingAlignment.alignments.length} 镜，等待确认</span>
-          <button type="button" className="wb-btn-primary py-1.5 text-xs" disabled={applyingAlign}
-            onClick={() => { setStep(3); setReviewingAlignment(pendingAlignment); }}>
-            确认对齐
-          </button>
+          <div className="flex items-center gap-1.5">
+            <button type="button" className="wb-btn-secondary py-1 px-2.5 text-xs"
+              onClick={() => ignoreReminderKeys(['alignment'])}>
+              忽略
+            </button>
+            <button type="button" className="wb-btn-primary py-1.5 text-xs" disabled={applyingAlign}
+              onClick={() => { setStep(3); setReviewingAlignment(pendingAlignment); }}>
+              确认对齐
+            </button>
+          </div>
         </div>
       ) : null}
 
@@ -2600,55 +2907,154 @@ export default function StudioPage({
       ) : null}
 
       {(() => {
-        const staleEntries = shots.flatMap((shot, index) =>
-          (localProj.stale_materials?.[shot.id] || []).map((kind) => ({
-            shotId: shot.id,
-            index,
-            kind,
-          }))
-        );
-        if (!staleEntries.length) return null;
+        const showMaterials = staleEntries.length > 0 && !materialsIgnored;
+        const showStoryboard = storyboardStale && !storyboardIgnored;
+        const showTitles = videoTitlesStale && !titlesIgnored;
+        if (!showMaterials && !showStoryboard && !showTitles) {
+          if (!ignoredCount) return null;
+          return (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200 bg-slate-50/90 px-3.5 py-2 text-xs text-slate-600">
+              <span>已忽略 {ignoredCount} 项变更提醒（内容再次修改时会自动重新提醒）</span>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={restoreIgnoredReminders}
+                  className="wb-btn-secondary py-1 px-2.5 text-[11px]"
+                >
+                  恢复提醒
+                </button>
+                {(staleEntries.length > 0 || storyboardStale || videoTitlesStale) && (
+                  <button
+                    type="button"
+                    disabled={saving || confirmingReminders}
+                    onClick={confirmAllReminders}
+                    className="wb-btn-primary py-1 px-2.5 text-[11px]"
+                  >
+                    {confirmingReminders ? '确认中…' : '一键确认'}
+                  </button>
+                )}
+              </div>
+            </div>
+          );
+        }
+        const summaryParts = [];
+        if (showMaterials) summaryParts.push(`${staleEntries.length} 项素材（图片 ${staleImageCount} / 配音 ${staleAudioCount}）`);
+        if (showStoryboard) summaryParts.push('分镜与当前口播稿');
+        if (showTitles) summaryParts.push('视频标题');
         return (
           <section
             className="wb-card border-amber-200 bg-amber-50/75 px-4 py-3 text-xs text-amber-900 space-y-2.5"
-            aria-label="需要确认的素材"
+            aria-label="需要确认的素材与变更"
           >
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div role="status" className="flex items-start gap-2">
                 <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600" />
                 <div>
-                  <span className="font-bold">有 {staleEntries.length} 项素材与当前输入不再匹配</span>
+                  <span className="font-bold">有 {summaryParts.join('、')}与当前输入不再匹配</span>
                   <span className="ml-1.5 text-amber-800">
-                    （受分镜文案、提示词、画风、画幅、模型或音色变更影响，导出前需确认沿用或重新生成）
+                    （受分镜文案、提示词、画风、画幅、模型或音色变更影响，可一键确认沿用或一键忽略）
                   </span>
                 </div>
               </div>
-              <button
-                type="button"
-                onClick={() => setStaleExpanded((v) => !v)}
-                className="inline-flex items-center gap-1 rounded-lg border border-amber-300 bg-white px-2.5 py-1 text-[11px] font-semibold text-amber-800 hover:bg-amber-50"
-              >
-                {staleExpanded ? <ChevronUp className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
-                {staleExpanded ? '收起列表' : '展开确认'}
-              </button>
+              <div className="flex flex-wrap items-center gap-1.5">
+                <button
+                  type="button"
+                  disabled={saving || confirmingReminders}
+                  onClick={confirmAllReminders}
+                  className="wb-btn-primary py-1 px-2.5 text-[11px]"
+                >
+                  {confirmingReminders ? '确认中…' : '一键确认'}
+                </button>
+                <button
+                  type="button"
+                  disabled={confirmingReminders}
+                  onClick={() => ignoreReminderKeys(['materials', 'storyboard', 'titles'])}
+                  className="wb-btn-secondary py-1 px-2.5 text-[11px]"
+                >
+                  一键忽略
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setStaleExpanded((v) => !v)}
+                  className="inline-flex items-center gap-1 rounded-lg border border-amber-300 bg-white px-2.5 py-1 text-[11px] font-semibold text-amber-800 hover:bg-amber-50"
+                >
+                  {staleExpanded ? <ChevronUp className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
+                  {staleExpanded ? '收起列表' : '展开详情'}
+                </button>
+              </div>
             </div>
             {staleExpanded ? (
-              <div className="flex flex-wrap gap-2 pt-0.5">
-                {staleEntries.map(({ shotId, index, kind }) => (
-                  <button
-                    key={`${shotId}-${kind}`}
-                    type="button"
-                    className="inline-flex items-center gap-1.5 rounded-lg border border-amber-300 bg-white px-2.5 py-1.5 text-xs font-medium text-amber-900 shadow-sm transition hover:bg-amber-100/60"
-                    onClick={() => acceptMaterial(shotId, kind)}
-                  >
-                    {kind === 'image' ? (
-                      <ImageIcon className="h-3.5 w-3.5 text-[#0D9488]" />
-                    ) : (
-                      <Mic className="h-3.5 w-3.5 text-[#6366F1]" />
+              <div className="space-y-2 pt-0.5">
+                {showStoryboard ? (
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-200 bg-white/80 px-3 py-2">
+                    <span className="font-medium text-amber-950">口播稿已修改，当前分镜尚未同步更新</span>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <button type="button" onClick={handleSplitShots} className="wb-btn-secondary py-1 px-2 text-[11px]">
+                        重新生成分镜
+                      </button>
+                      <button type="button" disabled={saving || confirmingReminders} onClick={confirmCurrentStoryboard} className="wb-btn-primary py-1 px-2 text-[11px]">
+                        确认沿用当前分镜
+                      </button>
+                      <button type="button" onClick={() => ignoreReminderKeys(['storyboard'])} className="wb-btn-secondary py-1 px-2 text-[11px]">
+                        忽略
+                      </button>
+                    </div>
+                  </div>
+                ) : null}
+                {showTitles ? (
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-200 bg-white/80 px-3 py-2">
+                    <span className="font-medium text-amber-950">视频标题尚未按最新口播稿确认</span>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <button type="button" disabled={titleLoading} onClick={() => applyVideoTitles(true)} className="wb-btn-primary py-1 px-2 text-[11px]">
+                        确认沿用当前标题
+                      </button>
+                      <button type="button" onClick={() => ignoreReminderKeys(['titles'])} className="wb-btn-secondary py-1 px-2 text-[11px]">
+                        忽略
+                      </button>
+                    </div>
+                  </div>
+                ) : null}
+                {showMaterials ? (
+                  <div className="flex flex-wrap gap-2">
+                    {staleImageCount > 1 && (
+                      <button
+                        type="button"
+                        disabled={saving || confirmingReminders}
+                        onClick={() => acceptAllMaterials('image')}
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-teal-300 bg-teal-50 px-2.5 py-1.5 text-xs font-semibold text-teal-900 shadow-sm transition hover:bg-teal-100"
+                      >
+                        <ImageIcon className="h-3.5 w-3.5 text-[#0D9488]" />
+                        全部沿用图片 ({staleImageCount})
+                      </button>
                     )}
-                    沿用第 {index + 1} 镜{kind === 'image' ? '图片' : '配音'}
-                  </button>
-                ))}
+                    {staleAudioCount > 1 && (
+                      <button
+                        type="button"
+                        disabled={saving || confirmingReminders}
+                        onClick={() => acceptAllMaterials('audio')}
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-indigo-300 bg-indigo-50 px-2.5 py-1.5 text-xs font-semibold text-indigo-900 shadow-sm transition hover:bg-indigo-100"
+                      >
+                        <Mic className="h-3.5 w-3.5 text-[#6366F1]" />
+                        全部沿用配音 ({staleAudioCount})
+                      </button>
+                    )}
+                    {staleEntries.map(({ shotId, index, kind }) => (
+                      <button
+                        key={`${shotId}-${kind}`}
+                        type="button"
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-amber-300 bg-white px-2.5 py-1.5 text-xs font-medium text-amber-900 shadow-sm transition hover:bg-amber-100/60"
+                        onClick={() => acceptMaterial(shotId, kind)}
+                      >
+                        {kind === 'image' ? (
+                          <ImageIcon className="h-3.5 w-3.5 text-[#0D9488]" />
+                        ) : (
+                          <Mic className="h-3.5 w-3.5 text-[#6366F1]" />
+                        )}
+                        沿用第 {index + 1} 镜{kind === 'image' ? '图片' : '配音'}
+                      </button>
+                    ))}
+                  </div>
+                ) : null}
               </div>
             ) : null}
           </section>
@@ -3121,6 +3527,27 @@ export default function StudioPage({
                       </button>
                     )}
                   </div>
+                  <div className="flex flex-wrap items-center gap-2 text-xs">
+                    <label className="flex min-w-0 items-center gap-1.5 text-slate-600">
+                      <span className="shrink-0 font-semibold">语音识别模型</span>
+                      <select
+                        aria-label="视频抓取语音识别模型"
+                        value={intakeAsrChoice}
+                        disabled={intakeBusy}
+                        onChange={(e) => setIntakeAsrChoice(e.target.value)}
+                        className="wb-select min-w-0 max-w-xs py-1 text-xs"
+                      >
+                        <option value="">{intakeAsrOptions.defaultLabel}</option>
+                        {intakeAsrOptions.groups.map((grp) => (
+                          <optgroup key={grp.group} label={grp.group}>
+                            {grp.options.map((opt) => (
+                              <option key={opt.value} value={opt.value}>{opt.label}</option>
+                            ))}
+                          </optgroup>
+                        ))}
+                      </select>
+                    </label>
+                  </div>
                   <details open className="rounded-lg border border-[#E5E9F2] bg-[#F8FAFC] px-2.5 py-1.5 text-xs">
                     <summary className="cursor-pointer select-none text-[11px] font-semibold text-slate-500">
                       高级抓取选项 · {effectiveAsrLabel}
@@ -3208,9 +3635,13 @@ export default function StudioPage({
                   <ProgressBanner
                     title={intakeTask.title}
                     steps={
-                      asrEngine === 'local_whisper'
+                      effectiveIntakeAsr.engine === 'local_whisper'
                         ? ['哼哼猫解析', '下载音轨', '本地Whisper', 'AI校准文案', '写入项目']
-                        : ['哼哼猫解析', '提交豆包', '云端转写', 'AI校准文案', '写入项目']
+                        : effectiveIntakeAsr.engine === 'bailian'
+                          ? (isBailianModelAsync(settings, effectiveIntakeAsr.model)
+                            ? ['哼哼猫解析', '提交百炼', '云端转写', 'AI校准文案', '写入项目']
+                            : ['哼哼猫解析', '下载音轨', '百炼识别', 'AI校准文案', '写入项目'])
+                          : ['哼哼猫解析', '提交豆包', '云端转写', 'AI校准文案', '写入项目']
                     }
                     currentStep={intakeTask.currentStep}
                     progress={intakeTask.progress}
@@ -3376,13 +3807,25 @@ export default function StudioPage({
               <section className="wb-card space-y-2 p-4 text-left" aria-label="视频简介">
                 <div className="flex flex-wrap items-center gap-2">
                   <label htmlFor="project-video-description" className="text-sm font-bold text-slate-800">视频简介</label>
+                  <button
+                    type="button"
+                    className="wb-btn-primary py-1 px-2.5 text-xs"
+                    disabled={extractingDesc || (!(localProj.draft_text || localProj.working_text || '').trim() && !originalDescription.trim())}
+                    onClick={handleExtractVideoDescription}
+                  >
+                    <Sparkles className={`h-3.5 w-3.5 ${extractingDesc ? 'animate-pulse' : ''}`} />
+                    {extractingDesc ? '提取中…' : '提取简介'}
+                  </button>
                   <button type="button" className="wb-btn-secondary py-1 px-2.5 text-xs"
                     disabled={!originalDescription.trim() || originalDescription === localProj.video_description}
                     onClick={() => {
-                      updateField({ video_description: originalDescription });
-                      notify?.('已填入原视频简介', 'success');
+                      updateField({
+                        video_description: originalDescription,
+                        ...(originalTags.length ? { video_tags: originalTags } : {}),
+                      });
+                      notify?.(originalTags.length ? '已填入原视频简介和对标标签' : '已填入原视频简介', 'success');
                     }}>
-                    填入简介
+                    填入原简介
                   </button>
                   {localProj.video_description?.trim() ? copyButton([
                     localProj.video_description,
@@ -3659,6 +4102,8 @@ export default function StudioPage({
           <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
             <section aria-label="制作稿与确认" className="wb-card min-w-0 space-y-2.5 p-3">
               <ProjectCopyPanel
+                linkRevision={linkRevision}
+                onUnlinked={() => setLinkRevision((v) => v + 1)}
                 inline
                 project={localProj}
                 savedProject={savedProject}
@@ -4182,9 +4627,12 @@ export default function StudioPage({
                 title="复制配音文案（优先读取已同步的配音版）"
                 onClick={() => {
                   const voiceoverText = localProj.voice_script?.trim()
-                    || shots.map((shot) => shot.narration || shot.text || '').filter(Boolean).join('\n\n');
+                    || (!storyboardStale && shots.map((shot) => shot.narration || shot.text || '').filter(Boolean).join('\n\n'))
+                    || localProj.draft_text
+                    || localProj.source_text
+                    || '';
                   copyText(
-                    applyPronunciationMap(voiceoverText || localProj.draft_text || localProj.source_text || ''),
+                    applyPronunciationMap(voiceoverText),
                     '配音文案已复制',
                   );
                 }}>
@@ -4211,6 +4659,23 @@ export default function StudioPage({
                 {aligningShotSubtitles ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <RefreshCw className="h-3.5 w-3.5" />}
                 {aligningShotSubtitles ? '正在校准字幕…' : '批量校准字幕'}
               </button>
+              <select
+                aria-label="字幕识别模型"
+                value={subtitleAlignAsrChoice}
+                disabled={aligningShotSubtitles || Boolean(subtitleBusyShotId)}
+                onChange={(e) => setSubtitleAlignAsrChoice(e.target.value)}
+                className="wb-select max-w-48 py-1 text-xs"
+                title="选择批量/单镜字幕校准使用的语音识别模型"
+              >
+                <option value="">{localSubtitleAsrOptions.defaultLabel}</option>
+                {localSubtitleAsrOptions.groups.map((grp) => (
+                  <optgroup key={grp.group} label={grp.group}>
+                    {grp.options.map((opt) => (
+                      <option key={opt.value} value={opt.value}>{opt.label}</option>
+                    ))}
+                  </optgroup>
+                ))}
+              </select>
               {shots.length > 0 && (
                 <div className="inline-flex rounded-lg border border-slate-200 bg-slate-50 p-0.5 text-[11px]">
                   {[
@@ -4382,7 +4847,7 @@ export default function StudioPage({
                           : '查看字幕列表'}
                       </button>
                     ) : null}
-                    {localProj?.long_shot_warnings?.length ? (
+                    {localProj?.long_shot_warnings?.length && !longShotsIgnored ? (
                       <button
                         type="button"
                         onClick={() => setLongShotExpanded((v) => !v)}
@@ -4396,9 +4861,12 @@ export default function StudioPage({
                   </div>
                   <span className="pr-1">配音</span>
                 </div>
-                {longShotExpanded && localProj?.long_shot_warnings?.length ? (
-                  <div className="shrink-0 border-b border-amber-200 bg-amber-50/80 px-3 py-2 text-[11px] text-amber-900">
-                    第 {localProj.long_shot_warnings.map((w) => `${w.shot_index}（${w.char_count}字/${w.duration_seconds}s）`).join('、')} 镜建议适当拆分或留意画面停留过长。
+                {longShotExpanded && localProj?.long_shot_warnings?.length && !longShotsIgnored ? (
+                  <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-amber-200 bg-amber-50/80 px-3 py-2 text-[11px] text-amber-900">
+                    <span>第 {localProj.long_shot_warnings.map((w) => `${w.shot_index}（${w.char_count}字/${w.duration_seconds}s）`).join('、')} 镜建议适当拆分或留意画面停留过长。</span>
+                    <button type="button" onClick={() => ignoreReminderKeys(['longShots'])} className="rounded border border-amber-300 bg-white px-2 py-0.5 text-[11px] font-medium text-amber-800 hover:bg-amber-100">
+                      忽略
+                    </button>
                   </div>
                 ) : null}
                 <div aria-label="镜头内容" className="storyboard-shot-scroll divide-y divide-slate-100 overflow-y-auto">
@@ -4933,10 +5401,18 @@ export default function StudioPage({
                   {copyButton(localProj.person_name, '画面人物名称')}
                 </div>
               </div>
-              {videoTitlesStale ? (
-                <p role="status" className="rounded-lg bg-amber-50 px-2.5 py-1.5 text-[11px] text-amber-900">
-                  当前标题尚未按这版口播稿确认，请生成候选或确认沿用。
-                </p>
+              {videoTitlesStale && !titlesIgnored ? (
+                <div role="status" className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-amber-50 px-2.5 py-1.5 text-[11px] text-amber-900">
+                  <span>当前标题尚未按这版口播稿确认，请生成候选或确认沿用。</span>
+                  <div className="flex items-center gap-1.5">
+                    <button type="button" disabled={titleLoading} onClick={() => applyVideoTitles(true)} className="rounded bg-amber-600 px-2 py-0.5 text-[11px] font-semibold text-white hover:bg-amber-700 disabled:opacity-50">
+                      一键确认
+                    </button>
+                    <button type="button" onClick={() => ignoreReminderKeys(['titles'])} className="rounded border border-amber-300 bg-white px-2 py-0.5 text-[11px] font-medium text-amber-800 hover:bg-amber-100">
+                      忽略
+                    </button>
+                  </div>
+                </div>
               ) : null}
               {titleCandidate?.projectId === localProj.id ? (
                 <div className="grid grid-cols-1 gap-2 rounded-lg border border-teal-200 bg-teal-50 p-2.5 sm:grid-cols-[minmax(0,1fr)_auto] sm:items-center">
@@ -5694,6 +6170,25 @@ export default function StudioPage({
 
             <div className="space-y-2">
               <TimelineSpeedControl label="整体速度" value={uploadTimelineSpeed} onChange={setUploadTimelineSpeed} />
+            </div>
+
+            <div className="space-y-1.5">
+              <label className="block text-xs font-semibold text-slate-600">语音识别模型</label>
+              <select
+                aria-label="录音对齐语音识别模型"
+                value={alignAsrChoice}
+                onChange={(e) => setAlignAsrChoice(e.target.value)}
+                className="wb-select w-full text-xs"
+              >
+                <option value="">{localSubtitleAsrOptions.defaultLabel}</option>
+                {localSubtitleAsrOptions.groups.map((grp) => (
+                  <optgroup key={grp.group} label={grp.group}>
+                    {grp.options.map((opt) => (
+                      <option key={opt.value} value={opt.value}>{opt.label}</option>
+                    ))}
+                  </optgroup>
+                ))}
+              </select>
             </div>
 
             <div className="space-y-2">

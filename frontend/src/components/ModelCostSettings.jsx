@@ -1,14 +1,17 @@
 import { useEffect, useState } from 'react';
 import { api } from '../api';
 import { modelsWithCapability } from '../providerModels';
+import { FALLBACK_BAILIAN_ASR_MODELS } from '../asrModels';
 
-const KINDS = { llm: '文本（LLM）', image: '生图', tts: '配音', asr: '转写' };
-const UNITS = {
+export const COST_KINDS = { llm: '文本（LLM）', image: '生图', tts: '配音', asr: '转写' };
+export const COST_UNITS = {
   llm: [['million_tokens', '每百万 Token']],
   image: [['image', '每张']],
   tts: [['thousand_characters', '每千字符'], ['minute', '每分钟']],
   asr: [['minute', '每分钟']],
 };
+const KINDS = COST_KINDS;
+const UNITS = COST_UNITS;
 const choiceKey = (provider, model) => JSON.stringify([provider, model]);
 
 function modelChoices(providers, doubaoResource) {
@@ -30,6 +33,9 @@ function modelChoices(providers, doubaoResource) {
   }
   if (doubaoResource) {
     choices.asr.unshift({ provider: 'doubao-asr', model: doubaoResource, label: `豆包 / ${doubaoResource}` });
+  }
+  for (const item of FALLBACK_BAILIAN_ASR_MODELS) {
+    choices.asr.push({ provider: 'bailian-asr', model: item.value, label: `阿里云百炼 / ${item.value}` });
   }
   return choices;
 }

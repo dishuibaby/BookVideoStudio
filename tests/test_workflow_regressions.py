@@ -1165,4 +1165,46 @@ with TestClient(server.app, base_url="http://127.0.0.1") as client:
     assert uncertain_calls == ["chat/completions"]
     print("PASS: prompt batches checkpoint, both entry points resume, and an already recorded LLM response avoids a repeat request")
 
+    # Batch confirm for stale materials, storyboard confirm, and single-shot voice_script sync.
+    batch_proj = client.post("/api/projects/import-copy", json={"project_path": str(sample_manifest)}).raise_for_status().json()["project"]
+    p_obj = server.store.load(batch_proj["id"])
+    server.bridge.remember_material_inputs(p_obj)
+    server.store.save(p_obj)
+    batch_proj = client.get(f"/api/projects/{batch_proj['id']}").raise_for_status().json()["project"]
+    batch_route = f"/api/projects/{batch_proj['id']}"
+    batch_proj = client.put(batch_route, json={
+        "updated": batch_proj["updated"],
+        "voice_script": "第一镜配音\n\n第二镜配音" if len(batch_proj["shots"]) == 2 else "第一镜配音",
+    }).raise_for_status().json()["project"]
+    # Change ratio, voice & draft_text to trigger image/audio stale + storyboard_stale.
+    first_shot_id = batch_proj["shots"][0]["id"]
+    changed_style = client.put(batch_route, json={
+        "updated": batch_proj["updated"],
+        "ratio": "16:9" if batch_proj["ratio"] != "16:9" else "9:16",
+        "voice_id": "female-shaonv" if batch_proj["voice_id"] != "female-shaonv" else "male-qn-qingse",
+        "working_text": batch_proj["working_text"] + " 追加一句。",
+    }).raise_for_status().json()["project"]
+    assert changed_style["stale_materials"] and changed_style["storyboard_stale"] is True
+    assert changed_style["voice_script"] == ""
+    accepted_all = client.post(batch_route + "/shots/accept-materials", json={
+        "kind": "all",
+        "updated": changed_style["updated"],
+    }).raise_for_status().json()
+    assert accepted_all["accepted_count"] >= 1 and not accepted_all["project"]["stale_materials"]
+    confirmed_sb = client.post(batch_route + "/storyboard/confirm", json={
+        "updated": accepted_all["project"]["updated"],
+    }).raise_for_status().json()["project"]
+    assert confirmed_sb["storyboard_stale"] is False
+    # Shot narration edit updates aligned voice_script.
+    if len(confirmed_sb["shots"]) == 1:
+        vs_set = client.put(batch_route, json={
+            "updated": confirmed_sb["updated"],
+            "voice_script": "旧单镜配音",
+        }).raise_for_status().json()["project"]
+        shot_edited = client.put(f"{batch_route}/shots/{first_shot_id}", json={
+            "narration": "买2张车票回家",
+        }).raise_for_status().json()["project"]
+        assert shot_edited["voice_script"] == "买两张车票回家"
+    print("PASS: batch accept-materials, storyboard/confirm, and single-shot voice_script sync")
+
 print(f"Workflow regressions passed. Data: {root}")

@@ -60,7 +60,49 @@ def project_dated_archive_directory(root: Path, title: str, created_at: str = ""
     return Path(root) / f"{date_part} {clean_name}"
 
 
-def ensure_project_archive_directory(
+def _is_same_path(a: Path, b: Path) -> bool:
+    try:
+        return a.resolve() == b.resolve()
+    except OSError:
+        return False
+
+
+def _unique_archive_target(target: Path, project_id: str, old_path: Path | None = None) -> Path:
+    if not target.exists() or (old_path is not None and _is_same_path(old_path, target)):
+        return target
+    suffix = str(project_id or "")[:8] or "dup"
+    candidate = target.parent / f"{target.name}-{suffix}"
+    idx = 2
+    while candidate.exists() and (old_path is None or not _is_same_path(old_path, candidate)):
+        candidate = target.parent / f"{target.name}-{suffix}-{idx}"
+        idx += 1
+    return candidate
+
+
+def _safe_rename_dir(old_path: Path, target: Path) -> Path:
+    if str(old_path) == str(target):
+        return old_path
+    try:
+        # Windows NTFS case-only rename requires an intermediate temporary directory name.
+        if (
+            old_path.parent == target.parent
+            and old_path.name.lower() == target.name.lower()
+            and old_path.name != target.name
+        ):
+            tmp_path = old_path.parent / f".rename-{old_path.name}-{id(old_path)}"
+            while tmp_path.exists():
+                tmp_path = old_path.parent / f"{tmp_path.name}_"
+            old_path.rename(tmp_path)
+            tmp_path.rename(target)
+            return target
+        target.parent.mkdir(parents=True, exist_ok=True)
+        old_path.rename(target)
+        return target
+    except OSError:
+        return old_path
+
+
+def sync_project_archive_directory(
     root: Path,
     title: str,
     created_at: str = "",
@@ -68,12 +110,65 @@ def ensure_project_archive_directory(
     existing_dir: str = "",
 ) -> Path:
     if existing_dir:
-        candidate = Path(existing_dir)
-        candidate.mkdir(parents=True, exist_ok=True)
-        return candidate
-    target = project_dated_archive_directory(root, title, created_at=created_at, project_id=project_id)
+        old_path = Path(existing_dir)
+        date_prefix = re.match(r"^(\d{4})(\d{2})(\d{2})\s+", old_path.name)
+        effective_created = f"{date_prefix.group(1)}-{date_prefix.group(2)}-{date_prefix.group(3)}" if date_prefix else created_at
+        if old_path.is_dir():
+            desired = project_dated_archive_directory(
+                old_path.parent, title, created_at=effective_created, project_id=project_id,
+            )
+            if str(old_path) == str(desired):
+                return old_path
+            target = _unique_archive_target(desired, project_id, old_path=old_path)
+            if str(old_path) == str(target):
+                return old_path
+            return _safe_rename_dir(old_path, target)
+        desired = project_dated_archive_directory(
+            Path(root), title, created_at=effective_created, project_id=project_id,
+        )
+        target = _unique_archive_target(desired, project_id)
+        target.mkdir(parents=True, exist_ok=True)
+        return target
+
+    desired = project_dated_archive_directory(Path(root), title, created_at=created_at, project_id=project_id)
+    target = _unique_archive_target(desired, project_id)
     target.mkdir(parents=True, exist_ok=True)
     return target
+
+
+def sync_materials_archive_directory(title: str, project_id: str, archive_path: str) -> str:
+    raw = str(archive_path or "").strip()
+    pid_prefix = str(project_id or "")[:8]
+    if not raw or not pid_prefix:
+        return raw
+    pkg_path = Path(raw)
+    proj_folder = pkg_path.parent
+    if not proj_folder.name.endswith(f"-{pid_prefix}"):
+        return raw
+    new_folder = project_archive_directory(proj_folder.parent, title, project_id)
+    if str(new_folder) == str(proj_folder) or not proj_folder.is_dir():
+        return raw
+    case_only = (
+        proj_folder.parent == new_folder.parent
+        and proj_folder.name.lower() == new_folder.name.lower()
+        and proj_folder.name != new_folder.name
+    )
+    if new_folder.exists() and not case_only:
+        return raw
+    renamed = _safe_rename_dir(proj_folder, new_folder)
+    return str(renamed / pkg_path.name)
+
+
+def ensure_project_archive_directory(
+    root: Path,
+    title: str,
+    created_at: str = "",
+    project_id: str = "",
+    existing_dir: str = "",
+) -> Path:
+    return sync_project_archive_directory(
+        root, title, created_at=created_at, project_id=project_id, existing_dir=existing_dir,
+    )
 
 
 def archive_project_assets(

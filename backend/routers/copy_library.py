@@ -11,6 +11,7 @@ from fastapi import APIRouter, Body, HTTPException
 import core_bridge as bridge
 import recreation_metrics
 import studio_copy_library as copy_library
+import studio_copy_links as copy_links
 from app import model_costs
 from app.core import Project, digest, now, uid
 from app.intake import video_reference
@@ -123,12 +124,13 @@ def create_copy_library_router(d: SimpleNamespace) -> APIRouter:
         report = matching_report(document.id, working, document.rewrite_report.get("task_id", ""))
         if report is None and reference.id != document.id:
             report = matching_report(reference.id, working, reference.rewrite_report.get("task_id", ""))
-        report_scene = ((report.get("draft") or {}).get("cover_scene") or "") if isinstance(report, dict) else ""
-        report_voice = ((report.get("draft") or {}).get("voice_script") or "") if isinstance(report, dict) else ""
+        report_draft = (report.get("draft") or {}) if isinstance(report, dict) else {}
+        report_scene = (report_draft.get("cover_scene") or "")
+        report_voice = (report_draft.get("voice_script") or "")
         voice_script = str(getattr(document, "voice_script", "") or report_voice or "").strip()
         vp = str(cover_visual_prompt or report_scene or doc_info.get("cover_visual_prompt") or "").strip()[:500]
-        description = reference.video_description
-        tags = normalize_video_tags(reference.video_tags)
+        description = str(reference.video_description or "").strip() or str(report_draft.get("video_description") or "").strip()
+        tags = normalize_video_tags(reference.video_tags) or normalize_video_tags(report_draft.get("video_tags") or [])
         book_name = reference.book_name.strip()
         book_author = reference.book_author.strip()
         metrics = recreation_metrics.analyze_recreation(document.original_text, working) if document.original_text.strip() else None
@@ -164,6 +166,28 @@ def create_copy_library_router(d: SimpleNamespace) -> APIRouter:
             summary["archived_copy"] = True
         return summary
 
+    @router.get("/api/copy-library/association")
+    def api_association_choices(anchor: str, q: str = "", current_only: bool = False):
+        if current_only:
+            if copy_library.is_copy_document(anchor):
+                current = store.projects_linked_to_copy(anchor)
+            else:
+                ids = _copy_relation(anchor)["documents"]
+                titles = store.project_titles(ids)
+                current = [{"id": key, "title": titles.get(key, "历史关联（不可用）")} for key in ids]
+            return {"current": current}
+        with store.connect() as connection:
+            connection.execute("BEGIN")
+            return copy_links.choices(connection, anchor, q[:160])
+
+    @router.put("/api/copy-library/association")
+    def api_replace_association(payload: dict[str, Any] = Body(...)):
+        anchor, target = payload.get("anchor"), payload.get("target")
+        if not isinstance(anchor, str) or not anchor or not isinstance(target, str):
+            raise HTTPException(400, "请选择要关联的项目或二创稿")
+        copy_links.replace_link(store, anchor, target, payload.get("revision"))
+        return {"ok": True}
+
     @router.get("/api/copy-library")
     def api_copy_library(project_id: str = "", q: str = ""):
         relation = None
@@ -175,11 +199,18 @@ def create_copy_library_router(d: SimpleNamespace) -> APIRouter:
                     [project.original_text, project.working_text],
                 )
         result = store.copy_store.list_documents(query=q)
+        project_links = store.copy_project_links()
         document_ids = [item["id"] for item in result]
         refs = model_costs.transcription_refs(store, document_ids)
         costs = model_costs.CostSummaries(store, entity_ids=document_ids,
                                            transcription_refs=[ref for values in refs.values() for ref in values])
         for item in result:
+            linked = project_links.get(item["id"], [])
+            primary = next((p for p in linked if p["id"] == item["origin_project_id"]), linked[0] if linked else {})
+            item["linked_project_id"] = primary.get("id", "")
+            item["linked_project_title"] = primary.get("title", "")
+            item["archived_project_count"] = sum(p["archived"] for p in linked)
+            item["linked_project_count"] = len(linked)
             item["progress"], _ = resolve_copy_progress(store, tasks, item["id"], item["progress"])
             item["cost"] = costs.project(item["id"], transcription_refs=refs.get(item["id"], []))
         return {"documents": result, "groups": copy_library.group_documents(result), "relation": relation}
@@ -303,6 +334,8 @@ def create_copy_library_router(d: SimpleNamespace) -> APIRouter:
         if text_changed:
             entry["wenpp_stale"] = True
             entry["review_stale"] = True
+            if not (isinstance(payload.get("voice_script"), str) and payload["voice_script"].strip()):
+                entry.pop("voice_script", None)
         report = matching_report(document.id, working, document.rewrite_report.get("task_id", ""))
         if report:
             entry["recreation_report"] = report
@@ -336,7 +369,9 @@ def create_copy_library_router(d: SimpleNamespace) -> APIRouter:
 
     def _set_copy_relation(project: Project, relation: dict[str, Any], document_id: str):
         if document_id not in relation["documents"]:
-            relation["documents"].append(document_id)
+            if relation["documents"] or store.projects_linked_to_copy(document_id):
+                raise HTTPException(409, "已有其他关联，请先在标题栏切换关联，再确认采用")
+            relation["documents"] = [document_id]
         project._pending_studio_settings = {copy_library.LINKS: relation}
 
     @router.post("/api/projects/{pid}/copy-library/send")
@@ -354,20 +389,54 @@ def create_copy_library_router(d: SimpleNamespace) -> APIRouter:
         cost_refs = model_costs.clean_refs(intake.get("transcription_cost_attempts"))
         if documents and not new_document:
             active = relation["active"] or {}
-            document_id = active.get("document_id") or documents[-1]
+            requested_doc_id = str(payload.get("document_id") or "").strip()
+            own_primary = f"copy-{pid}"
+            if requested_doc_id in documents:
+                document_id = requested_doc_id
+            elif active.get("document_id") in documents:
+                document_id = active["document_id"]
+            elif own_primary in documents:
+                document_id = own_primary
+            else:
+                document_id = documents[-1]
             associated = d.copy_document_or_404(document_id)
             reference_changed = bool(reference["description"] or reference["tags"]) and (
                 associated.intake_info.get("source_video") != reference
             )
+            proj_orig = project.original_text.strip()
+            doc_orig = associated.original_text.strip()
+            source_added = not doc_orig and bool(proj_orig)
+            source_changed = bool(proj_orig) and bool(doc_orig) and proj_orig != doc_orig
+            replace_source = payload.get("replace_source") is True
+            if source_changed and not replace_source:
+                if reference_changed:
+                    associated.intake_info = {**associated.intake_info, "source_video": reference}
+                    store.save(associated, preserve_conflict=False)
+                return {
+                    "document_id": document_id,
+                    "project": d.project_payload(project),
+                    "source_diff": {
+                        "document_id": document_id,
+                        "document_title": associated.title,
+                        "project_chars": len(proj_orig),
+                        "document_chars": len(doc_orig),
+                        "project_preview": proj_orig[:100],
+                        "document_preview": doc_orig[:100],
+                    },
+                }
             if reference_changed:
                 associated.intake_info = {**associated.intake_info, "source_video": reference}
-            source_added = not associated.original_text.strip() and bool(project.original_text.strip())
-            if source_added:
+            if source_added or (source_changed and replace_source):
                 associated.original_text = project.original_text
                 associated.intake_info = {**associated.intake_info, "transcription_cost_attempts": cost_refs}
-            if reference_changed or source_added:
+                associated.touch()
+            if reference_changed or source_added or (source_changed and replace_source):
                 store.save(associated, preserve_conflict=False)
-            return {"document_id": document_id, "project": d.project_payload(project)}
+            return {
+                "document_id": document_id,
+                "project": d.project_payload(project),
+                "source_replaced": bool(source_changed and replace_source),
+            }
         snapshot = [pid, project.original_text, project.working_text]
         suffix = digest(snapshot)[:32] if new_document else pid
         document_id = "copy-" + suffix
@@ -395,8 +464,9 @@ def create_copy_library_router(d: SimpleNamespace) -> APIRouter:
                     key: value for key, value in checked.items() if key not in {"stale", "evidence_url"}
                 }
             store.save(document, preserve_conflict=False)
-        _set_copy_relation(project, relation, document_id)
-        store.save(project, preserve_conflict=False)
+        if not (new_document and documents):
+            _set_copy_relation(project, relation, document_id)
+            store.save(project, preserve_conflict=False)
         return {"document_id": document_id, "project": d.project_payload(project)}
 
     @router.post("/api/projects/{pid}/copy-library/link")
@@ -409,6 +479,23 @@ def create_copy_library_router(d: SimpleNamespace) -> APIRouter:
             _set_copy_relation(project, relation, document.id)
             store.save(project, preserve_conflict=False)
         return {"project": d.project_payload(project), "relation": relation}
+
+    @router.delete("/api/projects/{pid}/copy-library/link/{document_id}")
+    def api_unlink_copy_document(pid: str, document_id: str):
+        d.production_project_or_404(pid)
+        key = f"{copy_library.LINKS}:{pid}"
+        with store.connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            relation = copy_library.linked_state(store.read_settings(key, connection=connection).get(key))
+            relation["documents"] = [doc for doc in relation["documents"] if doc != document_id]
+            if (relation.get("active") or {}).get("document_id") == document_id:
+                relation["active"] = None
+            store.write_settings({key: relation}, connection=connection)
+        return {
+            "ok": True,
+            "relation": relation,
+            "projects": store.projects_linked_to_copy(document_id),
+        }
 
     @router.post("/api/projects/{pid}/copy-library/adopt")
     def api_adopt_copy_version(pid: str, payload: dict[str, Any] = Body(...)):
@@ -456,14 +543,14 @@ def create_copy_library_router(d: SimpleNamespace) -> APIRouter:
                 else None
             )
             project.pronunciation_map = extract_pronunciation_map(voice_notes, working, merged_pmap)
-            synced_voice = str(
-                payload.get("voice_script")
-                or ((persisted_report.get("draft") or {}).get("voice_script") if isinstance(persisted_report, dict) else "")
-                or getattr(document, "voice_script", "")
-                or ""
-            ).strip()
-            if synced_voice:
-                project.voice_script = synced_voice
+            report_draft = (persisted_report.get("draft") or {}) if isinstance(persisted_report, dict) else {}
+            report_voice = str(report_draft.get("voice_script") or "").strip()
+            report_voice_hash = str(report_draft.get("voice_script_source_hash") or "").strip()
+            if report_voice_hash and report_voice_hash != digest(working):
+                report_voice = ""
+            doc_voice = str(getattr(document, "voice_script", "") or "").strip() if document.working_text == working else ""
+            synced_voice = str(payload.get("voice_script") or report_voice or doc_voice or "").strip()
+            project.voice_script = synced_voice
             project._pending_studio_settings["studio_copy_review"] = {}
             project.rewrite_report = {"mode": "book_recreation" if revision["natural"] else "copy_library",
                                       "document_id": document.id, "version_id": revision["id"]}
@@ -486,9 +573,9 @@ def create_copy_library_router(d: SimpleNamespace) -> APIRouter:
                 store, project, cm, cs, visual_prompt=vp,
             )
         evidence = revision["wenpp"]
-        if revision.get("video_description") and not project.video_description.strip():
-            project.video_description = revision["video_description"]
-        if revision.get("video_tags") and not project.video_tags:
+        if revision.get("video_description"):
+            project.video_description = str(revision["video_description"]).strip()
+        if revision.get("video_tags"):
             project.video_tags = normalize_video_tags(revision["video_tags"])
         book_name = str(revision.get("book_name") or "").strip()
         book_author = str(revision.get("book_author") or "").strip()
@@ -544,6 +631,8 @@ def create_copy_library_router(d: SimpleNamespace) -> APIRouter:
             wt = str(payload.get("working_text") or document.working_text or document.original_text or "").strip()
             if not wt:
                 raise HTTPException(status_code=400, detail="当前没有可同步的字幕正文")
+            if wt != project.working_text and "voice_script" not in fields:
+                project.voice_script = ""
             project.working_text = wt
             synced.append("working_text")
 

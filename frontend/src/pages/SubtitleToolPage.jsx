@@ -27,11 +27,13 @@ import {
 import { CopyButton, SegGroup, copyWorkbenchText } from '../components/UiKit';
 import { TaskProgressCard, taskButtonText, uploadTaskProgress } from '../components/TaskProgress';
 import { isActiveTaskStatus } from '../taskStatus';
+import { buildAsrSelectOptions, parseAsrSelection, resolveEffectiveAsr } from '../asrModels';
 
 const WHISPER_STEPS = ['上传音频', '提取音轨', 'Whisper识别', '断句规则', '文本校准'];
 
 export default function SubtitleToolPage({
   activeProject,
+  settings,
   llmModels = [],
   onMatchProject,
   onCreateProjectFromSubtitles,
@@ -55,6 +57,9 @@ export default function SubtitleToolPage({
   // Calibration
   const [calibrateMode, setCalibrateMode] = useState('local'); // none | local | llm
   const [selectedLlm, setSelectedLlm] = useState('');
+  const [asrChoice, setAsrChoice] = useState('');
+  const asrOptions = useMemo(() => buildAsrSelectOptions(settings, { mode: 'local_subtitle' }), [settings]);
+  const effectiveAsr = useMemo(() => resolveEffectiveAsr(settings, asrChoice, { mode: 'local_subtitle' }), [settings, asrChoice]);
 
   // Task progress
   const [taskState, setTaskState] = useState(null);
@@ -132,6 +137,11 @@ export default function SubtitleToolPage({
     try {
       const form = new FormData();
       form.append('file', file);
+      if (asrChoice) {
+        const parsed = parseAsrSelection(asrChoice);
+        if (parsed.asr_engine) form.append('asr_engine', parsed.asr_engine);
+        if (parsed.asr_model) form.append('model', parsed.asr_model);
+      }
       form.append('language', language);
       form.append('max_chars', String(maxCharsPerLine));
       form.append('remove_punctuation', String(removePunctuation));
@@ -276,15 +286,17 @@ export default function SubtitleToolPage({
       <div className="wb-card p-5 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
-            <h1 className="text-lg font-bold text-slate-800">音频转字幕（本地 Docker faster-whisper large-v3）</h1>
+            <h1 className="text-lg font-bold text-slate-800">音频转字幕</h1>
             <p className="text-xs text-slate-500">
-              支持 MP3 / WAV / M4A / MP4，本地高精度识别并支持规则断句与 AI 校准
+              支持 MP3 / WAV / M4A / MP4，可选本地 Whisper 或阿里云百炼语音识别，支持规则断句与 AI 校准
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
-            <button type="button" className="wb-btn-secondary" onClick={checkWhisper} disabled={checkingWhisper}>
-              {checkingWhisper ? '正在检测服务' : '检测本地识别服务'}
-            </button>
+            {effectiveAsr.engine === 'local_whisper' ? (
+              <button type="button" className="wb-btn-secondary" onClick={checkWhisper} disabled={checkingWhisper}>
+                {checkingWhisper ? '正在检测服务' : '检测本地识别服务'}
+              </button>
+            ) : null}
             <input
               ref={fileRef}
               type="file"
@@ -324,7 +336,27 @@ export default function SubtitleToolPage({
         {/* Rules & Calibration Settings */}
         <div className="grid grid-cols-1 gap-4 rounded-xl border border-[#E5E9F2] bg-[#F8FAFC] p-4 lg:grid-cols-12">
           <div className="space-y-3 lg:col-span-6">
-            <div className="text-xs font-bold text-slate-700">断句与格式规则</div>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="text-xs font-bold text-slate-700">语音识别与断句规则</div>
+              <label className="flex items-center gap-1.5 text-xs text-slate-600">
+                <span className="font-semibold">识别模型</span>
+                <select
+                  aria-label="音频转字幕识别模型"
+                  value={asrChoice}
+                  onChange={(e) => setAsrChoice(e.target.value)}
+                  className="wb-select max-w-xs py-1 text-xs"
+                >
+                  <option value="">{asrOptions.defaultLabel}</option>
+                  {asrOptions.groups.map((grp) => (
+                    <optgroup key={grp.group} label={grp.group}>
+                      {grp.options.map((opt) => (
+                        <option key={opt.value} value={opt.value}>{opt.label}</option>
+                      ))}
+                    </optgroup>
+                  ))}
+                </select>
+              </label>
+            </div>
             <div className="flex flex-wrap items-center gap-4 text-xs">
               <label className="flex items-center gap-1.5 text-slate-600">
                 <span>单行最大字数</span>

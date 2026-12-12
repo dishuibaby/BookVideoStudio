@@ -30,7 +30,8 @@ import {
 } from 'lucide-react';
 import { api, downloadTextFile, mediaUrl } from '../api';
 import { modelsWithCapability, providerModelOptions } from '../providerModels';
-import ModelCostSettings from '../components/ModelCostSettings';
+import { bailianCatalog } from '../asrModels';
+import { COST_KINDS, COST_UNITS } from '../components/ModelCostSettings';
 import { jianyingOptions } from '../jianyingOptions';
 import { SegGroup } from '../components/UiKit';
 import coverPresets from '../../../assets/cover-presets.json';
@@ -423,6 +424,11 @@ function CoverStylePools({ settings, onSaved, notify }) {
   const [pools, setPools] = useState(settings?.cover_style_pools || {});
   const [track, setTrack] = useState('');
   const [saving, setSaving] = useState(false);
+  const [modelCosts, setModelCosts] = useState({ usd_to_cny: '6.7', prices: [] });
+  const [usdToCny, setUsdToCny] = useState('6.7');
+  const [doubaoAsrPrice, setDoubaoAsrPrice] = useState({ currency: 'CNY', price: '' });
+  const [providerPrices, setProviderPrices] = useState({});
+  const [savingCosts, setSavingCosts] = useState(false);
   const current = (track ? pools.tracks?.[track] : pools.default) || {};
   const titles = settings?.cover_title_styles || [];
   const visuals = settings?.cover_styles || [];
@@ -525,6 +531,11 @@ export default function SettingsPage({
   const [importingStyles, setImportingStyles] = useState(false);
   const styleDetailsRef = useRef(null);
   const [saving, setSaving] = useState(false);
+  const [modelCosts, setModelCosts] = useState({ usd_to_cny: '6.7', prices: [] });
+  const [usdToCny, setUsdToCny] = useState('6.7');
+  const [doubaoAsrPrice, setDoubaoAsrPrice] = useState({ currency: 'CNY', price: '' });
+  const [providerPrices, setProviderPrices] = useState({});
+  const [savingCosts, setSavingCosts] = useState(false);
 
   // Tab 1: Active model settings
   const [modelForm, setModelForm] = useState({
@@ -537,6 +548,7 @@ export default function SettingsPage({
     storyboard_min_shots: '',
     storyboard_max_shots: '',
     default_asr_engine: 'local_whisper',
+    bailian_asr_model: 'qwen-audio-3.1-asr-flash',
     whisper_model: '',
     whisper_url: '',
     whisper_transcription_path: '/v1/audio/transcriptions',
@@ -609,6 +621,9 @@ export default function SettingsPage({
     henghengmao_base_url: '',
     doubao_asr_token: '',
     doubao_asr_resource_id: '',
+    bailian_asr_api_key: '',
+    bailian_asr_base_url: 'https://dashscope.aliyuncs.com/api/v1',
+    bailian_asr_model: 'qwen-audio-3.1-asr-flash',
   });
 
   useEffect(() => {
@@ -624,6 +639,7 @@ export default function SettingsPage({
         storyboard_min_shots: settings.storyboard_min_shots ?? '',
         storyboard_max_shots: settings.storyboard_max_shots ?? '',
         default_asr_engine: settings.default_asr_engine || 'local_whisper',
+        bailian_asr_model: settings.bailian_asr_model || intake.bailian_model || 'qwen-audio-3.1-asr-flash',
         whisper_model: settings.whisper_model || '',
         whisper_url: settings.whisper_url || 'http://127.0.0.1:8000',
         whisper_transcription_path: settings.whisper_transcription_path || '/v1/audio/transcriptions',
@@ -644,6 +660,9 @@ export default function SettingsPage({
         henghengmao_base_url: settings.henghengmao_base_url || intake.hhm_endpoint || '',
         doubao_asr_token: '',
         doubao_asr_resource_id: settings.doubao_asr_resource_id || intake.doubao_resource || '',
+        bailian_asr_api_key: '',
+        bailian_asr_base_url: settings.bailian_asr_base_url || intake.bailian_base_url || 'https://dashscope.aliyuncs.com/api/v1',
+        bailian_asr_model: settings.bailian_asr_model || intake.bailian_model || 'qwen-audio-3.1-asr-flash',
       });
       if (Array.isArray(settings.jianying_presets)) {
         setJyPresets(settings.jianying_presets);
@@ -662,12 +681,60 @@ export default function SettingsPage({
     }
   }, [settings]);
 
+  const inferDefaultCostKind = (provider, modelName) => {
+    const caps = provider?.model_capabilities?.[modelName] ?? provider?.declared_models?.[modelName] ?? [];
+    if (caps.includes('image') && !caps.includes('llm')) return 'image';
+    if (caps.includes('tts') && !caps.includes('llm')) return 'tts';
+    if (caps.includes('asr') && !caps.includes('llm')) return 'asr';
+    return 'llm';
+  };
+
+  const buildProviderPrices = (provider, allPrices) => {
+    if (!provider?.id) return {};
+    const map = {};
+    for (const row of allPrices || []) {
+      if (row.provider !== provider.id) continue;
+      map[row.model] = {
+        kind: row.kind || 'llm',
+        unit: row.unit || COST_UNITS[row.kind || 'llm'][0][0],
+        currency: row.currency || 'CNY',
+        input: row.input ?? '',
+        output: row.output ?? '',
+        price: row.price ?? '',
+      };
+    }
+    return map;
+  };
+
+  useEffect(() => {
+    const controller = new AbortController();
+    api.get('/api/settings/model-costs', { signal: controller.signal })
+      .then((res) => {
+        if (controller.signal.aborted) return;
+        const nextCosts = { usd_to_cny: res?.usd_to_cny || '6.7', prices: Array.isArray(res?.prices) ? res.prices : [] };
+        setModelCosts(nextCosts);
+        setUsdToCny(nextCosts.usd_to_cny);
+        const doubaoId = settings?.doubao_asr_resource_id;
+        const doubaoRow = doubaoId
+          ? nextCosts.prices.find((row) => row.provider === 'doubao-asr' && row.model === doubaoId && row.kind === 'asr')
+          : null;
+        setDoubaoAsrPrice({ currency: doubaoRow?.currency || 'CNY', price: doubaoRow?.price ?? '' });
+      })
+      .catch(() => {});
+    return () => controller.abort();
+  }, [settings?.doubao_asr_resource_id]);
+
   // Auto-select first provider when entering providers tab if none selected
   useEffect(() => {
     if (tab === 'providers' && !editingProvider && providers.length > 0) {
       setEditingProvider({ ...providers[0], api_key: '' });
     }
   }, [tab, editingProvider, providers]);
+
+  useEffect(() => {
+    if (!editingProvider?.id) return;
+    setProviderPrices(buildProviderPrices(editingProvider, modelCosts.prices));
+  }, [editingProvider?.id, modelCosts]);
 
   const providersByKind = (kind) => providers.filter((provider) => modelsWithCapability(provider, kind).length);
 
@@ -764,9 +831,99 @@ export default function SettingsPage({
   // Provider actions
   const selectProviderForEdit = (p) => {
     setEditingProvider({ ...p, api_key: '' });
+    setProviderPrices(buildProviderPrices(p, modelCosts.prices));
     setModelSearch('');
     setOnlyEnabledModels(false);
     setManualModel('');
+  };
+
+  const getModelPriceDraft = (modelName) => {
+    if (providerPrices[modelName]) return providerPrices[modelName];
+    const kind = inferDefaultCostKind(editingProvider, modelName);
+    return { kind, unit: COST_UNITS[kind][0][0], currency: 'CNY', input: '', output: '', price: '' };
+  };
+
+  const patchModelPrice = (modelName, change) => {
+    setProviderPrices((prev) => {
+      const current = prev[modelName] || getModelPriceDraft(modelName);
+      const next = { ...current, ...change };
+      if (change.kind && change.kind !== current.kind) {
+        next.unit = COST_UNITS[change.kind][0][0];
+      }
+      return { ...prev, [modelName]: next };
+    });
+  };
+
+  const buildMergedCostPayload = (providerId, enabledModels = []) => {
+    const doubaoId = settings?.doubao_asr_resource_id;
+    const basePrices = (modelCosts.prices || []).filter((row) => (
+      (!providerId || row.provider !== providerId)
+      && (!doubaoId || !(row.provider === 'doubao-asr' && row.model === doubaoId && row.kind === 'asr'))
+    ));
+    const nextPrices = [...basePrices];
+    if (doubaoId && String(doubaoAsrPrice.price ?? '').trim() !== '') {
+      nextPrices.push({
+        provider: 'doubao-asr',
+        model: doubaoId,
+        kind: 'asr',
+        unit: 'minute',
+        currency: doubaoAsrPrice.currency || 'CNY',
+        price: String(doubaoAsrPrice.price).trim(),
+      });
+    }
+    if (providerId) {
+      for (const modelName of Array.from(new Set(enabledModels || []))) {
+        const row = providerPrices[modelName];
+        if (!row) continue;
+        if (row.kind === 'llm') {
+          const inp = String(row.input ?? '').trim();
+          const out = String(row.output ?? '').trim();
+          if (!inp && !out) continue;
+          if (!inp || !out) {
+            throw new Error(`请同时填写「${modelName}」的输入和输出单价（免费请填 0）`);
+          }
+          nextPrices.push({
+            provider: providerId,
+            model: modelName,
+            kind: 'llm',
+            unit: row.unit || 'million_tokens',
+            currency: row.currency || 'CNY',
+            input: inp,
+            output: out,
+          });
+        } else {
+          const val = String(row.price ?? '').trim();
+          if (!val) continue;
+          nextPrices.push({
+            provider: providerId,
+            model: modelName,
+            kind: row.kind,
+            unit: row.unit || COST_UNITS[row.kind][0][0],
+            currency: row.currency || 'CNY',
+            price: val,
+          });
+        }
+      }
+    }
+    return { usd_to_cny: String(usdToCny || '').trim(), prices: nextPrices };
+  };
+
+  const handleSaveGlobalCosts = async () => {
+    setSavingCosts(true);
+    try {
+      const payload = buildMergedCostPayload(
+        editingProvider?.id || '',
+        editingProvider?.enabled_models || [],
+      );
+      const savedCosts = await api.put('/api/settings/model-costs', payload);
+      setModelCosts(savedCosts);
+      setUsdToCny(savedCosts.usd_to_cny);
+      notify?.('汇率与公共单价已保存', 'success');
+    } catch (err) {
+      notify?.(err.message || '保存汇率与单价失败', 'error');
+    } finally {
+      setSavingCosts(false);
+    }
   };
 
   const handleFetchProviderModels = async () => {
@@ -821,17 +978,31 @@ export default function SettingsPage({
       notify?.('请填写供应商名称和接口地址', 'error');
       return;
     }
+    try {
+      buildMergedCostPayload(editingProvider.id || '__new__', editingProvider.enabled_models || []);
+    } catch (err) {
+      notify?.(err.message || '模型单价格式有误', 'error');
+      return;
+    }
     setSaving(true);
     try {
       const res = editingProvider.id
         ? await api.put(`/api/providers/${editingProvider.id}`, editingProvider)
         : await api.post('/api/providers', editingProvider);
       const saved = res?.profile || res;
+      const targetId = saved?.id || editingProvider.id || '';
+      const targetModels = saved?.enabled_models || editingProvider.enabled_models || [];
+      if (targetId) {
+        const costPayload = buildMergedCostPayload(targetId, targetModels);
+        const savedCosts = await api.put('/api/settings/model-costs', costPayload);
+        setModelCosts(savedCosts);
+        setUsdToCny(savedCosts.usd_to_cny);
+      }
       await onReloadAll?.();
       if (saved && saved.id) {
         setEditingProvider({ ...saved, api_key: '' });
       }
-      notify?.('供应商已保存，当前页面已更新为最新配置', 'success');
+      notify?.('供应商与模型单价已保存', 'success');
     } catch (err) {
       notify?.(err.message || '保存供应商失败', 'error');
     } finally {
@@ -1042,8 +1213,6 @@ export default function SettingsPage({
             </div>
           </div>
 
-          <ModelCostSettings providers={providers} doubaoResource={settings?.doubao_asr_resource_id} notify={notify} />
-
           {/* Group 1: 图书二创与文案模型 */}
           <div className="space-y-2">
             <div className="text-xs font-bold text-slate-700">一、图书二创与文案模型</div>
@@ -1070,7 +1239,27 @@ export default function SettingsPage({
                 <select value={modelForm.default_asr_engine} className="wb-select w-full text-xs"
                   onChange={(e) => setModelForm((p) => ({ ...p, default_asr_engine: e.target.value }))}>
                   <option value="local_whisper">本地 / 自建 Whisper</option>
+                  <option value="bailian">阿里云百炼语音识别</option>
                   <option value="doubao">豆包云端语音识别</option>
+                </select>
+              </label>
+              <label className="space-y-1 text-xs font-medium text-slate-700">
+                <span className="inline-flex items-center gap-1.5">
+                  <span>百炼默认语音识别模型</span>
+                  {settings?.intake_config?.has_bailian_key ? (
+                    <span className="rounded bg-emerald-50 px-1.5 py-0.2 text-[10px] font-semibold text-emerald-700">已填Key</span>
+                  ) : (
+                    <span className="rounded bg-amber-50 px-1.5 py-0.2 text-[10px] font-semibold text-amber-700">未填Key</span>
+                  )}
+                </span>
+                <select value={modelForm.bailian_asr_model} className="wb-select w-full text-xs"
+                  onChange={(e) => setModelForm((p) => ({ ...p, bailian_asr_model: e.target.value }))}>
+                  {modelForm.bailian_asr_model && !bailianCatalog(settings).some((item) => item.value === modelForm.bailian_asr_model) && (
+                    <option value={modelForm.bailian_asr_model}>{modelForm.bailian_asr_model}（自定义）</option>
+                  )}
+                  {bailianCatalog(settings).map((item) => (
+                    <option key={item.value} value={item.value}>{item.label}</option>
+                  ))}
                 </select>
               </label>
               <label className="space-y-1 text-xs font-medium text-slate-700">
@@ -1087,7 +1276,7 @@ export default function SettingsPage({
             </div>
             <WhisperConnection form={modelForm} setForm={setModelForm} presets={settings?.whisper_models || []} />
             <button type="button" className="text-xs font-medium text-indigo-700 hover:underline" onClick={() => setTab('paths')}>
-              配置哼哼猫和豆包接口
+              配置哼哼猫、豆包与阿里云百炼密钥
             </button>
             <div className="grid gap-2 sm:grid-cols-2">
               {renderModelCard(calibrationRow, '跟随通用设置')}
@@ -1196,7 +1385,58 @@ export default function SettingsPage({
 
       {/* TAB 2: 供应商设置 */}
       {tab === 'providers' ? (
-        <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
+        <div className="space-y-4">
+          <div className="wb-card flex flex-wrap items-center justify-between gap-3 px-4 py-3">
+            <div className="flex flex-wrap items-center gap-3 text-xs">
+              <label className="inline-flex items-center gap-1.5 font-semibold text-slate-700">
+                <span>1 美元兑换人民币</span>
+                <input
+                  type="text"
+                  inputMode="decimal"
+                  aria-label="美元兑人民币汇率"
+                  value={usdToCny}
+                  onChange={(e) => setUsdToCny(e.target.value)}
+                  className="wb-input w-20 py-1 px-2 text-center text-xs"
+                />
+              </label>
+              {settings?.doubao_asr_resource_id ? (
+                <div className="inline-flex items-center gap-1.5 border-l border-slate-200 pl-3 font-medium text-slate-700">
+                  <span>豆包转写 ({settings.doubao_asr_resource_id})</span>
+                  <select
+                    aria-label="豆包转写币种"
+                    value={doubaoAsrPrice.currency}
+                    onChange={(e) => setDoubaoAsrPrice((p) => ({ ...p, currency: e.target.value }))}
+                    className="wb-input w-14 py-1 px-1.5 text-xs"
+                  >
+                    <option value="CNY">¥</option>
+                    <option value="USD">$</option>
+                  </select>
+                  <input
+                    type="text"
+                    inputMode="decimal"
+                    placeholder="单价"
+                    aria-label="豆包转写每分钟单价"
+                    value={doubaoAsrPrice.price}
+                    onChange={(e) => setDoubaoAsrPrice((p) => ({ ...p, price: e.target.value }))}
+                    className="wb-input w-20 py-1 px-2 text-xs"
+                  />
+                  <span className="text-slate-500">/分钟</span>
+                </div>
+              ) : null}
+              <span className="text-[11px] text-slate-500">
+                勾选启用模型后可直接在其右侧填单价（留空暂不计费，填 0 为免费，本地 Whisper 记 ¥0）
+              </span>
+            </div>
+            <button
+              type="button"
+              disabled={savingCosts}
+              onClick={handleSaveGlobalCosts}
+              className="wb-btn-secondary py-1 px-3 text-xs"
+            >
+              {savingCosts ? '保存中…' : '保存汇率'}
+            </button>
+          </div>
+          <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
           {/* Provider list */}
           <div className="wb-card p-4 space-y-3 lg:col-span-5">
             <div className="flex items-center justify-between">
@@ -1459,7 +1699,7 @@ export default function SettingsPage({
                     </button>
                   </div>
 
-                  <div className="max-h-56 overflow-y-auto grid grid-cols-1 gap-1.5 sm:grid-cols-2">
+                  <div className="max-h-72 overflow-y-auto grid grid-cols-1 gap-1.5 sm:grid-cols-2">
                     {!filteredModels.length ? (
                       <div className="col-span-full rounded-lg border border-dashed border-slate-200 bg-white py-5 text-center text-xs text-slate-400">
                         {allModels.length
@@ -1469,26 +1709,108 @@ export default function SettingsPage({
                     ) : (
                       filteredModels.map((m) => {
                         const checked = (editingProvider.enabled_models || []).includes(m);
-                        return (
-                          <button
-                            key={m}
-                            type="button"
-                            onClick={() => toggleEnabledModel(m)}
-                            className={`flex items-center gap-2 rounded-lg border px-2.5 py-1.5 text-left text-xs transition ${
-                              checked
-                                ? 'bg-[#EEF2FF] border-[#6366F1] text-[#4338CA] font-semibold'
-                                : 'bg-white border-[#DCE2EE] text-slate-600 hover:bg-slate-50'
-                            }`}
-                          >
-                            <span
-                              className={`flex h-4 w-4 shrink-0 items-center justify-center rounded border ${
-                                checked ? 'border-[#6366F1] bg-[#6366F1] text-white' : 'border-slate-300 bg-white'
-                              }`}
+                        if (!checked) {
+                          return (
+                            <button
+                              key={m}
+                              type="button"
+                              onClick={() => toggleEnabledModel(m)}
+                              className="flex items-center gap-2 rounded-lg border border-[#DCE2EE] bg-white px-2.5 py-1.5 text-left text-xs text-slate-600 transition hover:bg-slate-50"
                             >
-                              {checked ? <Check className="h-3 w-3" /> : null}
-                            </span>
-                            <span className="truncate font-mono" title={m}>{m}</span>
-                          </button>
+                              <span className="flex h-4 w-4 shrink-0 items-center justify-center rounded border border-slate-300 bg-white" />
+                              <span className="truncate font-mono" title={m}>{m}</span>
+                            </button>
+                          );
+                        }
+                        const draft = getModelPriceDraft(m);
+                        return (
+                          <div
+                            key={m}
+                            className="sm:col-span-2 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[#6366F1] bg-[#EEF2FF]/75 px-2.5 py-2 text-xs"
+                          >
+                            <button
+                              type="button"
+                              onClick={() => toggleEnabledModel(m)}
+                              className="flex min-w-0 items-center gap-2 text-left font-semibold text-[#4338CA]"
+                            >
+                              <span className="flex h-4 w-4 shrink-0 items-center justify-center rounded border border-[#6366F1] bg-[#6366F1] text-white">
+                                <Check className="h-3 w-3" />
+                              </span>
+                              <span className="truncate font-mono" title={m}>{m}</span>
+                            </button>
+                            <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-slate-700">
+                              <select
+                                aria-label={`${m} 计费类型`}
+                                value={draft.kind}
+                                onChange={(e) => patchModelPrice(m, { kind: e.target.value })}
+                                className="wb-input w-20 bg-white py-0.5 px-1.5 text-[11px]"
+                              >
+                                {Object.entries(COST_KINDS).map(([k, label]) => (
+                                  <option key={k} value={k}>{label}</option>
+                                ))}
+                              </select>
+                              <select
+                                aria-label={`${m} 币种`}
+                                value={draft.currency}
+                                onChange={(e) => patchModelPrice(m, { currency: e.target.value })}
+                                className="wb-input w-12 bg-white py-0.5 px-1 text-[11px]"
+                              >
+                                <option value="CNY">¥</option>
+                                <option value="USD">$</option>
+                              </select>
+                              {draft.kind === 'tts' ? (
+                                <select
+                                  aria-label={`${m} 计费单位`}
+                                  value={draft.unit}
+                                  onChange={(e) => patchModelPrice(m, { unit: e.target.value })}
+                                  className="wb-input w-20 bg-white py-0.5 px-1 text-[11px]"
+                                >
+                                  {COST_UNITS.tts.map(([u, label]) => (
+                                    <option key={u} value={u}>{label}</option>
+                                  ))}
+                                </select>
+                              ) : null}
+                              {draft.kind === 'llm' ? (
+                                <>
+                                  <input
+                                    type="text"
+                                    inputMode="decimal"
+                                    placeholder="输入"
+                                    aria-label={`${m} 输入单价`}
+                                    value={draft.input ?? ''}
+                                    onChange={(e) => patchModelPrice(m, { input: e.target.value })}
+                                    className="wb-input w-16 bg-white py-0.5 px-1.5 text-xs"
+                                  />
+                                  <span className="text-slate-400">/</span>
+                                  <input
+                                    type="text"
+                                    inputMode="decimal"
+                                    placeholder="输出"
+                                    aria-label={`${m} 输出单价`}
+                                    value={draft.output ?? ''}
+                                    onChange={(e) => patchModelPrice(m, { output: e.target.value })}
+                                    className="wb-input w-16 bg-white py-0.5 px-1.5 text-xs"
+                                  />
+                                  <span className="text-slate-500">/百万Token</span>
+                                </>
+                              ) : (
+                                <>
+                                  <input
+                                    type="text"
+                                    inputMode="decimal"
+                                    placeholder="单价"
+                                    aria-label={`${m} 单价`}
+                                    value={draft.price ?? ''}
+                                    onChange={(e) => patchModelPrice(m, { price: e.target.value })}
+                                    className="wb-input w-16 bg-white py-0.5 px-1.5 text-xs"
+                                  />
+                                  {draft.kind !== 'tts' ? (
+                                    <span className="text-slate-500">{draft.kind === 'image' ? '/张' : '/分钟'}</span>
+                                  ) : null}
+                                </>
+                              )}
+                            </div>
+                          </div>
                         );
                       })
                     )}
@@ -1569,6 +1891,7 @@ export default function SettingsPage({
               </div>
               );
             })()}
+          </div>
           </div>
         </div>
       ) : null}
@@ -2261,6 +2584,66 @@ export default function SettingsPage({
                   placeholder="volc.seedasr.auc"
                   className="wb-input font-mono text-xs"
                 />
+              </div>
+            </div>
+          </div>
+
+          <div className="border-t border-[#E5E9F2] pt-4">
+            <div className="mb-3 flex flex-wrap items-center gap-2">
+              <span className="text-sm font-bold text-slate-800">阿里云百炼语音识别（非实时 ASR）</span>
+              {settings?.intake_config?.has_bailian_key ? (
+                <span className="inline-flex items-center gap-1 rounded-full border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-[11px] font-semibold text-emerald-700">
+                  <CheckCircle2 className="h-3 w-3" />
+                  已配置 Key
+                </span>
+              ) : (
+                <span className="inline-flex items-center gap-1 rounded-full border border-amber-200 bg-amber-50 px-2 py-0.5 text-[11px] font-semibold text-amber-700">
+                  <AlertCircle className="h-3 w-3" />
+                  未配置 Key
+                </span>
+              )}
+              <span className="text-[11px] text-slate-500">支持同步（5分钟内自动切片）与 Filetrans 异步长音频</span>
+            </div>
+            <div className="grid grid-cols-1 gap-4 md:grid-cols-3">
+              <div>
+                <label className="mb-1 block text-xs font-semibold text-slate-600">阿里云百炼 API Key</label>
+                <input
+                  type="password"
+                  value={pathForm.bailian_asr_api_key}
+                  onChange={(e) => setPathForm((p) => ({ ...p, bailian_asr_api_key: e.target.value }))}
+                  placeholder={
+                    settings?.intake_config?.has_bailian_key
+                      ? '✓ 已保存百炼 Key（留空保持不变，输入则覆盖）'
+                      : '请输入阿里云百炼 API Key（sk-...）'
+                  }
+                  className="wb-input font-mono text-xs"
+                />
+              </div>
+              <div>
+                <label className="mb-1 block text-xs font-semibold text-slate-600">接口地址（Base URL）</label>
+                <input
+                  type="text"
+                  value={pathForm.bailian_asr_base_url}
+                  onChange={(e) => setPathForm((p) => ({ ...p, bailian_asr_base_url: e.target.value }))}
+                  placeholder="https://dashscope.aliyuncs.com/api/v1"
+                  className="wb-input font-mono text-xs"
+                />
+              </div>
+              <div>
+                <label className="mb-1 block text-xs font-semibold text-slate-600">默认识别模型</label>
+                <input
+                  type="text"
+                  list="bailian-asr-model-presets"
+                  value={pathForm.bailian_asr_model}
+                  onChange={(e) => setPathForm((p) => ({ ...p, bailian_asr_model: e.target.value }))}
+                  placeholder="qwen-audio-3.1-asr-flash"
+                  className="wb-input font-mono text-xs"
+                />
+                <datalist id="bailian-asr-model-presets">
+                  {bailianCatalog(settings).map((item) => (
+                    <option key={item.value} value={item.value}>{item.label}</option>
+                  ))}
+                </datalist>
               </div>
             </div>
           </div>

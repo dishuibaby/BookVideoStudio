@@ -22,14 +22,14 @@ DEFAULT_COMMENT_TEMPLATES = [
     {"id": "cart_6", "category": "attached_cart", "name": "置顶指路 · 看版式与试读图", "content": "想先看看版式的朋友，可以点开《{book_name}》的商品详情，里面有实拍内页／试读图。"},
 
     # 2. 作品没挂车，主页有可见橱窗 (7-14)
-    {"id": "showcase_1", "category": "showcase_no_cart", "name": "橱窗三步走 · 头像进橱窗", "content": "有朋友问书名，是《{book_name}》。点我的头像，进主页的「商品橱窗」就能看到。"},
-    {"id": "showcase_2", "category": "showcase_no_cart", "name": "橱窗定位 · 认准封面出版社", "content": "视频里的同款是《{book_name}》，在主页橱窗里，认准{publisher}。"},
-    {"id": "showcase_3", "category": "showcase_no_cart", "name": "橱窗直达 · 箭头路径版", "content": "从这条视频点我的头像 → 商品橱窗 → 找《{book_name}》，就是这一版。"},
-    {"id": "showcase_4", "category": "showcase_no_cart", "name": "橱窗置顶 · 放在最前面", "content": "给刚来的朋友留个书名：《{book_name}》。这期讲的同款放在主页橱窗最前面。"},
-    {"id": "showcase_5", "category": "showcase_no_cart", "name": "橱窗防迷路 · 认准作者出版社", "content": "橱窗里书有点多，这条讲的是《{book_name}》，认准{author}／{publisher}就好。"},
-    {"id": "showcase_6", "category": "showcase_no_cart", "name": "橱窗配图 · 对照封面找", "content": "我把封面也放在这条评论里了。到主页橱窗找《{book_name}》，对照封面就容易认。"},
-    {"id": "showcase_7", "category": "showcase_no_cart", "name": "橱窗区分 · 今天这期按完整书名", "content": "今天这条讲的是《{book_name}》，主页橱窗里按完整书名找就行。"},
-    {"id": "showcase_8", "category": "showcase_no_cart", "name": "橱窗核对 · 看清版本规格", "content": "这期用的是《{book_name}》{edition}，点开主页橱窗就可以核对规格。"},
+    {"id": "showcase_1", "category": "showcase_no_cart", "name": "橱窗三步走 · 头像进橱窗", "content": "有朋友问书名，是《{book_name}》。点击我的头像，进入主页【商品橱窗】就能看到。"},
+    {"id": "showcase_2", "category": "showcase_no_cart", "name": "橱窗定位 · 认准封面出版社", "content": "视频里的同款是《{book_name}》，点击我的头像 → 进入主页【商品橱窗】，认准{publisher}版就行。"},
+    {"id": "showcase_3", "category": "showcase_no_cart", "name": "橱窗直达 · 箭头路径版", "content": "从这条视频点击我的头像 → 进入主页 → 点【商品橱窗】→ 找《{book_name}》，就是这一版。"},
+    {"id": "showcase_4", "category": "showcase_no_cart", "name": "橱窗置顶 · 放在最前面", "content": "给刚来的朋友留个指路：《{book_name}》。点击我的头像进入主页【商品橱窗】，这期讲的同款就放在最前面。"},
+    {"id": "showcase_5", "category": "showcase_no_cart", "name": "橱窗防迷路 · 认准作者出版社", "content": "橱窗里书有点多，点击我的头像进入主页【商品橱窗】后，找《{book_name}》，认准{author}／{publisher}就好。"},
+    {"id": "showcase_6", "category": "showcase_no_cart", "name": "橱窗配图 · 对照封面找", "content": "我把封面也放在这条评论里了。点击我的头像进入主页【商品橱窗】找《{book_name}》，对照封面就容易认。"},
+    {"id": "showcase_7", "category": "showcase_no_cart", "name": "橱窗区分 · 今天这期按完整书名", "content": "今天这条讲的是《{book_name}》，点击我的头像进入主页【商品橱窗】，按完整书名找就行。"},
+    {"id": "showcase_8", "category": "showcase_no_cart", "name": "橱窗核对 · 看清版本规格", "content": "这期用的是《{book_name}》{edition}，点击我的头像进入主页【商品橱窗】就可以核对规格。"},
 
     # 3. 补一个具体的推荐理由 (15-22)
     {"id": "reason_1", "category": "recommend_reason", "name": "推荐理由 · 冲着人物看章节", "content": "如果你是冲着{person_name}来的，可以先看《{book_name}》的{chapter}，视频里没展开的细节，那一章讲得更完整。"},
@@ -54,12 +54,12 @@ DEFAULT_COMMENT_TEMPLATES = [
     {"id": "faq_10", "category": "faq_reply", "name": "答：商品已下架", "content": "更新一下，这个版本的商品链接已经下架了。想找同款的话，可以记下《{book_name}》和{publisher}。"},
 
     # 5. 引导看下集、置顶视频或直播 (33-38)
-    {"id": "series_1", "category": "series_live", "name": "导流下集 · 头像进主页看", "content": "下集已经发了，点头像进主页找《{episode_title}》，接着讲后面的转折。"},
-    {"id": "series_2", "category": "series_live", "name": "导流全集 · 主页置顶有书名", "content": "这个故事已经更完。主页置顶是《{episode_title}》，最后一集有完整书名和版本说明。"},
-    {"id": "series_3", "category": "series_live", "name": "导流评测 · 主页置顶翻目录", "content": "想知道《{book_name}》值不值得读的朋友，主页置顶视频里我翻给大家看了目录和几页内文。"},
-    {"id": "series_4", "category": "series_live", "name": "导流上集 · 回看前因后果", "content": "刚来的朋友可以先看主页的《{episode_title}》，{person_name}的来龙去脉都在那条里。"},
-    {"id": "series_5", "category": "series_live", "name": "导流下集 · 认准封面文字", "content": "上集讲起因，下集讲结果。想接着看的话，主页找封面写着「{episode_title}」的那条。"},
-    {"id": "series_6", "category": "series_live", "name": "导流直播 · 预约翻看实物", "content": "接下来的直播会翻《{book_name}》的目录和内页。想先看看实物的朋友，可以从主页预约。"},
+    {"id": "series_1", "category": "series_live", "name": "导流下集 · 下集已更新头像进主页", "content": "下集已更新，点击我的头像进入主页找《{episode_title}》，接着讲后面的转折。"},
+    {"id": "series_2", "category": "series_live", "name": "导流全集 · 下集已更新置顶有书名", "content": "下集已更新！点击我的头像进入主页，置顶视频就是《{episode_title}》，结尾有完整书名和版本说明。"},
+    {"id": "series_3", "category": "series_live", "name": "导流评测 · 主页置顶翻目录", "content": "想知道《{book_name}》值不值得读的朋友，点击我的头像进入主页置顶视频，里面我翻给大家看了目录和几页内文。"},
+    {"id": "series_4", "category": "series_live", "name": "导流上集 · 回看前因后果", "content": "刚来的朋友可以先点击我的头像进入主页看《{episode_title}》，{person_name}的来龙去脉都在那条里。"},
+    {"id": "series_5", "category": "series_live", "name": "导流下集 · 认准封面接着看", "content": "上集讲起因，下集已更新！点击我的头像进入主页，找封面写着「{episode_title}」的那条接着看。"},
+    {"id": "series_6", "category": "series_live", "name": "导流下集 · 顺带引导橱窗", "content": "这集没讲完，下集已更新！点击我的头像进入主页就能接着看；想带回原著《{book_name}》的朋友，主页【商品橱窗】也有。"},
 
     # 6. 置顶评论下的补充回复 (39-40)
     {"id": "followup_1", "category": "pinned_followup", "name": "置顶补充 · 人物与相关章节", "content": "补一句，很多朋友是冲着{person_name}来的。这本《{book_name}》还讲到了更多相关人物和结局，最相关的是{chapter}。"},

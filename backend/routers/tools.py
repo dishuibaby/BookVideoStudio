@@ -107,6 +107,7 @@ def create_tools_router(d: SimpleNamespace) -> APIRouter:
     @router.post("/api/tools/subtitle/transcribe")
     async def api_tools_subtitle_transcribe(
         file: UploadFile = File(...),
+        asr_engine: str = Form(""),
         model: str = Form(""),
         language: str = Form("zh"),
         max_chars: int = Form(9),
@@ -128,6 +129,7 @@ def create_tools_router(d: SimpleNamespace) -> APIRouter:
         eff_ref = (reference_text or ref_text or "").strip()
         return await d.api_whisper_transcribe(
             file=file,
+            asr_engine=asr_engine,
             model=model,
             language=language,
             max_chars=max_chars,

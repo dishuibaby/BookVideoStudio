@@ -63,6 +63,8 @@ from studio_archive import (
     archive_shots,
     ensure_project_archive_directory,
     project_archive_directory,
+    sync_materials_archive_directory,
+    sync_project_archive_directory,
 )
 from studio_storage import absolute_directory, schedule_migration, storage_status
 from studio_queue import FairSlots
@@ -121,6 +123,18 @@ from app.draft_state import draft_content_hash
 from app.dynamics import ANIMATIONS, DEFAULT_ANIMATIONS, KEYFRAME_MOTIONS, normalize_dynamics
 from app.image_prompt_safety import neutralize_for_content_review
 from app import intake as intake_service, model_costs
+from app.bailian_asr import (
+    BAILIAN_ASR_MODELS,
+    BAILIAN_ASR_SECRET_REF,
+    DEFAULT_BAILIAN_ASR_MODEL,
+    DEFAULT_BAILIAN_BASE_URL,
+    bailian_model_meta,
+    get_bailian_asr_config,
+    normalize_bailian_base_url,
+    save_bailian_asr_config,
+    transcribe_bailian_filetrans,
+    transcribe_bailian_local_file,
+)
 from app.intake import (
     video_reference,
     bootstrap_local_intake_keys,
@@ -781,6 +795,7 @@ def _project_payload(p: Project) -> dict[str, Any]:
         }
         for item in long_shot_issues(p.shots, p.speed)
     ]
+    snap["storyboard_stale"] = bool(p.shots and p.storyboard_text_hash and p.storyboard_text_hash != digest(p.working_text))
     snap["stale_materials"] = bridge.stale_materials(p) if not issues else {}
     return snap
 
@@ -1349,6 +1364,7 @@ def api_page_projects(
 
 def _project_list_rows(snapshots, *, include_preflight=True, costs=None):
     rows: list[dict[str, Any]] = []
+    archived = store.archived_project_ids()
     copy_progress = store.copy_store.linked_project_progress([row["id"] for row in snapshots])
     resolved_progress = {}
     for entries in copy_progress.values():
@@ -1416,6 +1432,7 @@ def _project_list_rows(snapshots, *, include_preflight=True, costs=None):
                 "img_done": img_done,
                 "audio_done": audio_done,
                 "cover_thumbnail_url": thumbnail_url,
+                "archived": r["id"] in archived,
                 "book_recreation": copy_progress.get(r["id"], []),
                 "cost": costs.project(r["id"]) if costs else None,
                 "updated": upd_val,
@@ -1541,6 +1558,8 @@ ALLOWED_PROJECT_FIELDS = {
     "storyboard_shot_max_chars",
     "original_text",
     "working_text",
+    "voice_script",
+    "pronunciation_map",
     "shots",
     "dynamics_template",
     "bgm_mode",
@@ -1692,7 +1711,7 @@ def _apply_project_updates(p: Project, payload: dict[str, Any]) -> None:
                 normalized[field] = _positive_int(normalized[field])
             except (TypeError, ValueError, OverflowError) as exc:
                 raise HTTPException(status_code=400, detail=f"{field} 必须为正整数") from exc
-    for field in ("title", "book_name", "book_author", "parent_project_id", "source_url", "original_text", "working_text", "video_description",
+    for field in ("title", "book_name", "book_author", "parent_project_id", "source_url", "original_text", "working_text", "voice_script", "video_description",
                   "image_profile_id", "tts_profile_id", "voice_id", "ratio", "resolution"):
         if field in normalized and not isinstance(normalized[field], str):
             raise HTTPException(status_code=400, detail=f"{field} 必须为文本")
@@ -1732,10 +1751,19 @@ def _apply_project_updates(p: Project, payload: dict[str, Any]) -> None:
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
     had_shots = bool(p.shots)
+    old_working_text = p.working_text
+    old_voice_script = p.voice_script
     if "title" in normalized and normalized["title"] != p.title:
         p.auto_title = False
     if had_shots and not p.storyboard_text_hash and p.working_text != normalized.get("working_text", p.working_text):
         p.storyboard_text_hash = digest(p.working_text)
+    new_working_text = normalized.get("working_text", old_working_text)
+    working_text_changed = new_working_text != old_working_text
+    voice_script_explicitly_changed = (
+        "voice_script" in normalized and normalized["voice_script"] != old_voice_script
+    )
+    if working_text_changed and not voice_script_explicitly_changed:
+        normalized["voice_script"] = ""
     existing_by_id = {str(s.id): s for s in p.shots}
     for key, val in normalized.items():
         if key not in ALLOWED_PROJECT_FIELDS:
@@ -1774,7 +1802,12 @@ def _prepare_project_archive(project, payload):
     value = _archive_root_setting(payload["archive_root"])
     if value != store.setting("studio_archive_root:" + project.id, ""):
         pending = getattr(project, "_pending_studio_settings", {})
-        project._pending_studio_settings = {**pending, "studio_archive_root": value, "studio_archive_path": ""}
+        project._pending_studio_settings = {
+            **pending,
+            "studio_archive_root": value,
+            "studio_archive_path": "",
+            "studio_archive_dir": "",
+        }
 
 
 def _prepare_visual_assets(project, payload):
@@ -1836,9 +1869,12 @@ def _ensure_dated_project_dir(project) -> str:
     if copy_library.is_copy_document(project.id):
         return ""
     existing = str(store.setting(f"studio_archive_dir:{project.id}", "") or "").strip()
+    title = str(getattr(project, "title", "") or "").strip()
+    if not existing and (not title or title in ("未命名项目", "未命名作品")):
+        return ""
     custom_root = str(store.setting(f"studio_archive_root:{project.id}", "") or "").strip()
     root = Path(custom_root) if custom_root else Path(store.setting("archive_root", "") or _default_archive_root())
-    created_dir = ensure_project_archive_directory(
+    created_dir = sync_project_archive_directory(
         root,
         project.title,
         created_at=getattr(project, "created", ""),
@@ -1846,8 +1882,20 @@ def _ensure_dated_project_dir(project) -> str:
         existing_dir=existing,
     )
     resolved = str(created_dir)
+    cur_arch_path = str(store.setting(f"studio_archive_path:{project.id}", "") or "").strip()
     if resolved != existing:
         store.set_setting(f"studio_archive_dir:{project.id}", resolved)
+        if existing and cur_arch_path:
+            try:
+                rel = Path(cur_arch_path).relative_to(Path(existing))
+                cur_arch_path = str(Path(resolved) / rel) if str(rel) != "." else resolved
+                store.set_setting(f"studio_archive_path:{project.id}", cur_arch_path)
+            except ValueError:
+                pass
+    if not custom_root and cur_arch_path:
+        synced_materials_path = sync_materials_archive_directory(project.title, project.id, cur_arch_path)
+        if synced_materials_path != cur_arch_path:
+            store.set_setting(f"studio_archive_path:{project.id}", synced_materials_path)
     return resolved
 
 
@@ -1961,7 +2009,7 @@ ENHANCED_COMMENT_TEMPLATES: list[dict[str, str]] = [
     {
         "id": "guide_book_unified_reply",
         "name": "统一回复同款书推荐（含书名）",
-        "content": "统一回复下：视频同款📖《{book_name}》我放主页橱窗了，内容讲得特别透彻。需要的家人自取",
+        "content": "统一回复下：视频同款📖《{book_name}》放在橱窗里了。点击我的头像 → 进入主页 → 点【商品橱窗】就能看到，需要的家人自取。",
     },
     {
         "id": "guide_book_dash_person",
@@ -1976,12 +2024,19 @@ ENHANCED_COMMENT_TEMPLATES: list[dict[str, str]] = [
     {
         "id": "guide_general_landscape",
         "name": "千山万水历史地理书单（通用·无书名）",
-        "content": "走过千山万水，最终都要回到书卷里。大家常问的那些历史地理经典，我都整理在主页【橱窗】里了。静下心翻一翻，把万里山河与千年风骨带回家慢慢品。[爱心][玫瑰]",
+        "content": "走过千山万水，最终都要回到书卷里。大家常问的那些历史地理经典，我都整理在橱窗里了，点击我的头像进入主页 → 点【商品橱窗】就能看到。[爱心][玫瑰]",
     },
     {
         "id": "guide_general_next_ep",
-        "name": "老友催更置顶引导（通用·无书名）",
-        "content": "感谢老友们的支持。下一集已经更新在置顶视频里❤️❤️。\n更多榜单作品，点一下我的头像进主页就能看到❤️❤️",
+        "category": "series_live",
+        "name": "下集已更新 · 点击头像置顶引导（通用·无书名）",
+        "content": "下集已更新，点击我的头像进入主页，在置顶或最新视频里就能接着看❤️❤️\n更多同系列作品，进主页都能看到。",
+    },
+    {
+        "id": "guide_next_ep_with_book",
+        "category": "series_live",
+        "name": "下集已更新 · 点击头像并引流橱窗（含书名）",
+        "content": "这期没讲完，下集已更新！点击我的头像进入主页就能接着看；想带回原著《{book_name}》的朋友，主页【商品橱窗】也有。",
     },
     {
         "id": "guide_general_human_heart",
@@ -2722,8 +2777,9 @@ async def api_project_intake(pid: str, payload: dict[str, Any] = Body(...)) -> d
         raise HTTPException(status_code=400, detail="请先输入有效的视频分享链接")
     default_asr = str(store.setting("default_asr_engine", "local_whisper") or "local_whisper").strip().lower()
     asr_engine = str(payload.get("asr_engine") or default_asr).strip().lower()
-    if asr_engine not in ("local_whisper", "doubao"):
+    if asr_engine not in ("local_whisper", "doubao", "bailian"):
         asr_engine = "local_whisper"
+    asr_model = str(payload.get("asr_model") or "").strip()
     ai_calibrate = bool(payload.get("ai_calibrate", store.setting("intake_ai_calibrate", asr_engine == "local_whisper")))
     llm_model_spec = str(payload.get("llm_model") or "").strip()
     vision_model = str(payload.get("vision_model", store.setting("intake_vision_model", "")) or "").strip()
@@ -2822,27 +2878,37 @@ async def api_project_intake(pid: str, payload: dict[str, Any] = Body(...)) -> d
                     latest.title = str(info_clean["title"])[:40]
 
             proj = _save_scoped_result(pid, apply_fetch)
+            if proj.title and proj.title not in ("未命名项目", "未命名作品"):
+                _ensure_dated_project_dir(proj)
             allowed_sources.intersection_update({share_url})
             if step_mode == "fetch":
                 update("视频基本信息已抓取" if payload.get("cover_ocr") is False else "视频信息与封面标题抓取完成",
                        stage=4, percent=100)
                 return {"project": _project_payload(proj), "intake_info": info_clean}
 
-        # ── STAGE 2: ASR Transcription (local_whisper or doubao) ──
+        # ── STAGE 2: ASR Transcription (local_whisper, bailian, or doubao) ──
         transcript = str(existing_info.get("pending_transcript") or proj.original_text or "").strip()
         transcript_refs = model_costs.clean_refs(
             existing_info.get("pending_transcription_cost_attempts") if existing_info.get("pending_transcript") else applied_refs
         )
         used_engine = asr_engine
+        used_model = asr_model
         if step_mode in ("all", "asr"):
             transcript_refs = []
             media_url_src = str(info.get("asr_url") or info.get("audio_url") or info.get("video_url") or "").strip()
             if not media_url_src:
                 raise ValueError("尚无已抓取的视频直链，请先点击「仅抓取视频信息」")
-            if asr_engine == "local_whisper":
+            use_local_download = asr_engine == "local_whisper"
+            if asr_engine == "bailian":
+                bailian_cfg = get_bailian_asr_config(store)
+                used_model = asr_model or bailian_cfg["model"]
+                use_local_download = bailian_model_meta(used_model)["mode"] == "sync"
+
+            if use_local_download:
                 media_file = src_dir / "source_media.mp4"
+                engine_label = f"百炼 ({used_model})" if asr_engine == "bailian" else "本地 GPU Whisper"
                 if media_file.is_file() and media_file.stat().st_size > 10_000 and not force_fetch:
-                    update("② 已命中本地缓存音轨，直接进入本地 GPU Whisper 转写…", stage=1, percent=45)
+                    update(f"② 已命中本地缓存音轨，直接进入 {engine_label} 转写…", stage=1, percent=45)
                 else:
                     update("② 正在下载视频音轨到本地缓存…", stage=1, percent=35)
                     dl_headers = dict(info.get("headers") or {})
@@ -2863,20 +2929,49 @@ async def api_project_intake(pid: str, payload: dict[str, Any] = Body(...)) -> d
                                     fh.write(chunk)
                     partial.replace(media_file)
                 token.check()
-                whisper_url, whisper_model = _whisper_configuration()
-                update(f"③ 正在调用本地 GPU Whisper ({whisper_model}) 极速转写…", stage=2, percent=55)
-                asr_res = await _project_local_whisper(
-                    pid + "/intake-asr",
-                    media_file,
-                    base_url=whisper_url,
-                    transcription_path=_whisper_transcription_path(),
-                    model=whisper_model,
-                    language="zh",
-                    token=token,
-                    progress=lambda msg: update(f"③ {msg}", stage=2, percent=70),
-                )
+                if asr_engine == "bailian":
+                    update(f"③ 正在调用百炼语音识别 ({used_model}) 提取文案…", stage=2, percent=55)
+                    asr_res = await _transcribe_local_audio(
+                        pid + "/intake-asr",
+                        media_file,
+                        asr_engine="bailian",
+                        asr_model=used_model,
+                        language="zh",
+                        token=token,
+                        progress=lambda msg: update(f"③ {msg}", stage=2, percent=70),
+                        require_timestamps=False,
+                    )
+                else:
+                    whisper_url, whisper_model = _whisper_configuration(model_override=asr_model)
+                    used_model = whisper_model
+                    update(f"③ 正在调用本地 GPU Whisper ({whisper_model}) 极速转写…", stage=2, percent=55)
+                    asr_res = await _project_local_whisper(
+                        pid + "/intake-asr",
+                        media_file,
+                        base_url=whisper_url,
+                        transcription_path=_whisper_transcription_path(),
+                        model=whisper_model,
+                        language="zh",
+                        token=token,
+                        progress=lambda msg: update(f"③ {msg}", stage=2, percent=70),
+                    )
                 transcript = str(asr_res.get("text") or "").strip()
+            elif asr_engine == "bailian":
+                update(f"② 正在调用阿里云百炼异步转写 ({used_model}) 提取口播文案…", stage=1, percent=45)
+                asr_out = await transcribe_bailian_filetrans(
+                    store,
+                    media_url_src,
+                    token,
+                    lambda msg: update(msg, stage=2, percent=70),
+                    model=used_model,
+                    project_dir=src_dir,
+                    project_id=pid,
+                )
+                transcript = str(asr_out.get("text") or "").strip()
+                if asr_out.get("attempt_id"):
+                    transcript_refs.append(asr_out["attempt_id"])
             else:
+                used_model = get_intake_config(store).get("doubao_resource", "")
                 update("② 正在调用豆包 V3 语音识别提取口播文案…", stage=1, percent=45)
                 asr_out = await transcribe_via_doubao_asr(
                     store,
@@ -2948,6 +3043,8 @@ async def api_project_intake(pid: str, payload: dict[str, Any] = Body(...)) -> d
         info_clean["auto_category_name"] = auto_cat_name
         info_clean["transcript_chars"] = len(transcript)
         info_clean["asr_engine"] = used_engine
+        if used_model:
+            info_clean["asr_model"] = used_model
         info_clean["ai_calibrated"] = calibrated_ok
         if calibrated_ok:
             info_clean["transcript_reference"] = raw_transcript
@@ -2963,6 +3060,8 @@ async def api_project_intake(pid: str, payload: dict[str, Any] = Body(...)) -> d
                 latest_info["pending_transcription_cost_attempts"] = transcript_refs
                 latest_info["transcription_cost_attempts"] = applied_refs
             else:
+                if latest.working_text != transcript:
+                    latest.voice_script = ""
                 latest.original_text = latest.working_text = transcript
                 latest_info.pop("pending_transcript", None)
                 latest_info.pop("pending_transcription_cost_attempts", None)
@@ -2976,7 +3075,7 @@ async def api_project_intake(pid: str, payload: dict[str, Any] = Body(...)) -> d
         update("⑤ 视频解析与口播识别完成", stage=4, percent=100)
         return {"project": _project_payload(proj), "intake_info": proj.intake_info}
 
-    operation = digest([share_url, step_mode, force_fetch, asr_engine, ai_calibrate, llm_model_spec, vision_model,
+    operation = digest([share_url, step_mode, force_fetch, asr_engine, asr_model, ai_calibrate, llm_model_spec, vision_model,
                         payload.get("cover_ocr")])[:24]
     rec = tasks.submit("intake", work, project_id=pid, lane="intake", operation=f"{step_mode}:{operation}",
                        initial_message="等待抓取视频基本信息…" if step_mode == "fetch" else "等待处理视频链接与口播文案…")
@@ -2996,6 +3095,8 @@ async def api_project_format_paragraphs(pid: str, payload: dict[str, Any] = Body
     if payload.get("save", False):
         proj.original_text = formatted
         if not proj.working_text.strip() or payload.get("sync_working", False):
+            if proj.working_text != formatted:
+                proj.voice_script = ""
             proj.working_text = formatted
         proj.touch()
         store.save(proj)
@@ -3015,6 +3116,8 @@ def api_apply_intake(pid: str, payload: dict[str, Any] = Body(default_factory=di
     project.original_text = transcript
     info["transcription_cost_attempts"] = info.pop("pending_transcription_cost_attempts", [])
     if not project.working_text.strip() and not project.shots:
+        if project.working_text != transcript:
+            project.voice_script = ""
         project.working_text = transcript
     project.intake_info = info
     project.touch()
@@ -3511,17 +3614,18 @@ def _copy_review_flags(before, after, *known_terms):
 
 
 @app.post("/api/projects/{pid}/copy/recreate")
-@queue_dispatch.operation("book_recreation", "mode source_mode regenerate stage previous_task_id edited_draft quick_tune patch_mode fix_items publish_data")
+@queue_dispatch.operation("book_recreation", "mode source_mode regenerate stage previous_task_id edited_draft quick_tune reuse_outline rewrite_advice patch_mode fix_items publish_data")
 async def api_project_book_recreation(pid: str, payload: dict[str, Any] = Body(default_factory=dict)):
     mode = payload.get("mode", "recreate")
     source_mode = payload.get("source_mode", "original")
     if mode not in book_recreation.VALID_MODES:
         raise HTTPException(status_code=400, detail="请选择有效的二创模式")
     stage = payload.get("stage", "all")
-    if stage not in ("all", "auto", "source_review", "analyze", "outline", "write_draft", "draft_review") or (
+    if stage not in ("all", "auto", "source_review", "analyze", "outline", "write_draft", "draft_review", "complete_product") or (
         mode == "check" and stage not in ("all", "auto", "source_review")
     ):
         raise HTTPException(status_code=400, detail="请选择有效的二创步骤")
+    complete_product = stage == "complete_product"
     quick_tune = str(payload.get("quick_tune") or "").strip()
     if len(quick_tune) > 1200:
         raise HTTPException(status_code=400, detail="微调指令不能超过 1200 字")
@@ -3531,7 +3635,12 @@ async def api_project_book_recreation(pid: str, payload: dict[str, Any] = Body(d
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     regenerate = payload.get("regenerate") is True
     reuse_outline = payload.get("reuse_outline") is True
+    advice = str(payload.get("rewrite_advice") or "").strip()[:1200]
+    if stage == "auto" and reuse_outline and not quick_tune:
+        stage = "write_draft"
     patch_mode = str(payload.get("patch_mode") or "").strip()
+    if quick_tune and (mode != "recreate" or stage not in ("auto", "write_draft")):
+        raise HTTPException(status_code=400, detail="请在当前改编稿上微调")
     structured_fix_items = book_recreation.normalize_fix_items(payload.get("fix_items"))
     fix_items = [item["instruction"] for item in structured_fix_items]
     edited_draft = payload.get("edited_draft")
@@ -3565,27 +3674,33 @@ async def api_project_book_recreation(pid: str, payload: dict[str, Any] = Body(d
     previous = None
     required = None if quick_tune else {"outline": "source_review", "write_draft": "outline", "draft_review": "draft"}.get(stage)
     prev_tid = str(payload.get("previous_task_id") or "")
-    if required or (prev_tid and (stage in ("source_review", "analyze", "auto") or quick_tune)) or (
+    if required or complete_product or (prev_tid and (stage in ("source_review", "analyze", "auto") or quick_tune)) or (
         copy_library.is_copy_document(pid) and (stage == "auto" or quick_tune)
     ):
         record = tasks.get(prev_tid) if prev_tid else None
         if record and record.get("project_id") == pid and record.get("status") == "succeeded":
             previous = (record.get("result") or {}).get("book_recreation")
-        elif copy_library.is_copy_document(pid):
+        if copy_library.is_copy_document(pid):
             persisted = store.setting(f"{copy_library.LATEST_REPORT}:{pid}", None)
-            if isinstance(persisted, dict):
+            if isinstance(persisted, dict) and (not prev_tid or persisted.get("task_id") == prev_tid):
                 previous = persisted
         reference = previous.get("reference_text", source) if previous else source
-        adopted = stage in ("write_draft", "draft_review") and book_recreation.can_resume_adopted(
+        adopted = record and (quick_tune or stage in ("write_draft", "draft_review")) and book_recreation.can_resume_adopted(
             project, record, previous, reference, signature, allow_legacy=True,
         )
         same_source = bool(
             previous and previous.get("mode") == mode and previous.get("source_mode") == source_mode
             and (previous.get("source_signature") == source_sig or previous.get("input_signature") == signature)
         )
-        if stage == "auto" or quick_tune:
-            if not same_source:
-                previous = None
+        if stage == "auto" or quick_tune or complete_product:
+            resume_tune = (quick_tune and adopted and previous.get("mode") == mode
+                           and previous.get("source_mode") == source_mode)
+            if not same_source and not resume_tune:
+                if (previous and mode == "recreate" and previous.get("mode") == "diagnose"
+                        and previous.get("source_signature") == source_sig and previous.get("analysis")):
+                    previous = {"analysis": previous["analysis"]}
+                else:
+                    previous = None
         else:
             if not previous or previous["mode"] != mode or previous.get("source_mode") != source_mode or (
                 previous.get("input_signature") != signature and not adopted
@@ -3597,6 +3712,18 @@ async def api_project_book_recreation(pid: str, payload: dict[str, Any] = Body(d
                 raise HTTPException(status_code=409, detail="请先完成上一步")
         if previous and (required or quick_tune or stage == "auto"):
             source = reference
+
+    if complete_product:
+        if mode != "recreate" or not previous or not previous.get("draft") or previous.get("product_complete"):
+            raise HTTPException(409, "请先选择需要补齐带货段的当前稿件")
+        if brief.get("content_goal") == "pure_content" or not (
+            project.book_name.strip() and brief["selling_points"] and brief["purchase_entry"]
+        ):
+            raise HTTPException(400, "请先补齐书名、核心卖点和购买入口")
+    if quick_tune and not (previous and previous.get("draft")):
+        raise HTTPException(status_code=409, detail="没有匹配当前原稿的候选，请先生成正文再微调")
+    if quick_tune and patch_mode == "targeted_fixes" and not structured_fix_items:
+        raise HTTPException(status_code=400, detail="请选择要修改的体检项")
 
     task_ref = [""]
 
@@ -3670,17 +3797,22 @@ async def api_project_book_recreation(pid: str, payload: dict[str, Any] = Body(d
             if is_pure_content
             else ""
         )
+        entry_notice = book_recreation.purchase_entry_guidance(brief)
 
         async def step(step_name, progress, message, system, data, parse, *, reuse):
-            use_fast_fix = bool(quick_tune and previous and previous.get("draft") and step_name == "write_draft")
             if step_name == "patch_draft":
                 step_cfg, step_api = routine_cfg, routine_api
             else:
-                use_write = (not use_fast_fix) and step_name in ("outline", "write_draft", "write_variants", "write_series")
+                use_write = not quick_tune and step_name in ("outline", "write_draft", "write_variants", "write_series")
                 step_cfg = write_cfg if use_write else review_cfg
                 step_api = write_api if use_write else review_api
             update(message, phase=step_name, percent=progress)
-            user = json.dumps({**context, **data}, ensure_ascii=False)
+            inputs_context = context
+            if step_name == "patch_draft":
+                inputs_context = {"book_name": project.book_name, "purchase_entry": brief.get("purchase_entry")}
+            elif quick_tune:
+                inputs_context = {key: value for key, value in context.items() if key != "reference_video"}
+            user = json.dumps({**inputs_context, **data}, ensure_ascii=False)
             scope = f"{pid}/book-recreation/{step_name}"
             if reuse:
                 inputs = llm_input_variants(step_cfg, digest(system), user)[0]
@@ -3700,6 +3832,7 @@ async def api_project_book_recreation(pid: str, payload: dict[str, Any] = Body(d
         result = {
             "mode": mode, "source_mode": source_mode, "version": book_recreation.VERSION,
             "content_goal": brief.get("content_goal", ""),
+            "purchase_entry": brief.get("purchase_entry", ""),
             "input_signature": signature, "source_signature": source_sig,
             "source_effective_chars": book_recreation.effective_char_count(source),
         }
@@ -3728,36 +3861,31 @@ async def api_project_book_recreation(pid: str, payload: dict[str, Any] = Body(d
             _save_progress(result)
             return {"book_recreation": result}
 
+        draft_only = bool(quick_tune) or stage in ("draft_review", "write_draft", "complete_product")
         same_content_goal = (previous or {}).get("content_goal", "") == brief.get("content_goal", "")
-        can_reuse_source_review = bool(
-            previous
-            and previous.get("source_review")
-            and same_content_goal
+        same_purchase_entry = (previous or {}).get("purchase_entry", "") == brief.get("purchase_entry", "")
+        can_reuse_source_review = (
+            previous and previous.get("source_review") and same_content_goal and same_purchase_entry
             and not (stage == "source_review" and regenerate)
-            and (
-                required
-                or quick_tune
-                or (
-                    previous.get("source_signature") == source_sig
-                    and previous.get("mode") == mode
-                    and previous.get("source_mode") == source_mode
-                )
-            )
         )
-        source_review = previous["source_review"] if can_reuse_source_review else await step(
-            "source_review", 10, "正在帮您挑错别字和检查原稿…", book_recreation.REVIEW_SOURCE + pure_content_notice,
-            {"source": source, "mode": mode},
+        source_review = (previous.get("source_review") or {}) if draft_only or can_reuse_source_review else await step(
+            "source_review", 10, "正在帮您挑错别字和检查原稿…", book_recreation.REVIEW_SOURCE + pure_content_notice + entry_notice,
+            {"source": source, "mode": mode, "purchase_entry": brief.get("purchase_entry", "")},
             lambda data: book_recreation.parse_source_review(data, source, brief, for_recreation=mode == "recreate"),
             reuse=stage in ("all", "auto") or not regenerate,
         )
-        result["source_review"] = source_review
+        if draft_only and not (same_content_goal and same_purchase_entry):
+            source_review = {}
+        if source_review:
+            result["source_review"] = source_review
         if mode == "check" or stage == "source_review":
             update("原稿检查已完成", phase="source_review", percent=100)
             _save_progress(result)
             return {"book_recreation": result}
-        _save_progress(result, task_status="running", publish=update)
+        if not draft_only:
+            _save_progress(result, task_status="running", publish=update)
 
-        if stage == "auto" and "analysis" not in result and not (quick_tune and previous and previous.get("draft")):
+        if stage == "auto" and "analysis" not in result and not draft_only:
             result["analysis"] = await step("analyze", 22, "正在拆解这条内容为什么火…",
                                             book_recreation.ANALYZE_SOURCE, {"source": source},
                                             book_recreation.parse_analysis, reuse=not regenerate)
@@ -3776,7 +3904,7 @@ async def api_project_book_recreation(pid: str, payload: dict[str, Any] = Body(d
             draft_input["analysis_card"] = result["analysis"]
 
         if stage == "outline":
-            result["outline"] = await step("outline", 20, "正在设计新切口和提纲…", book_recreation.DESIGN_OUTLINE + pure_content_notice,
+            result["outline"] = await step("outline", 20, "正在设计新切口和提纲…", book_recreation.DESIGN_OUTLINE + pure_content_notice + entry_notice,
                                            draft_input, book_recreation.parse_outline, reuse=not regenerate)
             update("重构提纲已生成，等待确认", phase="outline", percent=100)
             _save_progress(result)
@@ -3785,7 +3913,7 @@ async def api_project_book_recreation(pid: str, payload: dict[str, Any] = Body(d
         if mode == "variants" and stage in ("all", "auto"):
             raw_variants = await step(
                 "write_variants", 45, "正在生成 3 个不同切口与结构的赛马版本…",
-                book_recreation.WRITE_VARIANTS, draft_input,
+                book_recreation.WRITE_VARIANTS + pure_content_notice + entry_notice, draft_input,
                 book_recreation.parse_variants, reuse=not regenerate,
             )
             checked_variants = []
@@ -3800,7 +3928,7 @@ async def api_project_book_recreation(pid: str, payload: dict[str, Any] = Body(d
                 )
                 v_review = await step(
                     f"draft_review_v{idx + 1}", 65 + idx * 10, f"正在独立复查 {v['label']}…",
-                    book_recreation.REVIEW_DRAFT,
+                    book_recreation.REVIEW_DRAFT + pure_content_notice + entry_notice,
                     {"source": source, "source_review": source_review, "draft": v_draft, "mechanical_metrics": v_metrics},
                     lambda data, d=v_draft: book_recreation.parse_draft_review(data, d, brief),
                     reuse=not regenerate,
@@ -3829,7 +3957,7 @@ async def api_project_book_recreation(pid: str, payload: dict[str, Any] = Body(d
         if mode == "series" and stage in ("all", "auto"):
             raw_episodes = await step(
                 "write_series", 45, "正在生成独立成立的上下集系列稿…",
-                book_recreation.WRITE_SERIES, {**draft_input, "episodes_count": brief.get("series_episodes") or "2"},
+                book_recreation.WRITE_SERIES + pure_content_notice + entry_notice, {**draft_input, "episodes_count": brief.get("series_episodes") or "2"},
                 book_recreation.parse_series, reuse=not regenerate,
             )
             checked_episodes = []
@@ -3844,7 +3972,7 @@ async def api_project_book_recreation(pid: str, payload: dict[str, Any] = Body(d
                 )
                 ep_review = await step(
                     f"draft_review_ep{idx + 1}", 65 + idx * 10, f"正在复查 {ep['title']}…",
-                    book_recreation.REVIEW_DRAFT,
+                    book_recreation.REVIEW_DRAFT + pure_content_notice + entry_notice,
                     {"source": source, "source_review": source_review, "draft": ep_draft, "mechanical_metrics": ep_metrics},
                     lambda data, d=ep_draft: book_recreation.parse_draft_review(data, d, brief),
                     reuse=not regenerate,
@@ -3878,47 +4006,39 @@ async def api_project_book_recreation(pid: str, payload: dict[str, Any] = Body(d
         ep_pos = book_recreation.detect_episode_position(project.title, source, brief)
         draft_input["episode_position"] = ep_pos
 
-        needs_outline_rebuild = bool(
-            quick_tune
-            and (
-                (previous and previous.get("input_signature") != signature)
-                or re.search(r"换切口|重写提纲|重构提纲|调整结构|换角度|补齐带货|上下集", quick_tune)
-            )
+        keep_outline = stage == "write_draft" or (
+            previous and previous.get("input_signature") == signature and (draft_only or not regenerate)
         )
-        if previous and previous.get("outline") and (
-            reuse_outline
-            or (
-                not needs_outline_rebuild
-                and not (regenerate and not quick_tune and previous.get("input_signature") != signature)
-                and (not regenerate or quick_tune or previous.get("input_signature") == signature)
-            )
-        ):
+        if keep_outline and previous and previous.get("outline"):
             result["outline"] = draft_input["outline"] = previous["outline"]
-        if "outline" not in result and stage == "auto":
+        if "outline" not in result and stage == "auto" and not draft_only:
             result["outline"] = draft_input["outline"] = await step(
-                "outline", 35, "正在换个新角度设计提纲…", book_recreation.DESIGN_OUTLINE + pure_content_notice,
+                "outline", 35, "正在换个新角度设计提纲…", book_recreation.DESIGN_OUTLINE + pure_content_notice + entry_notice,
                 draft_input, book_recreation.parse_outline, reuse=not regenerate,
             )
-        if "outline" in result:
+        if "outline" in result and not draft_only:
             _save_progress(result, task_status="running", publish=update)
 
         write_system = book_recreation.build_write_prompt(
             brief,
-            quick_tune=quick_tune,
+            quick_tune=advice,
             episode_position=ep_pos,
-            has_previous_draft=bool(previous and previous.get("draft")),
         )
         if quick_tune:
             result["quick_tune"] = quick_tune
-            if previous and previous.get("draft"):
-                draft_input["previous_draft"] = previous["draft"]
-            draft_input["quick_tune"] = book_recreation.resolve_quick_tune(quick_tune)
 
         def add_draft(draft_obj):
             full_text = "\n\n".join([draft_obj["hooks"][0], *draft_obj["paragraphs"]])
             metrics = recreation_metrics.analyze_recreation(
                 source, full_text, polyphone_watchlist=book_recreation.POLYPHONE_WATCHLIST,
             )
+            if isinstance(previous, dict) and isinstance(previous.get("draft"), dict) and any(
+                draft_obj.get(k) != previous["draft"].get(k) for k in ("hooks", "paragraphs")
+            ):
+                draft_obj.pop("voice_script", None)
+                draft_obj.pop("voice_script_notes", None)
+                draft_obj.pop("voice_script_hook_index", None)
+                draft_obj.pop("voice_script_source_hash", None)
             result.update(
                 draft=draft_obj,
                 metrics=metrics,
@@ -3929,8 +4049,25 @@ async def api_project_book_recreation(pid: str, payload: dict[str, Any] = Body(d
                 book = project.book_name.strip() or "[书名]"
                 result["product_placeholder"] = f"想继续读这一类故事，可以了解《{book}》。[真实卖点]，详情见[实际购买入口]。"
 
-        if stage == "write_draft":
-            if previous.get("draft_review", {}).get("blocked"):
+        if quick_tune and patch_mode != "targeted_fixes":
+            base = previous["draft"]
+            hooks_only = quick_tune == "stronger_hook"
+            prompt = book_recreation.TUNE_HOOKS if hooks_only else book_recreation.TUNE_DRAFT
+            draft_obj = await step(
+                "write_draft", 45, "正在按意见微调正文…",
+                prompt + pure_content_notice + entry_notice,
+                {"quick_tune": book_recreation.resolve_quick_tune(quick_tune),
+                 "hooks": base["hooks"], "paragraphs": base["paragraphs"],
+                 "product_complete": draft_input["product_complete"]},
+                lambda data: book_recreation.parse_tuned_draft(data, base, hooks_only=hooks_only), reuse=False,
+            )
+            add_draft(draft_obj)
+            update("正文已微调，可按需复查", phase="write_draft", percent=100)
+            _save_progress(result)
+            return {"book_recreation": result}
+
+        if stage == "write_draft" and not quick_tune:
+            if previous.get("draft_review", {}).get("blocked") and not reuse_outline:
                 draft_input.update(repair=previous["draft_review"], previous_draft=previous["draft"])
             draft_obj = await step("write_draft", 35, "正在重构文案…", write_system,
                                    draft_input, lambda data: book_recreation.parse_draft(data, require_subtitles=True),
@@ -3949,9 +4086,9 @@ async def api_project_book_recreation(pid: str, payload: dict[str, Any] = Body(d
             _save_progress(result)
             return {"book_recreation": result}
 
-        if patch_mode == "targeted_fixes" and previous and previous.get("draft") and not needs_outline_rebuild and stage != "draft_review":
+        if quick_tune and patch_mode == "targeted_fixes":
             prev_draft = previous["draft"]
-            work_items = structured_fix_items or book_recreation.normalize_fix_items([quick_tune] if quick_tune else [])
+            work_items = structured_fix_items
             draft_obj, local_applied, remaining_items = book_recreation.apply_local_draft_fixes(prev_draft, work_items)
             if remaining_items:
                 patch_payload = book_recreation.build_targeted_patch_payload(draft_obj, remaining_items)
@@ -3969,28 +4106,31 @@ async def api_project_book_recreation(pid: str, payload: dict[str, Any] = Body(d
             applied_ids = {item["id"] for item in work_items if item.get("id")}
             review = book_recreation.local_review_after_patch(draft_obj, previous.get("draft_review"), brief, applied_ids)
         else:
-            max_attempts = 1 if (quick_tune and previous and previous.get("draft")) or stage == "draft_review" else 2
+            review_input = edited_draft
+            if complete_product:
+                base = previous["draft"]
+                review_input = await step(
+                    "write_draft", 45, "正在补写带货结尾…", book_recreation.COMPLETE_PRODUCT + entry_notice,
+                    {"ending": base["paragraphs"][-3:]},
+                    lambda data: book_recreation.append_product_ending(data, base), reuse=True,
+                )
+            max_attempts = 1 if draft_only else 2
             for attempt in range(max_attempts):
-                draft_obj = (edited_draft or previous["draft"]) if stage == "draft_review" else await step(
+                draft_obj = (review_input or previous["draft"]) if draft_only else await step(
                     "write_draft", 45 + attempt * 25, "正在换个新角度重写口播稿…" if not attempt else "正在修正候选中的问题…",
                     write_system, draft_input, book_recreation.parse_draft, reuse=not regenerate and not quick_tune,
                 )
-                full_text = "\n\n".join([draft_obj["hooks"][0], *draft_obj["paragraphs"]])
                 add_draft(draft_obj)
                 _save_progress(result, task_status="running", publish=update)
-                local_metrics = recreation_metrics.analyze_recreation(
-                    source, full_text, polyphone_watchlist=book_recreation.POLYPHONE_WATCHLIST,
-                )
                 review = await step(
-                    "draft_review", 75 + attempt * 15, "正在检查AI味、读音和平台规范…", book_recreation.REVIEW_DRAFT + pure_content_notice,
-                    {"source": source, "source_review": source_review, "draft": draft_obj, "mechanical_metrics": local_metrics},
+                    "draft_review", 75 + attempt * 15, "正在检查AI味、读音和平台规范…", book_recreation.REVIEW_DRAFT + pure_content_notice + entry_notice,
+                    {"source": source, "source_review": source_review, "draft": draft_obj, "mechanical_metrics": result["metrics"]},
                     lambda data: book_recreation.parse_draft_review(data, draft_obj, brief), reuse=not regenerate and not quick_tune,
                 )
-                if stage == "draft_review" or not review["blocked"]:
+                if draft_only or not review["blocked"]:
                     break
                 draft_input = {**draft_input, "repair": review, "previous_draft": draft_obj}
 
-        add_draft(draft_obj)
         result["draft_review"] = review
         update("候选仍有待处理问题" if review["blocked"] else "二创稿已复查，等待采用", phase="draft_review", percent=100)
         response = {"book_recreation": result}
@@ -4089,6 +4229,8 @@ def api_apply_copy_candidate(pid: str, payload: dict[str, Any] = Body(...)):
         if payload.get("updated") != project.updated:
             raise bridge.ProjectConflict()
         revised = "\n\n".join([draft["hooks"][hook_index], *draft["paragraphs"]])
+        if revised != project.working_text:
+            project.voice_script = ""
         project.working_text = revised
         book = book_recreation.detected_book_info(report, project.book_name.strip())
         project.book_name = project.book_name.strip() or book["book_name"]
@@ -4100,7 +4242,15 @@ def api_apply_copy_candidate(pid: str, payload: dict[str, Any] = Body(...)):
         project.pronunciation_map = extract_pronunciation_map(
             draft.get("voice_notes"), revised, getattr(project, "pronunciation_map", None),
         )
-        candidate_voice = str(payload.get("voice_script") or draft.get("voice_script") or "").strip()
+        candidate_voice = str(payload.get("voice_script") or "").strip()
+        if not candidate_voice:
+            draft_voice = str(draft.get("voice_script") or "").strip()
+            v_hook = draft.get("voice_script_hook_index")
+            v_hash = str(draft.get("voice_script_source_hash") or "").strip()
+            hook_matches = (v_hook is None and hook_index == 0) or (v_hook == hook_index)
+            hash_matches = (not v_hash) or (v_hash == digest(revised))
+            if draft_voice and hook_matches and hash_matches:
+                candidate_voice = draft_voice
         if candidate_voice:
             project.voice_script = candidate_voice
         applied_tid = (valid_record or {}).get("id") or str(report.get("task_id") or payload.get("task_id") or "")
@@ -4145,6 +4295,8 @@ def api_apply_copy_candidate(pid: str, payload: dict[str, Any] = Body(...)):
         project.original_text = candidate["after"]
     else:
         preserve_paragraph_budget(project, candidate["before"], candidate["after"])
+        if candidate["after"] != project.working_text:
+            project.voice_script = ""
         project.working_text = candidate["after"]
         if candidate["role"] in ("rewrite", "targeted_revise"):
             project.rewrite_input_hash = digest(candidate["before"])
@@ -4198,6 +4350,7 @@ def api_select_copy_candidate(pid: str, payload: dict[str, Any] = Body(...)):
         if working != project.working_text:
             if project.shots and not project.storyboard_text_hash:
                 project.storyboard_text_hash = digest(project.working_text)
+            project.voice_script = ""
             project.working_text = working
             project.rewrite_report = {**(project.rewrite_report or {}), "hook_index": hook_index}
             project._pending_studio_settings = {"studio_copy_review": {}}
@@ -4213,6 +4366,8 @@ def api_select_copy_candidate(pid: str, payload: dict[str, Any] = Body(...)):
             project.auto_title = False
     project.touch()
     store.save(project, preserve_conflict=False)
+    if payload.get("update_project_title") and str(cm or "").strip():
+        _ensure_dated_project_dir(project)
     return {"project": _project_payload(project)}
 
 
@@ -4351,6 +4506,8 @@ def _patch_voice_script_in_report(
     *,
     variant_index: int | None = None,
     episode_index: int | None = None,
+    hook_index: int | None = None,
+    source_hash: str = "",
 ) -> bool:
     if not isinstance(report, dict) or not voice_script:
         return False
@@ -4365,6 +4522,10 @@ def _patch_voice_script_in_report(
         return False
     target_draft["voice_script"] = voice_script
     target_draft["voice_script_notes"] = notes
+    if hook_index is not None:
+        target_draft["voice_script_hook_index"] = hook_index
+    if source_hash:
+        target_draft["voice_script_source_hash"] = source_hash
     return True
 
 
@@ -4374,11 +4535,13 @@ async def api_regenerate_voice_script(pid: str, payload: dict[str, Any] = Body(.
     task_id = str(payload.get("task_id") or "")
     v_idx = payload.get("variant_index") if isinstance(payload.get("variant_index"), int) else None
     e_idx = payload.get("episode_index") if isinstance(payload.get("episode_index"), int) else None
+    hook_idx = payload.get("hook_index") if isinstance(payload.get("hook_index"), int) else 0
     text = str(payload.get("text") or "").strip()
     if not text:
         text = str(project.working_text or project.original_text or "").strip()
     if not text:
         raise HTTPException(status_code=400, detail="请先生成或填写成稿正文再生成配音版")
+    source_hash = digest(text)
     instruction = str(payload.get("instruction") or "").strip()
     if len(instruction) > 500:
         raise HTTPException(status_code=400, detail="配音调整说明不能超过 500 字")
@@ -4423,12 +4586,13 @@ async def api_regenerate_voice_script(pid: str, payload: dict[str, Any] = Body(.
                             report = {**copy.deepcopy(raw_report), "task_id": task_id}
                 if _patch_voice_script_in_report(
                     report, voice_script, notes, variant_index=v_idx, episode_index=e_idx,
+                    hook_index=hook_idx, source_hash=source_hash,
                 ):
                     latest._pending_studio_settings = {copy_library.LATEST_REPORT: report}
 
         _save_scoped_result(pid, apply)
         update("配音版已生成", phase="voice_script", percent=100)
-        return {"voice_script": voice_script, "notes": notes}
+        return {"voice_script": voice_script, "notes": notes, "hook_index": hook_idx, "source_hash": source_hash}
 
     if payload.get("background") is True:
         signature = digest([task_id, v_idx, e_idx, user_payload])
@@ -4527,6 +4691,8 @@ async def api_project_split(pid: str, payload: dict[str, Any] = Body(default_fac
             raise ValueError("原文或口播稿已修改，请重新检测后再拆分")
         if not text:
             raise ValueError("请先输入文案后再分镜")
+        if text != proj.working_text:
+            proj.voice_script = ""
         proj.working_text = text
 
         def finish(minimum=0, issues=()):
@@ -5300,6 +5466,42 @@ def api_accept_material(pid: str, shot_ref: str, payload: dict[str, Any] = Body(
         raise HTTPException(status_code=400, detail="请先选择当前镜头可用的素材")
     bridge.remember_material_inputs(project)
     bridge.material_entry(shot, kind)["studio_accepted_hash"] = bridge.input_fingerprint(shot, kind, bridge.material_inputs(project))
+    store.save(project)
+    return {"project": _project_payload(project)}
+
+
+@app.post("/api/projects/{pid}/shots/accept-materials")
+def api_accept_all_materials(pid: str, payload: dict[str, Any] = Body(...)):
+    project = _load_project_or_404(pid)
+    if payload.get("updated") != project.updated:
+        raise bridge.ProjectConflict()
+    kind = str(payload.get("kind") or "all")
+    if kind not in ("all", "image", "audio"):
+        raise HTTPException(status_code=400, detail="素材类型无效")
+    bridge.remember_material_inputs(project)
+    inputs = bridge.material_inputs(project)
+    stale = bridge.stale_materials(project)
+    accepted_count = 0
+    for shot in project.shots:
+        for k in stale.get(shot.id, ()):
+            if kind in ("all", k) and _managed_file(getattr(shot, k), "projects"):
+                bridge.material_entry(shot, k)["studio_accepted_hash"] = bridge.input_fingerprint(shot, k, inputs)
+                accepted_count += 1
+    if accepted_count:
+        project.touch()
+        store.save(project)
+    return {"project": _project_payload(project), "accepted_count": accepted_count}
+
+
+@app.post("/api/projects/{pid}/storyboard/confirm")
+def api_confirm_storyboard(pid: str, payload: dict[str, Any] = Body(...)):
+    project = _load_project_or_404(pid)
+    if payload.get("updated") != project.updated:
+        raise bridge.ProjectConflict()
+    if not project.shots:
+        raise HTTPException(status_code=400, detail="当前没有可确认的分镜")
+    project.storyboard_text_hash = digest(project.working_text)
+    project.touch()
     store.save(project)
     return {"project": _project_payload(project)}
 
@@ -6517,6 +6719,110 @@ async def _project_local_whisper(scope, audio_path, **kwargs):
     return result
 
 
+def _resolve_asr_choice(
+    engine: str = "",
+    model: str = "",
+    *,
+    require_local_timestamps: bool = False,
+) -> tuple[str, str]:
+    explicit_engine = str(engine or "").strip().lower()
+    requested_model = str(model or "").strip()
+    if explicit_engine in ("local_whisper", "bailian"):
+        chosen_engine = explicit_engine
+    else:
+        default_engine = str(store.setting("default_asr_engine", "local_whisper") or "local_whisper").strip().lower()
+        chosen_engine = default_engine if default_engine in ("local_whisper", "bailian") else "local_whisper"
+
+    if chosen_engine == "bailian":
+        effective_model = requested_model or get_bailian_asr_config(store)["model"]
+        if require_local_timestamps:
+            meta = bailian_model_meta(effective_model)
+            if not (meta["supports_local"] and meta["supports_timestamps"]):
+                if explicit_engine == "bailian":
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"百炼模型 {effective_model} 不支持本地音频词级时间戳对齐，请改选 qwen-audio-3.1-asr-flash 或本地 Whisper",
+                    )
+                _, w_model = _whisper_configuration()
+                return "local_whisper", w_model
+        return "bailian", effective_model
+
+    _, w_model = _whisper_configuration(model_override=requested_model)
+    return "local_whisper", w_model
+
+
+async def _transcribe_local_audio(
+    scope: str,
+    audio_path: str | Path,
+    *,
+    asr_engine: str = "",
+    asr_model: str = "",
+    language: str = "zh",
+    token=None,
+    progress=None,
+    step_cb=None,
+    require_timestamps: bool = True,
+    record_attempt: bool = True,
+) -> dict[str, Any]:
+    engine, effective_model = _resolve_asr_choice(
+        asr_engine,
+        asr_model,
+        require_local_timestamps=require_timestamps,
+    )
+    if engine == "bailian":
+        aid = store.attempt("asr", scope, {"model": effective_model}, "bailian-asr") if (record_attempt and scope) else ""
+        try:
+            result = await transcribe_bailian_local_file(
+                store,
+                audio_path,
+                model=effective_model,
+                language=language or "zh",
+                token=token,
+                progress=progress,
+                step_cb=step_cb,
+                require_timestamps=require_timestamps,
+            )
+        except (Exception, asyncio.CancelledError):
+            if aid:
+                store.update_attempt(aid, "failed")
+            raise
+        if aid:
+            dur_us = int(result.get("duration_us") or 0)
+            usage = result.get("usage") if isinstance(result.get("usage"), dict) else None
+            store.update_attempt(
+                aid,
+                "succeeded",
+                usage=usage or None,
+                billing_usage={"duration_us": dur_us} if dur_us > 0 else None,
+            )
+            result["attempt_id"] = aid
+        return result
+
+    whisper_url, _ = _whisper_configuration()
+    if record_attempt and scope:
+        return await _project_local_whisper(
+            scope,
+            audio_path,
+            base_url=whisper_url,
+            transcription_path=_whisper_transcription_path(),
+            model=effective_model,
+            language=language or "zh",
+            token=token,
+            progress=progress,
+            step_cb=step_cb,
+        )
+    return await transcribe_local_whisper_chunked(
+        audio_path,
+        base_url=whisper_url,
+        transcription_path=_whisper_transcription_path(),
+        model=effective_model,
+        language=language or "zh",
+        token=token,
+        progress=progress,
+        step_cb=step_cb,
+    )
+
+
 def _whisper_transcription_path() -> str:
     return str(store.setting("whisper_transcription_path", "") or DEFAULT_WHISPER_TRANSCRIPTION_PATH)
 
@@ -6595,6 +6901,7 @@ def _subtitle_calibration_profile(profile_id: str, model: str) -> dict[str, Any]
 @app.post("/api/whisper/transcribe")
 async def api_whisper_transcribe(
     file: UploadFile = File(...),
+    asr_engine: str = Form(""),
     model: str = Form(""),
     language: str = Form("zh"),
     max_chars: int = Form(9),
@@ -6608,8 +6915,10 @@ async def api_whisper_transcribe(
     merge_short_sec: float = Form(0),
 ) -> dict[str, Any]:
     saved_path = await _archive_uploaded_file(file, store.root / "uploads")
-
-    whisper_url, whisper_model = _whisper_configuration(model_override=model)
+    orig_name = Path(file.filename or saved_path.name).name
+    chosen_engine, chosen_model = _resolve_asr_choice(asr_engine, model, require_local_timestamps=True)
+    if chosen_engine == "bailian" and not get_bailian_asr_config(store).get("api_key"):
+        raise HTTPException(status_code=400, detail="请先配置阿里云百炼 API Key（在「系统设置 → 路径与密钥」中填写）")
 
     async def work(token, update):
         def step_cb(stage: int, pct: int, msg: str) -> None:
@@ -6617,14 +6926,16 @@ async def api_whisper_transcribe(
             phase = ("prepare_audio", "recognize", "audio_process", "calibrate", "write")[min(stage, 4)]
             update(msg.replace("RTX 3060", "本地服务"), stage=stage, percent=pct, phase=phase)
 
-        asr_result = await transcribe_local_whisper_chunked(
+        asr_result = await _transcribe_local_audio(
+            (project_id + "/subtitle-tool-asr") if project_id else "",
             saved_path,
-            base_url=whisper_url,
-            transcription_path=_whisper_transcription_path(),
-            model=whisper_model,
+            asr_engine=chosen_engine,
+            asr_model=chosen_model,
             language=language or "zh",
             token=token,
             step_cb=step_cb,
+            require_timestamps=True,
+            record_attempt=bool(project_id),
         )
         token.check()
         protected_terms: list[str] = []
@@ -6690,7 +7001,7 @@ async def api_whisper_transcribe(
 
         srt = format_srt(cues)
         store.lab_add("subtitle", saved_path, {"cues": cues, "source": {
-            "filename": orig_name, "model": whisper_model, "language": language, "max_chars": max_chars,
+            "filename": orig_name, "asr_engine": chosen_engine, "model": chosen_model, "language": language, "max_chars": max_chars,
             "merge_short_sec": merge_short_sec, "calibration": cal_mode,
         }})
         update(f"识别完成：共 {len(cues)} 条字幕（校准修正 {cal_changed} 条）", stage=4, percent=100)
@@ -6705,7 +7016,8 @@ async def api_whisper_transcribe(
             "asr_result": asr_result,
         }
 
-    rec = tasks.submit("whisper_transcribe", work, phase="prepare_audio", initial_message="准备本地 Whisper 语音识别…")
+    init_msg = f"准备百炼语音识别（{chosen_model}）…" if chosen_engine == "bailian" else "准备本地 Whisper 语音识别…"
+    rec = tasks.submit("whisper_transcribe", work, phase="prepare_audio", initial_message=init_msg)
     return _task_submission(rec)
 
 
@@ -6973,6 +7285,7 @@ def api_get_settings() -> dict[str, Any]:
     selectable = list_profiles()
     profiles = [sanitize_profile_for_client(p) for p in selectable]
     intake = get_intake_config(store)
+    bailian = get_bailian_asr_config(store)
 
     preferences = {"draft_root": _configured_draft_root(saved.get("draft_root"))}
     for kind in _MODEL_PREFERENCE_KINDS:
@@ -6995,6 +7308,9 @@ def api_get_settings() -> dict[str, Any]:
         "whisper_models_path": saved.get("whisper_models_path") or DEFAULT_WHISPER_MODELS_PATH,
         "default_asr_engine": default_asr_engine,
         "whisper_models": [{"label": label, "value": value} for label, value in WHISPER_MODEL_PRESETS],
+        "bailian_asr_model": bailian.get("model", DEFAULT_BAILIAN_ASR_MODEL),
+        "bailian_asr_base_url": bailian.get("base_url", DEFAULT_BAILIAN_BASE_URL),
+        "bailian_asr_models": [dict(item) for item in BAILIAN_ASR_MODELS],
         "intake_vision_model": store.setting("intake_vision_model", ""),
         "intake_ai_calibrate": bool(store.setting("intake_ai_calibrate", default_asr_engine == "local_whisper")),
         "comment_guide_categories": COMMENT_GUIDE_CATEGORIES,
@@ -7023,10 +7339,13 @@ def api_get_settings() -> dict[str, Any]:
         "intake_config": {
             "has_hhm_key": bool(intake.get("hhm_key")),
             "has_doubao_key": bool(intake.get("doubao_key")),
+            "has_bailian_key": bool(bailian.get("api_key")),
             "hhm_endpoint": intake.get("hhm_endpoint", ""),
             "doubao_resource": intake.get("doubao_resource", ""),
             "doubao_submit": intake.get("doubao_submit", ""),
             "doubao_query": intake.get("doubao_query", ""),
+            "bailian_base_url": bailian.get("base_url", DEFAULT_BAILIAN_BASE_URL),
+            "bailian_model": bailian.get("model", DEFAULT_BAILIAN_ASR_MODEL),
         },
         "henghengmao_base_url": intake.get("hhm_endpoint", ""),
         "doubao_asr_resource_id": intake.get("doubao_resource", ""),
@@ -7154,11 +7473,13 @@ async def api_restart_to_migrate():
 
 
 @app.post("/api/system/restart", status_code=202)
-async def api_restart_workbench():
+async def api_restart_workbench(payload: dict[str, Any] = Body(default_factory=dict)):
     if app.state.storage_restarting:
         raise HTTPException(status_code=409, detail="工作台正在重启中")
     if app.state.storage_writes or tasks.has_active():
         raise HTTPException(status_code=409, detail="当前仍有后台任务正在处理，请等待完成后再重启工作台")
+    if payload.get("check_only") is True:
+        return {"ok": True, "can_restart": True}
     restart = getattr(app.state, "restart_backend", None)
     if restart is None:
         raise HTTPException(status_code=409, detail="当前启动方式不支持热重启，请通过工作台启动程序重启")
@@ -7182,7 +7503,20 @@ def api_put_settings(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
             intake_in[nested] = payload[flat]
     hhm_key = intake_in.get("hhm_key") or payload.get("henghengmao_api_key")
     doubao_key = intake_in.get("doubao_key") or payload.get("doubao_asr_token")
+    bailian_key = intake_in.get("bailian_key") or payload.get("bailian_asr_api_key")
+    bailian_base_raw = intake_in.get("bailian_base_url") if "bailian_base_url" in intake_in else payload.get("bailian_asr_base_url")
+    bailian_model_raw = intake_in.get("bailian_model") if "bailian_model" in intake_in else payload.get("bailian_asr_model")
     current_intake = get_intake_config(store)
+    current_bailian = get_bailian_asr_config(store)
+    if bailian_base_raw is not None:
+        try:
+            bailian_base_clean = normalize_bailian_base_url(bailian_base_raw)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if current_bailian.get("api_key") and not bailian_key and _endpoint_origin(bailian_base_clean) != _endpoint_origin(current_bailian["base_url"]):
+            raise HTTPException(status_code=400, detail="修改服务域名时请重新填写该服务的密钥")
+    else:
+        bailian_base_clean = None
     for field, key, supplied in (("hhm_endpoint", "hhm_key", hhm_key),
                                   ("doubao_submit", "doubao_key", doubao_key),
                                   ("doubao_query", "doubao_key", doubao_key)):
@@ -7242,7 +7576,7 @@ def api_put_settings(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
             store.set_setting(key, str(merged[key]).strip())
     if "default_asr_engine" in merged and merged["default_asr_engine"] is not None:
         asr_val = str(merged["default_asr_engine"]).strip().lower()
-        store.set_setting("default_asr_engine", asr_val if asr_val in ("local_whisper", "doubao") else "local_whisper")
+        store.set_setting("default_asr_engine", asr_val if asr_val in ("local_whisper", "doubao", "bailian") else "local_whisper")
     for key in ("intake_vision_model", "intake_ai_calibrate"):
         if key in merged:
             store.set_setting(key, merged[key])
@@ -7260,6 +7594,12 @@ def api_put_settings(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
         doubao_resource=intake_in.get("doubao_resource"),
         doubao_submit=intake_in.get("doubao_submit"),
         doubao_query=intake_in.get("doubao_query"),
+    )
+    save_bailian_asr_config(
+        store,
+        api_key=bailian_key,
+        base_url=bailian_base_clean,
+        model=bailian_model_raw,
     )
     if "asset_library_root" in merged:
         enable_cached_fonts(merged["asset_library_root"])
@@ -8763,7 +9103,7 @@ async def api_generate_comment_guide(pid: str, payload: dict[str, Any] = Body(de
     sys_prompt = (
         "你是视频号图书带货评论区运营专家。严格遵守视频号合规规则，不编造未提供的价格、库存、疗效或福利抽奖。\n"
         "请根据提供的视频文案与书目资料，围绕指定场景生成一套可直接复制到评论区的引导文案：\n"
-        "1. pinned_comment：置顶主评（1条，指路清晰，可含表情符号但自然克制，如已挂商品指点商品卡，未挂车指点头像→商品橱窗→找书名）；\n"
+        "1. pinned_comment：置顶主评（1条，指路清晰，可含表情符号但自然克制；已挂商品指点商品卡；未挂车指点击我的头像 → 进入主页 → 点【商品橱窗】→ 找书名；若为看下集/置顶场景则写“下集已更新，点击我的头像进入主页...”）；\n"
         "2. followup_comment：置顶评论下的补充回复（1条，结合正文具体人物/章节/看点给出推荐理由，或提醒配封面实拍图对照）；\n"
         "3. faq_replies：3条最可能被读者问到的问题与简短回答（如问书名/问哪一版/问适不适合长辈或从哪章看）。\n"
         '仅返回 JSON 对象：{"pinned_comment":"","followup_comment":"","faq_replies":[{"q":"","a":""}]}。'
@@ -8800,6 +9140,75 @@ async def api_generate_comment_guide(pid: str, payload: dict[str, Any] = Body(de
         "pinned_comment": str(parsed.get("pinned_comment") or "").strip(),
         "followup_comment": str(parsed.get("followup_comment") or "").strip(),
         "faq_replies": faq,
+    }
+
+
+@app.post("/api/projects/{pid}/video-description/extract")
+async def api_extract_video_description(pid: str, payload: dict[str, Any] = Body(default_factory=dict)) -> dict[str, Any]:
+    project = _load_project_or_404(pid)
+    script_text = str(payload.get("working_text") or project.working_text or project.original_text or "").strip()
+    intake = project.intake_info if isinstance(project.intake_info, dict) else {}
+    source_video = (
+        (intake.get("source_video") or {})
+        if copy_library.is_copy_document(project.id)
+        else video_reference(intake)
+    )
+    if not isinstance(source_video, dict):
+        source_video = {}
+    source_desc = str(
+        source_video.get("description")
+        or intake.get("description")
+        or intake.get("text")
+        or ""
+    ).strip()
+    if not script_text and not source_desc:
+        raise HTTPException(status_code=400, detail="请先填写口播文案或获取对标视频简介，再提取简介")
+
+    cfg = _get_routine_llm_profile(project)
+    api = API(store, cfg, bridge.CancelToken())
+    sys_prompt = (
+        "你是视频号图书短视频运营编辑。请根据提供的最新口播文案、书目信息与对标参考简介，"
+        "提炼生成一条适合随视频发布的简介（video_description）：\n"
+        "1. 1～3 句话，总字数控制在 120 字以内，概括核心人物/故事悬念或读书看点，吸引点击观看与互动；\n"
+        "2. 以当前口播文案和书目信息为准，禁止照搬对标原简介，不编造未提供的事实、数据或商品低价承诺；\n"
+        "3. 不要在简介中附带 #话题 标签（话题将单独使用对标标签）。\n"
+        '仅返回 JSON 对象：{"video_description":"提取后的发布简介"}。'
+    )
+    user_payload = {
+        "title": str(project.title or "").strip(),
+        "book_name": str(project.book_name or "").strip(),
+        "book_author": str(project.book_author or "").strip(),
+        "person_name": str(project.person_name or "").strip(),
+        "script_excerpt": script_text[:3500],
+        "reference_description": source_desc[:800],
+    }
+    try:
+        raw = await _limited(
+            "text",
+            api.llm,
+            sys_prompt,
+            json.dumps(user_payload, ensure_ascii=False),
+            f"{pid}/video-description/extract",
+        )
+        parsed = book_recreation.parse_object(raw, getattr(api, "llm_finish_reason", None))
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"提取简介失败：{exc}") from exc
+
+    extracted_desc = str(parsed.get("video_description") or "").strip()[:200]
+    if not extracted_desc:
+        raise HTTPException(status_code=400, detail="未能提取出有效简介，请重试")
+
+    source_tags = book_recreation.normalize_video_tags(source_video.get("tags") or [])
+    project.video_description = extracted_desc
+    if source_tags:
+        project.video_tags = source_tags
+    project.touch()
+    store.save(project, preserve_conflict=False)
+    return {
+        "project": _project_payload(project),
+        "video_description": project.video_description,
+        "video_tags": project.video_tags,
+        "used_source_tags": bool(source_tags),
     }
 
 
@@ -8859,15 +9268,36 @@ async def api_project_shots_first_image(pid: str, payload: dict[str, Any] = Body
     return await api_project_images(pid, {**payload, "shot_index": 0})
 
 
+def _sync_voice_script_for_shot_edit(p: Project, shot_idx: int, new_text: str) -> None:
+    voice_script = str(getattr(p, "voice_script", "") or "").strip()
+    if not voice_script:
+        return
+    sep = "\n\n"
+    paras = [item.strip() for item in re.split(r"\r?\n\s*\r?\n", voice_script) if item.strip()]
+    if len(paras) == 1 and "\n" in voice_script:
+        lines = [ln.strip() for ln in voice_script.splitlines() if ln.strip()]
+        if len(lines) == len(p.shots):
+            paras = lines
+            sep = "\n"
+    if len(paras) == len(p.shots) and 0 <= shot_idx < len(paras):
+        paras[shot_idx] = normalize_tts_text(str(new_text or "").strip())
+        p.voice_script = sep.join(paras)
+    else:
+        p.voice_script = ""
+
+
 @app.put("/api/projects/{pid}/shots/{shot_ref}")
 def api_update_single_shot(pid: str, shot_ref: str, payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
     p = _load_project_or_404(pid)
     shot_idx = _resolve_shot_index(p, shot_ref)
     existing = p.shots[shot_idx]
+    old_text = existing.text
     normalized = _normalize_shot_dict(payload, existing)
     for k, v in normalized.items():
         if k != "id":
             setattr(existing, k, v)
+    if existing.text != old_text:
+        _sync_voice_script_for_shot_edit(p, shot_idx, existing.text)
     if "subtitles" in normalized:
         try:
             validate_subtitles(existing)
@@ -8930,6 +9360,7 @@ async def api_project_audio_align_upload(
     cal_mode: str = Form(""),
     llm_model: str = Form(""),
     llm_profile_id: str = Form(""),
+    asr_engine: str = Form(""),
     model: str = Form(""),
     language: str = Form("zh"),
     max_chars: int = Form(9),
@@ -8939,10 +9370,12 @@ async def api_project_audio_align_upload(
 ) -> dict[str, Any]:
     project = _load_project_or_404(pid)
     effective_cal = (calibration_mode or calibrate_mode or cal_mode or "local").strip()
+    chosen_engine, chosen_model = _resolve_asr_choice(asr_engine, model, require_local_timestamps=True)
+    if chosen_engine == "bailian" and not get_bailian_asr_config(store).get("api_key"):
+        raise HTTPException(status_code=400, detail="请先配置阿里云百炼 API Key（在「系统设置 → 路径与密钥」中填写）")
 
     original_dir = store.project_dir(project) / "audio" / "imported" / "full"
     saved_path = await _archive_uploaded_file(file, original_dir)
-    whisper_url, whisper_model = _whisper_configuration(model_override=model)
 
     async def work(token, update):
         proj = store.load(pid)
@@ -8951,14 +9384,14 @@ async def api_project_audio_align_upload(
             phase = ("prepare_audio", "recognize", "audio_process", "calibrate")[min(stage, 3)]
             update(msg.replace("RTX 3060", "本地服务"), stage=stage, percent=min(90, pct), phase=phase)
 
-        asr_result = await _project_local_whisper(
+        asr_result = await _transcribe_local_audio(
             pid + "/uploaded-audio-asr", saved_path,
-            base_url=whisper_url,
-            transcription_path=_whisper_transcription_path(),
-            model=whisper_model,
+            asr_engine=chosen_engine,
+            asr_model=chosen_model,
             language=language or "zh",
             token=token,
             step_cb=step_cb,
+            require_timestamps=True,
         )
         token.check()
         source_duration = await asyncio.to_thread(audio_duration, saved_path)
@@ -9148,7 +9581,13 @@ async def api_project_subtitles_align(pid: str, payload: dict[str, Any] = Body(d
     if not with_audio:
         raise HTTPException(status_code=400, detail="请先导入或生成配音")
     operation = targets[0].id if payload.get("shot_id") or payload.get("shot_ref") else "batch"
-    whisper_url, whisper_model = _whisper_configuration()
+    chosen_engine, chosen_model = _resolve_asr_choice(
+        str(payload.get("asr_engine") or ""),
+        str(payload.get("asr_model") or payload.get("model") or ""),
+        require_local_timestamps=True,
+    )
+    if chosen_engine == "bailian" and not get_bailian_asr_config(store).get("api_key"):
+        raise HTTPException(status_code=400, detail="请先配置阿里云百炼 API Key（在「系统设置 → 路径与密钥」中填写）")
     numbers = {shot.id: index for index, shot in enumerate(project.shots, 1)}
     limit = max(4, min(24, project.subtitle_max_chars or 9))
     protected_terms = _project_protected_terms(project)
@@ -9174,14 +9613,18 @@ async def api_project_subtitles_align(pid: str, payload: dict[str, Any] = Body(d
                     if not parts:
                         raise ValueError("请先添加字幕或分镜旁白")
                     cues = [{"id": uid(), "text": part, "provenance": "aligned"} for part in parts]
-                asr = await _project_local_whisper(
-                    f"{pid}/{shot.id}/subtitle-asr", path, base_url=whisper_url,
-                    transcription_path=_whisper_transcription_path(), model=whisper_model, token=token,
+                asr = await _transcribe_local_audio(
+                    f"{pid}/{shot.id}/subtitle-asr", path,
+                    asr_engine=chosen_engine,
+                    asr_model=chosen_model,
+                    token=token,
+                    require_timestamps=True,
                 )
                 aligned = align_shot_subtitle_times(cues, asr, shot.duration_us)
                 results[shot.id] = (shot, aligned)
             except httpx.RequestError:
-                errors.append(f"第 {number} 镜：无法连接本地 Whisper")
+                err_target = f"阿里云百炼 ({chosen_model})" if chosen_engine == "bailian" else "本地 Whisper"
+                errors.append(f"第 {number} 镜：无法连接{err_target}")
             except (OSError, RuntimeError, ValueError) as exc:
                 token.check()
                 errors.append(f"第 {number} 镜：{exc}")

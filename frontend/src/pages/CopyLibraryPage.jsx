@@ -5,6 +5,7 @@ import { api } from '../api';
 import { useAutoSavePreference } from '../autoSave';
 import BookRecreationPanel, { toTtsHomophoneText } from '../components/BookRecreationPanel';
 import CopyProgressBadge from '../components/CopyProgressBadge';
+import CopyAssociation from '../components/CopyAssociation';
 import CopyVersionPicker, { versionLabel } from '../components/CopyVersionPicker';
 import { copyWorkbenchText } from '../components/UiKit';
 import { useCopyDocument } from '../hooks/useCopyDocument';
@@ -81,6 +82,10 @@ export default function CopyLibraryPage({
     visibleDocument.current = selected;
     return () => { visibleDocument.current = null; };
   }, [selected]);
+
+  useEffect(() => {
+    if (location.documentId) setSelected(location.documentId);
+  }, [location]);
 
   useEffect(() => {
     if (!moreMenuOpen) return undefined;
@@ -214,6 +219,7 @@ export default function CopyLibraryPage({
     setVersionId('');
     setPreview(null);
     setPreviewError('');
+    setDestination('');
     setTargetAction('');
     setMoreMenuOpen(false);
     setError('');
@@ -268,15 +274,7 @@ export default function CopyLibraryPage({
     setError('');
     try {
       const { project } = await api.get('/api/projects/' + destination);
-      if (targetAction === 'link') {
-        await api.post('/api/projects/' + destination + '/copy-library/link', {
-          document_id: selected, updated: project.updated,
-        });
-        reload();
-        notify?.('已关联项目', 'success');
-      } else {
-        setPicker({ project, documents: [{ id: selected, title: current.project.title }] });
-      }
+      setPicker({ project, documents: [{ id: selected, title: current.project.title }] });
       setTargetAction('');
     } catch (err) {
       setError(err.message || '操作失败');
@@ -450,8 +448,8 @@ export default function CopyLibraryPage({
   }
 
   function returnVersion(project, version) {
-    if (visibleDocument.current === project.id) {
-      return onOpenProject(location.returnProjectId, {
+    if (visibleDocument.current === project.id && effectiveReturnProjectId) {
+      return onOpenProject(effectiveReturnProjectId, {
         documentId: project.id, versionId: version.id, title: project.title,
       });
     }
@@ -561,7 +559,7 @@ export default function CopyLibraryPage({
       const versions = current?.versions || [];
       const targetVer = versions.find((v) => v.id === overwriteVersionId);
       const workingText = activeCopyText || sourceProject.working_text || sourceProject.original_text || '';
-      const voiceScript = String(draftObj.voice_script || sourceProject.voice_script || '').trim();
+      const voiceScript = activeVoiceScript;
       const cm = String(
         coverOverride?.coverMainTitle
         || coverSelection.cover_main_title
@@ -660,7 +658,7 @@ export default function CopyLibraryPage({
         document_id: docObj.id,
         fields: syncFields,
         working_text: activeCopyText || docObj.working_text || docObj.original_text || '',
-        voice_script: draftObj.voice_script || docObj.voice_script || '',
+        voice_script: activeVoiceScript,
         cover_main_title: coverSelection.cover_main_title || docObj.intake_info?.cover_main_title || '',
         cover_sub_title: coverSelection.cover_sub_title || docObj.intake_info?.cover_sub_title || '',
         cover_visual_prompt: coverSelection.cover_visual_prompt || docObj.intake_info?.cover_visual_prompt || draftObj.cover_scene || '',
@@ -701,17 +699,29 @@ export default function CopyLibraryPage({
     return { projectGroups: [], standaloneDocs: documents };
   }, [groups, documents]);
 
-  const linkedProjectId = location.returnProjectId || current?.projects?.[0]?.id || '';
+  const effectiveReturnProjectId = (
+    location.returnProjectId
+    && selected === location.documentId
+    && (!current || current.projects?.some((item) => item.id === location.returnProjectId))
+  ) ? location.returnProjectId : '';
+  const linkedProjectId = effectiveReturnProjectId || current?.projects?.[0]?.id || '';
 
   const [visibleCandidate, setVisibleCandidate] = useState(null);
-  const updateVisibleCandidate = useCallback((id, text) => setVisibleCandidate({ id, text }), []);
+  const updateVisibleCandidate = useCallback((id, text, voiceScript = '') => {
+    setVisibleCandidate({ id, text, voiceScript });
+  }, []);
   const activeCopyText = currentVersion
     ? (editingVersion ? versionDraft?.working_text : versionPreview?.working_text)
-    : ((visibleCandidate?.id === doc?.id && visibleCandidate?.text) || doc?.working_text);
+    : ((doc?.id && visibleCandidate?.id === doc.id && visibleCandidate?.text) || doc?.working_text);
+  const activeVoiceScript = currentVersion
+    ? (editingVersion ? '' : String(versionPreview?.voice_script || '').trim())
+    : (doc?.id && visibleCandidate?.id === doc.id
+        ? String(visibleCandidate?.voiceScript || '').trim()
+        : String(doc?.voice_script || '').trim());
 
   async function useSavedVersion() {
     if (!currentVersion || !versionPreview || !await guardedCanLeave()) return;
-    if (location.returnProjectId) return returnVersion(doc, versionPreview);
+    if (effectiveReturnProjectId) return returnVersion(doc, versionPreview);
     prepareTarget('use', linkedProjectId);
   }
 
@@ -746,6 +756,12 @@ export default function CopyLibraryPage({
           </div>
           <div className="mt-1 flex flex-wrap items-center gap-1.5">
             <CopyProgressBadge progress={item.progress} />
+            {item.archived_project_count > 0 && (
+              <span className="rounded bg-emerald-50 px-1.5 py-0.5 text-[11px] font-medium text-emerald-700">
+                {item.archived_project_count === item.linked_project_count
+                  ? '已归档' : `已归档 ${item.archived_project_count}/${item.linked_project_count}`}
+              </span>
+            )}
             <span className="text-[11px] text-slate-500">{item.version_count} 版</span>
             {item.cost && <span className="text-[11px] text-slate-500">成本 <CostValue cost={item.cost} /></span>}
             {isUsedInVideo && (
@@ -805,6 +821,13 @@ export default function CopyLibraryPage({
             {sidebarCollapsed ? '▶ 文案库' : '◀ 收起列表'}
           </button>
           <h1 className="text-base font-bold text-slate-800">图书二创</h1>
+          {current && <CopyAssociation key={selected} anchor={selected} revision={revision}
+            disabled={actionBusy} notify={notify} onChanged={() => {
+              setTargetAction('');
+              setDestination('');
+              setPicker(null);
+              reload();
+            }} />}
         </div>
         {headerTip?.stale && (
           <div className="inline-flex items-center gap-2 rounded-lg border border-indigo-200 bg-indigo-50 px-2.5 py-1 text-xs text-indigo-900">
@@ -881,12 +904,12 @@ export default function CopyLibraryPage({
               保存草稿
             </button>
           )}
-          {location.returnProjectId && (
+          {effectiveReturnProjectId && (
             <button
               type="button"
               disabled={actionBusy}
               className="wb-btn-secondary py-1 px-3 text-xs"
-              onClick={async () => { if (await guardedCanLeave()) onOpenProject(location.returnProjectId); }}
+              onClick={async () => { if (await guardedCanLeave()) onOpenProject(effectiveReturnProjectId); }}
             >
               返回项目文案
             </button>
@@ -946,9 +969,9 @@ export default function CopyLibraryPage({
 
       <div className={`grid items-start gap-4 ${sidebarCollapsed ? 'grid-cols-1' : 'lg:grid-cols-[220px_minmax(0,1fr)]'}`}>
         {!sidebarCollapsed && (
-        <aside className="wb-card overflow-hidden" aria-label="文案库">
-          <h2 className="border-b border-slate-200 px-3 py-2 text-sm font-bold text-slate-800">文案库</h2>
-          <div className="max-h-[70vh] overflow-y-auto divide-y divide-slate-200">
+        <aside className="wb-card overflow-hidden lg:sticky lg:top-0 lg:flex lg:max-h-[calc(100vh-2rem)] lg:flex-col" aria-label="文案库">
+          <h2 className="shrink-0 border-b border-slate-200 px-3 py-2 text-sm font-bold text-slate-800">文案库</h2>
+          <div className="max-h-[70vh] overflow-y-auto divide-y divide-slate-200 lg:max-h-none lg:min-h-0 lg:flex-1">
             {projectGroups.length > 0 && (
               <div>
                 <div className="bg-slate-100/80 px-3 py-1.5 text-[11px] font-bold tracking-wide text-slate-600">项目文案</div>
@@ -990,7 +1013,7 @@ export default function CopyLibraryPage({
           {current && doc && (
             <>
               {/* Single compact top version & relation bar */}
-              <section aria-label="稿件版本与项目关联" className="wb-card space-y-2 px-3 py-2 text-xs">
+              <section aria-label="稿件版本与项目关联" className="wb-card sticky top-0 z-20 space-y-2 bg-white/95 px-3 py-2 text-xs shadow-[0_2px_8px_rgba(15,23,42,0.06)] backdrop-blur-sm">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   {/* Left: Document title + Version selector + inline link badge */}
                   <div className="flex flex-wrap items-center gap-2 min-w-0">
@@ -1037,15 +1060,43 @@ export default function CopyLibraryPage({
                         ? `关联项目：${adoptedText}`
                         : `关联：${item.title} · ${adoptedText}`;
                       return (
-                        <button
+                        <span
                           key={item.id}
-                          type="button"
-                          title={`点击打开项目：${item.title}`}
-                          className="rounded-md border border-slate-200 bg-slate-50 px-2 py-1 text-[11px] text-slate-600 hover:bg-slate-100"
-                          onClick={async () => { if (await guardedCanLeave()) onOpenProject(item.id); }}
+                          className="inline-flex items-center rounded-md border border-slate-200 bg-slate-50 text-[11px] text-slate-600"
                         >
-                          {label}
-                        </button>
+                          <button
+                            type="button"
+                            title={`点击打开项目：${item.title}`}
+                            className="px-2 py-1 hover:bg-slate-100 rounded-l-md"
+                            onClick={async () => { if (await guardedCanLeave()) onOpenProject(item.id); }}
+                          >
+                            {label}{item.archived && ' · 已归档'}
+                          </button>
+                          <button
+                            type="button"
+                            disabled={actionBusy}
+                            title={`解除与项目「${item.title}」的关联`}
+                            aria-label={`解除关联项目 ${item.title}`}
+                            className="border-l border-slate-200 px-1.5 py-1 text-slate-400 hover:bg-rose-50 hover:text-rose-600 rounded-r-md"
+                            onClick={async () => {
+                              if (!await confirm(`确定解除本文案与项目「${item.title}」的关联？不会删除项目已有文稿或素材。`)) return;
+                              setActionBusy(true);
+                              setError('');
+                              try {
+                                const res = await api.del(`/api/projects/${item.id}/copy-library/link/${selected}`);
+                                setDetail((prev) => (prev ? { ...prev, projects: res?.projects || prev.projects.filter((p) => p.id !== item.id) } : prev));
+                                reload();
+                                notify?.('已解除项目关联', 'success');
+                              } catch (err) {
+                                setError(err.message || '解除关联失败');
+                              } finally {
+                                setActionBusy(false);
+                              }
+                            }}
+                          >
+                            ×
+                          </button>
+                        </span>
                       );
                     })}
                   </div>
@@ -1175,10 +1226,10 @@ export default function CopyLibraryPage({
                     </button>
                     <button
                       type="button"
-                      disabled={!activeCopyText?.trim() && !current?.latest_report?.draft?.voice_script && !doc.voice_script}
+                      disabled={!activeCopyText?.trim() && !activeVoiceScript}
                       onClick={() => {
                         setMoreMenuOpen(false);
-                        const vs = String(current?.latest_report?.draft?.voice_script || doc.voice_script || '').trim();
+                        const vs = activeVoiceScript;
                         const textToCopy = vs || toTtsHomophoneText(activeCopyText);
                         copyWorkbenchText(
                           textToCopy,
@@ -1205,7 +1256,7 @@ export default function CopyLibraryPage({
                         更多 ▾
                       </button>
                       {moreMenuOpen && (
-                        <div className="absolute right-0 top-full z-20 mt-1 w-40 rounded-xl border border-slate-200 bg-white py-1 shadow-lg">
+                        <div className="absolute right-0 top-full z-30 mt-1 w-40 rounded-xl border border-slate-200 bg-white py-1 shadow-lg">
                           <button
                             type="button"
                             disabled={actionBusy || (currentVersion ? !versionPreview : !activeCopyText?.trim())}
@@ -1217,14 +1268,6 @@ export default function CopyLibraryPage({
                             className="block w-full px-3 py-2 text-left text-xs text-slate-700 hover:bg-slate-50 disabled:opacity-40"
                           >
                             命名另存
-                          </button>
-                          <button
-                            type="button"
-                            disabled={actionBusy}
-                            onClick={() => prepareTarget('link')}
-                            className="block w-full px-3 py-2 text-left text-xs text-slate-700 hover:bg-slate-50 disabled:opacity-40"
-                          >
-                            关联其他项目
                           </button>
                         </div>
                       )}
@@ -1261,7 +1304,7 @@ export default function CopyLibraryPage({
                       </select>
                     </label>
                     <button type="button" disabled={!destination || actionBusy} className="wb-btn-primary py-1" onClick={chooseTarget}>
-                      {targetAction === 'link' ? '确认关联' : targetAction === 'draft' ? '采用工作稿' : '对比制作稿'}
+                      {targetAction === 'draft' ? '采用工作稿' : '对比制作稿'}
                     </button>
                     <button type="button" className="wb-btn-secondary py-1" onClick={() => setTargetAction('')}>
                       取消
@@ -1371,7 +1414,7 @@ export default function CopyLibraryPage({
               </div>
               {(() => {
                 const draftObj = current?.latest_report?.draft || {};
-                const vs = String(draftObj.voice_script || doc.voice_script || '').trim();
+                const vs = activeVoiceScript;
                 const wt = String(activeCopyText || doc.working_text || doc.original_text || '').trim();
                 const cm = String(coverSelection.cover_main_title || doc.intake_info?.cover_main_title || '').trim();
                 const cs = String(coverSelection.cover_sub_title || doc.intake_info?.cover_sub_title || '').trim();

@@ -2,6 +2,7 @@ import React from 'react';
 
 const STATUS_BADGES = {
   idle: { label: '待开始', cls: 'bg-slate-100 text-slate-600' },
+  draft: { label: '待复查', cls: 'bg-amber-50 text-amber-800' },
   running: { label: '生成中…', cls: 'bg-indigo-100 text-indigo-700' },
   blocked: { label: '有风险待改', cls: 'bg-rose-100 text-rose-700' },
   ready: { label: '已完成', cls: 'bg-emerald-100 text-emerald-700' },

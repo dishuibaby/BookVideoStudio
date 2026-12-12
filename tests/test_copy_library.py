@@ -68,9 +68,12 @@ with TestClient(server.app, base_url="http://127.0.0.1") as client:
     assert first["number"] == 1
     assert client.post(project_route + "/copy-library/send", json={"updated": sent["project"]["updated"]}).json()["document_id"] == document_id
 
-    linked = client.post(other_route + "/copy-library/link", json={
+    assert client.post(other_route + "/copy-library/link", json={
         "document_id": document_id, "updated": other.updated,
-    }).raise_for_status().json()["project"]
+    }).status_code == 409
+    # Existing shared links must still be readable without a migration.
+    server.store.set_setting("studio_copy_links:" + other.id, {"documents": [document_id]})
+    linked = client.get(other_route).raise_for_status().json()["project"]
     assert linked["working_text"] == other.working_text
     assert client.get(library_route).json()["projects"][0]["active"] is None
     progress = {"overall_status": "running", "overall_label": "生成中…", "task_id": "c" * 32}
@@ -186,5 +189,116 @@ with TestClient(server.app, base_url="http://127.0.0.1") as client:
     }).raise_for_status().json()["project"]
     assert adopted_cover["intake_info"]["cover_main_title"] == "覆盖封面大字"
     assert adopted_cover["intake_info"]["cover_sub_title"] == "覆盖封面小字"
+
+    # Test reverse-lookup priority (origin project ranks ahead of newer foreign adopters),
+    # confirmed single-link replacement, explicit unlink, and live origin_project_title.
+    ranked_projects = client.get(library_route).raise_for_status().json()["projects"]
+    assert ranked_projects[0]["id"] == production.id
+    assert ranked_projects[0]["is_origin"] is True
+
+    other_sent = client.post(other_route + "/copy-library/send", json={
+        "updated": adopted_draft["project"]["updated"],
+        "new_document": True,
+    }).raise_for_status().json()
+    other_doc_id = other_sent["document_id"]
+    endpoint = "/api/copy-library/association"
+    choices = client.get(endpoint, params={"anchor": other.id}).raise_for_status().json()
+    assert [item["id"] for item in choices["current"]] == [document_id]
+    assert other_doc_id in [item["id"] for item in choices["options"]]
+    change = {"anchor": other.id, "target": other_doc_id, "revision": choices["revision"]}
+    client.put(endpoint, json=change).raise_for_status()
+    assert client.put(endpoint, json=change).status_code == 409
+    assert client.get(other_route).json()["project"]["working_text"] == adopted_draft["project"]["working_text"]
+    assert client.get("/api/copy-library", params={"project_id": other.id}).json()["relation"]["active"] is None
+    other_doc_detail = client.get(f"/api/copy-library/{other_doc_id}").raise_for_status().json()
+    client.post(f"/api/copy-library/{other_doc_id}/versions", json={
+        "name": "第二个项目自建稿",
+        "updated": other_doc_detail["project"]["updated"],
+    }).raise_for_status()
+    other_latest_doc = client.get(f"/api/copy-library/{other_doc_id}").raise_for_status().json()["project"]
+    client.post(other_route + "/copy-library/adopt", json={
+        "document_id": other_doc_id,
+        "use_working_draft": True,
+        "document_updated": other_latest_doc["updated"],
+        "updated": other_sent["project"]["updated"],
+    }).raise_for_status()
+
+    # Stale foreign document_id should be pruned from `other` once `other` adopts its own doc.
+    other_relation = client.get("/api/copy-library", params={"project_id": other.id}).raise_for_status().json()["relation"]
+    assert document_id not in other_relation["documents"]
+    assert other_doc_id in other_relation["documents"]
+    assert all(row["id"] != other.id for row in client.get(library_route).raise_for_status().json()["projects"])
+
+    # Explicit unlink detaches without mutating working_text or shots.
+    unlinked = client.delete(f"{other_route}/copy-library/link/{other_doc_id}").raise_for_status().json()
+    assert unlinked["ok"] is True
+    assert other_doc_id not in unlinked["relation"]["documents"]
+    assert unlinked["relation"]["active"] is None
+    assert not client.get(endpoint, params={"anchor": other.id, "current_only": True}).json()["current"]
+    for number in range(7):
+        client.post("/api/copy-library", json={"title": f"检索样稿{number}"}).raise_for_status()
+    matches = client.get(endpoint, params={"anchor": other.id, "q": "检索样稿"}).raise_for_status().json()
+    assert len(matches["options"]) == 5 and matches["more"]
+    matched = client.get(endpoint, params={"anchor": other.id, "q": "检索样稿6"}).json()["options"]
+    assert len(matched) == 1 and matched[0]["title"] == "检索样稿6"
+    assert "sample" not in matched[0] and "original_text" not in matched[0]
+    after_unlink_other = client.get(other_route).raise_for_status().json()["project"]
+    assert after_unlink_other["working_text"] == working_now["working_text"]
+
+    # Renaming a project updates origin_project_title in GET /api/copy-library.
+    latest_prod = client.get(project_route).raise_for_status().json()["project"]
+    client.put(project_route, json={
+        "updated": latest_prod["updated"],
+        "title": "重命名后的分镜项目",
+    }).raise_for_status()
+    refreshed_docs = client.get("/api/copy-library").raise_for_status().json()["documents"]
+    prod_doc_row = next(row for row in refreshed_docs if row["id"] == document_id)
+    assert prod_doc_row["origin_project_title"] == "重命名后的分镜项目"
+
+    # Voice script sync & invalidation across adopt, sync-fields, PUT, and pronunciation_map persistence.
+    sync_proj = client.post("/api/projects", json={"title": "配音同步测试项目"}).raise_for_status().json()["project"]
+    sync_route = f"/api/projects/{sync_proj['id']}"
+    sync_sent = client.post(f"{sync_route}/copy-library/send", json={"updated": sync_proj["updated"]}).raise_for_status().json()
+    sync_doc_id = sync_sent["document_id"]
+    sync_doc = client.get(f"/api/copy-library/{sync_doc_id}").raise_for_status().json()["project"]
+    sync_doc = client.put(f"/api/projects/{sync_doc_id}", json={
+        "updated": sync_doc["updated"],
+        "working_text": "第一句原稿。\n\n第二句原稿。",
+        "voice_script": "第一句配音。\n\n第二句配音。",
+    }).raise_for_status().json()["project"]
+    adopted_vs = client.post(f"{sync_route}/copy-library/adopt", json={
+        "document_id": sync_doc_id,
+        "use_working_draft": True,
+        "document_updated": sync_doc["updated"],
+        "updated": sync_sent["project"]["updated"],
+    }).raise_for_status().json()["project"]
+    assert adopted_vs["voice_script"] == "第一句配音。\n\n第二句配音。"
+
+    # Updating working_text even when sending the full snapshot with old voice_script clears stale voice_script.
+    edited_vs = client.put(sync_route, json={
+        **adopted_vs,
+        "working_text": "第一句改过。\n\n第二句原稿。",
+    }).raise_for_status().json()["project"]
+    assert edited_vs["voice_script"] == ""
+
+    # pronunciation_map persists across PUT.
+    pmap_proj = client.put(sync_route, json={
+        "updated": edited_vs["updated"],
+        "pronunciation_map": {"攒钱": "咱钱"},
+    }).raise_for_status().json()["project"]
+    assert pmap_proj["pronunciation_map"] == {"攒钱": "咱钱"}
+
+    # sync-fields with working_text only clears old voice_script.
+    restored_vs = client.put(sync_route, json={
+        "updated": pmap_proj["updated"],
+        "voice_script": "旧配音稿",
+    }).raise_for_status().json()["project"]
+    assert restored_vs["voice_script"] == "旧配音稿"
+    synced_only_text = client.post(f"{sync_route}/copy-library/sync-fields", json={
+        "document_id": sync_doc_id,
+        "fields": ["working_text"],
+        "working_text": "全新正文覆盖",
+    }).raise_for_status().json()["project"]
+    assert synced_only_text["voice_script"] == ""
 
 print("PASS: independent documents, send, link, immutable versions, exact WenPP evidence, safe adoption, retained assets")

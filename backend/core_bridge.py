@@ -60,7 +60,7 @@ from app.providers import (  # noqa: E402
     retired_profile_reason,
 )
 from project_validation import ProjectDataError, decode_project_snapshot, parse_project_snapshot, require_valid_project
-from studio_copy_library import DOCUMENT_PREFIX, LINKS, is_copy_document
+from studio_copy_library import DOCUMENT_PREFIX, LINKS, META, is_copy_document
 
 logger = logging.getLogger(__name__)
 active_task = ContextVar("studio_task", default=None)
@@ -296,18 +296,73 @@ class StudioStore(Store):
                 (DOCUMENT_PREFIX + "copy-*",),
             )]
 
-    def projects_linked_to_copy(self, document_id):
+    def archived_project_ids(self) -> set[str]:
+        # archive-assets writes the dated directory itself. The separate shot
+        # backup writes a materials-* package, and creating a project only sets dir.
         with closing(self.connect()) as connection:
             rows = connection.execute("""
-                SELECT p.id, p.title, s.value AS relation
+                SELECT substr(a.key, length('studio_archive_path:') + 1) AS id, a.value AS path
+                FROM settings a LEFT JOIN settings d
+                    ON d.key = 'studio_archive_dir:' || substr(a.key, length('studio_archive_path:') + 1)
+                WHERE a.key GLOB 'studio_archive_path:*' AND json_valid(a.value)
+                    AND (a.value = d.value OR d.value IS NULL OR d.value = '""')
+            """)
+            archived = set()
+            for row in rows:
+                path = json.loads(row["path"])
+                if isinstance(path, str) and path.strip() and not re.fullmatch(r"materials-[0-9a-f]{16}", Path(path).name):
+                    archived.add(row["id"])
+            return archived
+
+    def copy_project_links(self):
+        archived = self.archived_project_ids()
+        with closing(self.connect()) as connection:
+            rows = connection.execute("""
+                SELECT DISTINCT doc.value AS document_id, p.id, p.title
+                FROM projects p JOIN settings s ON s.key = ? || p.id
+                JOIN json_each(CASE WHEN json_valid(s.value) THEN s.value END, '$.documents') doc
+                ORDER BY p.updated DESC, p.id
+            """, (LINKS + ":",))
+            projects = {}
+            for row in rows:
+                projects.setdefault(row["document_id"], []).append({
+                    "id": row["id"], "title": row["title"], "archived": row["id"] in archived,
+                })
+            return projects
+
+    def projects_linked_to_copy(self, document_id):
+        archived = self.archived_project_ids()
+        meta = self.setting(f"{META}:{document_id}", {})
+        origin_project_id = str(meta.get("origin_project_id") or "") if isinstance(meta, dict) else ""
+        with closing(self.connect()) as connection:
+            rows = connection.execute("""
+                SELECT p.id, p.title, s.value AS relation,
+                    CASE
+                        WHEN p.id = ? AND json_extract(s.value, '$.active.document_id') = ? THEN 4
+                        WHEN p.id = ? AND json_extract(s.value, '$.active.document_id') IS NULL THEN 3
+                        WHEN json_extract(s.value, '$.active.document_id') = ? THEN 2
+                        WHEN p.id = ? THEN 1
+                        ELSE 0
+                    END AS priority
                 FROM settings AS s JOIN projects AS p ON s.key = ? || p.id
                 WHERE s.key GLOB ? AND EXISTS (
                     SELECT 1 FROM json_each(s.value, '$.documents') WHERE value = ?
                 )
-                ORDER BY p.updated DESC
-            """, (LINKS + ":", LINKS + ":*", document_id)).fetchall()
-            return [{"id": row["id"], "title": row["title"], "active": json.loads(row["relation"]).get("active")}
-                    for row in rows]
+                ORDER BY priority DESC, p.updated DESC
+            """, (
+                origin_project_id, document_id,
+                origin_project_id,
+                document_id,
+                origin_project_id,
+                LINKS + ":", LINKS + ":*", document_id,
+            )).fetchall()
+            return [{
+                "id": row["id"],
+                "title": row["title"],
+                "active": json.loads(row["relation"]).get("active"),
+                "is_origin": row["id"] == origin_project_id,
+                "archived": row["id"] in archived,
+            } for row in rows]
 
     def recent_attempts(self, cutoff: str, *, limit: int) -> list[dict[str, Any]]:
         with self.connect() as connection:
@@ -550,6 +605,18 @@ class StudioStore(Store):
                     if parent is None:
                         raise ProjectDataError("选中的上集项目不存在")
                     parent_id = parent["parent_id"]
+            if LINKS in settings:
+                # The header can switch a link without changing the project revision.
+                current = self.read_settings(LINKS + ":" + project.id, connection=connection)
+                old_docs = (current.get(LINKS + ":" + project.id) or {}).get("documents", [])
+                new_docs = settings[LINKS]["documents"]
+                if old_docs and old_docs != new_docs:
+                    raise ProjectConflict()
+                if not old_docs and new_docs and connection.execute("""
+                    SELECT 1 FROM projects p JOIN settings s ON s.key = ? || p.id
+                    JOIN json_each(s.value, '$.documents') doc WHERE doc.value = ? LIMIT 1
+                """, (LINKS + ":", new_docs[0])).fetchone():
+                    raise ProjectConflict()
             stamp = now()
             project.updated = stamp
             data = project.snapshot()

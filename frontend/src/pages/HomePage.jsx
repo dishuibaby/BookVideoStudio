@@ -55,6 +55,9 @@ function ProjectIdentity({ project }) {
     <div className="min-w-0 flex-1 space-y-1">
       <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5">
         <span title={title} className="truncate font-semibold text-slate-800">{title}</span>
+        {project.archived && (
+          <span className="rounded bg-emerald-50 px-1.5 py-0.5 text-[11px] font-medium text-emerald-700">已归档</span>
+        )}
         {project.book_name ? (
           <span title={project.book_name} className="inline-flex min-w-0 items-center gap-1 text-xs text-teal-700 font-medium">
             <BookOpen className="h-3 w-3 shrink-0" />

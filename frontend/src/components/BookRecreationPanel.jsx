@@ -98,7 +98,15 @@ const ANALYSIS_FIELDS = [
 const QUICK_TUNES = [
   { key: 'more_spoken', label: '再口语一点' },
   { key: 'shorter_20', label: '精简 20%' },
-  { key: 'delay_product', label: '卖书往后挪' },
+  { key: 'delay_product', label: '卖书往后挪', commerce: true },
+  { key: 'stronger_hook', label: '开头更抓人' },
+  { key: 'remove_repetition', label: '删掉重复' },
+  { key: 'smooth_transition', label: '衔接更自然' },
+  { key: 'simpler_words', label: '少用专业词' },
+  { key: 'short_sentences', label: '拆短长句' },
+  { key: 'tone_down', label: '减少煽情' },
+  { key: 'soft_ending', label: '结尾更温和' },
+  { key: 'soft_sell', label: '弱化推销感', commerce: true },
 ];
 
 const PRIMARY_MODES = [
@@ -267,7 +275,7 @@ function SavedRecreationWorkspace({ version, expertMode, largeText, onToggleLarg
 function mapSimpleStepIndex(phase, percent) {
   if (phase === 'source_review') return 0;
   if (phase === 'analyze' || phase === 'outline') return 1;
-  if (phase === 'write_draft' || phase === 'write_variants' || phase === 'write_series') return 2;
+  if (phase === 'patch_draft' || phase === 'write_draft' || phase === 'write_variants' || phase === 'write_series') return 2;
   if (phase && (phase.startsWith('draft_review') || phase === 'iterate')) return 3;
   const p = Number(percent || 0);
   if (p >= 75) return 3;
@@ -992,7 +1000,7 @@ export default function BookRecreationPanel({
 
   function showTaskProgress(record) {
     setStage(record.message || '');
-    setTaskProgress({ phase: record.phase || '', percent: Number(record.percent || 0) });
+    setTaskProgress((prev) => ({ phase: record.phase || prev.phase, percent: Number(record.percent || 0) }));
     if (record.checkpoint) {
       const marker = `${record.id}:${record.checkpoint_revision}`;
       if (marker !== lastCheckpoint.current) {
@@ -1195,9 +1203,17 @@ export default function BookRecreationPanel({
       setStage('正在局部修订所选体检项（本地优先 + 托底模型补丁）…');
       setTaskProgress({ phase: 'patch_draft', percent: 45 });
     } else if (isQuickTuneWithDraft) {
-      const needOutline = configStale || /换切口|重写提纲|重构提纲|调整结构|换角度|补齐带货|上下集/.test(quickTune);
-      setStage(needOutline ? '已跳过原稿检查，正在从第 2 步重构提纲…' : '已跳过前两步，正在从第 3 步改写正文…');
-      setTaskProgress({ phase: needOutline ? 'outline' : 'write_draft', percent: needOutline ? 30 : 48 });
+      setStage('正在按意见微调正文…');
+      setTaskProgress({ phase: 'write_draft', percent: 45 });
+    } else if (step === 'complete_product') {
+      setStage('正在补写带货结尾…');
+      setTaskProgress({ phase: 'write_draft', percent: 45 });
+    } else if (step === 'write_draft' || extraPayload.reuse_outline) {
+      setStage('正在改写正文…');
+      setTaskProgress({ phase: 'write_draft', percent: 45 });
+    } else if (step === 'analyze' || step === 'outline') {
+      setStage(step === 'analyze' ? '正在拆解原稿…' : '正在设计提纲…');
+      setTaskProgress({ phase: step, percent: 20 });
     } else if (step === 'auto' && outcome?.source_review) {
       const skipOutline = Boolean(extraPayload?.reuse_outline) || (!configStale && !regenerate && Boolean(outcome?.outline));
       setStage(skipOutline ? '已复用原稿检查与提纲，正在第 3 步改写正文…' : '已复用第 1 步原稿检查，正在第 2 步设计提纲…');
@@ -1235,15 +1251,18 @@ export default function BookRecreationPanel({
       if (abort.signal.aborted) return true;
       trackedRecreation.current = submission.task_id;
       setTaskId(submission.task_id);
-      if (step === 'auto' || step === 'all') setOutcome(null);
+      if (!quickTune && !extraPayload.reuse_outline && (step === 'auto' || step === 'all')) setOutcome(null);
       const completed = await pollTask(
         submission.task_id,
         showTaskProgress,
         { ...WAIT_OPTIONS, signal: abort.signal },
       );
       const report = receive(completed);
-      if (step === 'draft_review') {
+      if (quickTune || step === 'draft_review' || step === 'complete_product') {
         setHookIndex(hookIndex);
+        if (!editedDraft) setCoverIndex(coverIndex);
+      }
+      if (step === 'draft_review') {
         if (editedDraft) {
           setEditor(null);
           goTo(report?.draft_review?.blocked ? 4 : 5);
@@ -1257,6 +1276,10 @@ export default function BookRecreationPanel({
       if (quickTune) setCustomTune('');
       return true;
     } catch (err) {
+      if (!abort.signal.aborted && (quickTune || extraPayload.reuse_outline)) {
+        setTaskId(taskId);
+        setOutcome(outcome);
+      }
       if (!abort.signal.aborted) setError(err.message || '图书二创失败');
       else if (!submitted && err.name !== 'AbortError') notify?.(err.message || '二创任务提交失败', 'error');
       return false;
@@ -1366,6 +1389,7 @@ export default function BookRecreationPanel({
     try {
       const payload = {
         task_id: taskId || outcome?.task_id || '',
+        hook_index: hookIndex,
         text,
         instruction: voiceInstruction.trim(),
         voice_notes: draft?.voice_notes || [],
@@ -1379,13 +1403,21 @@ export default function BookRecreationPanel({
       const { result: res } = await pollTask(job.task_id, null, { ...WAIT_OPTIONS, signal: abort.signal });
       const nextVoiceScript = String(res?.voice_script || '').trim();
       const nextNotes = Array.isArray(res?.notes) ? res.notes : [];
+      const nextHookIdx = typeof res?.hook_index === 'number' ? res.hook_index : hookIndex;
+      const nextSourceHash = String(res?.source_hash || '');
       if (!nextVoiceScript) throw new Error('未返回有效配音版文本');
       setOutcome((prev) => {
         if (!prev) return prev;
+        const voicePatch = {
+          voice_script: nextVoiceScript,
+          voice_script_notes: nextNotes,
+          voice_script_hook_index: nextHookIdx,
+          ...(nextSourceHash ? { voice_script_source_hash: nextSourceHash } : {}),
+        };
         if (mode === 'variants' && Array.isArray(prev.variants) && prev.variants[variantIndex]) {
           const nextVariants = prev.variants.map((item, idx) => (
             idx === variantIndex
-              ? { ...item, draft: { ...item.draft, voice_script: nextVoiceScript, voice_script_notes: nextNotes } }
+              ? { ...item, draft: { ...item.draft, ...voicePatch } }
               : item
           ));
           return { ...prev, variants: nextVariants };
@@ -1393,13 +1425,13 @@ export default function BookRecreationPanel({
         if (mode === 'series' && Array.isArray(prev.episodes) && prev.episodes[episodeIndex]) {
           const nextEpisodes = prev.episodes.map((item, idx) => (
             idx === episodeIndex
-              ? { ...item, draft: { ...item.draft, voice_script: nextVoiceScript, voice_script_notes: nextNotes } }
+              ? { ...item, draft: { ...item.draft, ...voicePatch } }
               : item
           ));
           return { ...prev, episodes: nextEpisodes };
         }
         if (prev.draft) {
-          return { ...prev, draft: { ...prev.draft, voice_script: nextVoiceScript, voice_script_notes: nextNotes } };
+          return { ...prev, draft: { ...prev.draft, ...voicePatch } };
         }
         return prev;
       });
@@ -1462,9 +1494,15 @@ export default function BookRecreationPanel({
         || (selectedSubTitle && selectedSubTitle !== (saved.intake_info?.cover_sub_title || ''))
         || (selectedVisualPrompt && selectedVisualPrompt !== (saved.intake_info?.cover_visual_prompt || ''))
       );
-      const descriptionChanged = draft?.video_description && !saved.video_description;
+      const descriptionChanged = Boolean(
+        draft?.video_description && draft.video_description !== saved.video_description
+      );
+      const draftTags = Array.isArray(draft?.video_tags) ? draft.video_tags : [];
+      const savedTags = Array.isArray(saved.video_tags) ? saved.video_tags : [];
+      const tagsChanged = draftTags.length > 0 && JSON.stringify(draftTags) !== JSON.stringify(savedTags);
       const bookMissing = (detectedBookName && !saved.book_name) || (detectedBookAuthor && !saved.book_author);
-      if (!sameSelection || saved.working_text !== candidateText || coverChanged || descriptionChanged || bookMissing) {
+      const voiceScriptChanged = activeVoiceScript !== String(saved.voice_script || '').trim();
+      if (!sameSelection || saved.working_text !== candidateText || coverChanged || descriptionChanged || tagsChanged || bookMissing || voiceScriptChanged) {
         const result = await api.post(`/api/projects/${saved.id}/copy/apply`, {
           task_id: outcome?.task_id || taskId || '',
           hook_index: hookIndex,
@@ -1472,6 +1510,7 @@ export default function BookRecreationPanel({
           ...(mode === 'series' && episodesList.length ? { episode_index: episodeIndex } : {}),
           cover_main_title: selectedMainTitle,
           cover_sub_title: selectedSubTitle,
+          voice_script: activeVoiceScript,
           ...(selectedVisualPrompt ? { cover_visual_prompt: selectedVisualPrompt } : {}),
           ...(forceAdopt ? { force_adopt: true } : {}),
           updated: saved.updated,
@@ -1508,7 +1547,9 @@ export default function BookRecreationPanel({
     const bypassedReview = reviewDecision === 'ignored' || reviewDecision === 'confirmed';
     let forceAdopt = Boolean(configStale) || bypassedReview || !draftReview;
     if (hasDraft) {
-      if (draftReview?.blocked && !bypassedReview) {
+      if (!draftReview && !bypassedReview) {
+        if (!await confirm('当前正文尚未复查，仍要采用并替换工作稿吗？')) return;
+      } else if (draftReview?.blocked && !bypassedReview) {
         if (!await confirm('当前合规与节奏体检仍有提醒项，确认你已核实并仍要采用这份文案吗？')) return;
         forceAdopt = true;
       } else if (!returnToProject && project.draft_text?.trim() && project.draft_text !== candidateText && !bypassedReview
@@ -1521,6 +1562,7 @@ export default function BookRecreationPanel({
         skipSave: true,
         coverMainTitle: appliedResult.coverMainTitle,
         coverSubTitle: appliedResult.coverSubTitle,
+        coverVisualPrompt: appliedResult.coverVisualPrompt,
         versionName: appliedResult.versionName,
       });
     } else if (!returnToProject) {
@@ -1600,13 +1642,19 @@ export default function BookRecreationPanel({
   const visibleCandidateText = editor
     ? [editor.hooks?.[hookIndex], editor.body].filter(Boolean).join('\n\n')
     : candidateText;
+  const voiceScriptMatchesCurrent = Boolean(
+    !editor
+    && draft?.voice_script
+    && (draft.voice_script_hook_index === undefined ? hookIndex === 0 : draft.voice_script_hook_index === hookIndex)
+  );
+  const activeVoiceScript = voiceScriptMatchesCurrent ? String(draft.voice_script || '').trim() : '';
   useImperativeHandle(returnDraftRef, () => () => adopt(true));
   useImperativeHandle(syncDraftRef, () => () => applyCandidateToWorkingDraft({ forceAdopt: true }));
   const length = countChars(visibleCandidateText);
   const copiedCharacterCount = Array.from(visibleCandidateText).length;
   useEffect(() => {
-    if (!displayedVersion) onVisibleCandidateChange?.(project.id, visibleCandidateText);
-  }, [displayedVersion, onVisibleCandidateChange, project.id, visibleCandidateText]);
+    if (!displayedVersion) onVisibleCandidateChange?.(project.id, visibleCandidateText, activeVoiceScript);
+  }, [displayedVersion, onVisibleCandidateChange, project.id, visibleCandidateText, activeVoiceScript]);
   const referenceText = outcome?.reference_text ?? source;
   const sourceLength = countChars(referenceText);
   const adoptedSelection = applied && project.rewrite_report?.hook_index === hookIndex;
@@ -1660,7 +1708,14 @@ export default function BookRecreationPanel({
 
   function reviewEdits(event) {
     event.preventDefault();
-    const { body, ...fields } = editor;
+    const {
+      body,
+      voice_script: _vs,
+      voice_script_notes: _vsn,
+      voice_script_hook_index: _vshi,
+      voice_script_source_hash: _vssh,
+      ...fields
+    } = editor;
     run('draft_review', false, { ...fields, paragraphs: body.split(/\r?\n/).map((text) => text.trim()).filter(Boolean) });
   }
 
@@ -1760,7 +1815,7 @@ export default function BookRecreationPanel({
             <div className="rounded-xl border border-slate-200 bg-slate-50/80 p-3 space-y-2">
               <div className="flex flex-wrap items-center gap-1.5">
                 <span className="text-xs font-semibold text-slate-700">一键微调：</span>
-                {QUICK_TUNES.map((item) => (
+                {QUICK_TUNES.filter((item) => !item.commerce || brief.content_goal !== 'pure_content').map((item) => (
                   <button
                     key={item.key}
                     type="button"
@@ -1792,6 +1847,10 @@ export default function BookRecreationPanel({
                 <button type="submit" disabled={off || !customTune.trim()} className="wb-btn-secondary min-h-[38px] px-3.5 text-xs">
                   按要求微调
                 </button>
+                {!draftReview && (
+                  <button type="button" className="wb-btn-secondary text-xs" disabled={off}
+                    onClick={() => run('draft_review', true)}>复查当前稿</button>
+                )}
               </form>
             </div>
           )}
@@ -1806,13 +1865,13 @@ export default function BookRecreationPanel({
                 <button
                   type="button"
                   onClick={() => copyWorkbenchText(
-                    draft.voice_script || toTtsHomophoneText(candidateText),
+                    activeVoiceScript || toTtsHomophoneText(candidateText),
                     notify,
-                    draft.voice_script ? '已复制配音版文本' : '已复制安全配音稿（已处理口语数字）',
+                    activeVoiceScript ? '已复制配音版文本' : '已复制安全配音稿（已处理口语数字）',
                   )}
                   className="wb-btn-secondary min-h-[28px] py-0.5 px-2.5 text-[11px]"
                 >
-                  {draft.voice_script ? '复制配音版' : '复制安全配音'}
+                  {activeVoiceScript ? '复制配音版' : '复制安全配音'}
                 </button>
               </div>
               <form
@@ -1840,6 +1899,11 @@ export default function BookRecreationPanel({
                   {regeneratingVoiceScript ? '生成中…' : '重新生成配音版'}
                 </button>
               </form>
+              {draft.voice_script && !voiceScriptMatchesCurrent && (
+                <p className="rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-1.5 text-[11px] text-amber-800">
+                  当前已切换开头，下方配音版对应其他开头，复制或进入制作时将按当前正文处理（可点上方「重新生成配音版」更新）。
+                </p>
+              )}
               {draft.voice_script && (
                 <div className="space-y-1.5 pt-1">
                   {Boolean(draft.voice_script_notes?.length) && (
@@ -2021,9 +2085,7 @@ export default function BookRecreationPanel({
                     待修改队列：已选 {pendingFixes.length} 项
                   </div>
                   <div className="text-[11px] text-indigo-700">
-                    {configStale
-                      ? '资料有变动：将从第 2 步重构提纲 → 第 3 步改写 → 第 4 步复查'
-                      : '省 Token 修订：确定项本地直接替换（0 Token），其余仅发命中段给托底模型打补丁，跳过整篇 AI 复查'}
+                    只修改选中的问题，保留其他内容。修改后可按需复查全文。
                   </div>
                 </div>
                 <div className="flex items-center gap-1.5">
@@ -2484,7 +2546,7 @@ export default function BookRecreationPanel({
                   {draftReview.blocked ? '已生成 · 有待改提醒' : '已完成 · 可采用到工作稿'}
                 </span>
               ) : (
-                <span className="text-slate-500">共 4 步 · 一键自动执行</span>
+                <span className="text-slate-500">{draft ? '正文已生成 · 待复查' : '共 4 步 · 一键自动执行'}</span>
               )}
             </div>
           </div>
@@ -2917,13 +2979,13 @@ export default function BookRecreationPanel({
                   ))}
                 </div>
 
-                {outcome && !outcome.product_complete && (
+                {mode === 'recreate' && outcome?.mode === mode && draft && !outcome.product_complete && (
                   <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs">
-                    <span className="text-amber-900">当前成稿为纯内容收尾，补齐入口后可点右侧补全带货段</span>
+                    <span className="text-amber-900">补齐书名、核心卖点和购买入口后，可补写结尾并复查</span>
                     <button
                       type="button"
-                      disabled={off}
-                      onClick={() => run('auto', false)}
+                      disabled={off || !project.book_name?.trim() || !brief.selling_points?.trim() || !brief.purchase_entry?.trim()}
+                      onClick={() => run('complete_product')}
                       className="wb-btn-secondary py-1 px-2.5 text-xs"
                     >
                       保存并补齐带货
@@ -3133,17 +3195,30 @@ export default function BookRecreationPanel({
                   </div>
                 )}
 
-                {sourceReview?.hook_suggestions && (sourceReview.hook_suggestions.opening_like_hook || sourceReview.hook_suggestions.closing_hook) && (
+                {sourceReview?.hook_suggestions && (sourceReview.hook_suggestions.opening_like_hook || sourceReview.hook_suggestions.closing_hook) && (() => {
+                  const entryStr = String(brief.purchase_entry || '').trim();
+                  const isShowcase = entryStr.includes('橱窗') && !/(?:左下角|小黄车|购物车)/.test(entryStr);
+                  const hookHasLeftBottom = /(?:左下角|小黄车)/.test(sourceReview.hook_suggestions.closing_hook || '');
+                  return (
                   <div className="rounded-lg border border-indigo-200/80 bg-indigo-50/50 px-3 py-2 text-[11px] text-indigo-950 space-y-1">
                     <div className="font-semibold text-indigo-900">原文检查推荐互动钩子（生成时自动带入）</div>
                     {sourceReview.hook_suggestions.opening_like_hook && (
                       <div><span className="font-medium text-indigo-700">开头收藏引导：</span>{sourceReview.hook_suggestions.opening_like_hook}</div>
                     )}
                     {sourceReview.hook_suggestions.closing_hook && (
-                      <div><span className="font-medium text-indigo-700">结尾评论/入口：</span>{sourceReview.hook_suggestions.closing_hook}</div>
+                      <div>
+                        <span className="font-medium text-indigo-700">结尾评论/入口：</span>
+                        {sourceReview.hook_suggestions.closing_hook}
+                        {isShowcase && hookHasLeftBottom ? (
+                          <div className="mt-1 rounded border border-amber-300 bg-amber-50 px-2 py-0.5 text-[10px] font-medium text-amber-800">
+                            当前已选「主页橱窗」入口，生成正文或重新检查时将自动改用主页橱窗引导（不再使用左下角话术）
+                          </div>
+                        ) : null}
+                      </div>
                     )}
                   </div>
-                )}
+                  );
+                })()}
 
                 {/* Step 3: Post-generation secondary actions */}
                 {mode === 'recreate' && outcome && (
@@ -3216,7 +3291,7 @@ export default function BookRecreationPanel({
                   <button
                     type="button"
                     disabled={off}
-                    onClick={() => { setMode('recreate'); run('auto', true); }}
+                    onClick={() => { run('auto', true, null, '', { mode: 'recreate' }); }}
                     className="wb-btn-primary min-h-[38px] text-xs"
                   >
                     用此拆解改写 →
@@ -3239,8 +3314,7 @@ export default function BookRecreationPanel({
                       disabled={off}
                       onClick={() => {
                         const tune = outcome.iteration_diagnosis.single_variable_change || '';
-                        setMode('recreate');
-                        run('auto', true, null, tune);
+                        run('auto', true, null, '', { mode: 'recreate', rewrite_advice: tune });
                       }}
                       className="wb-btn-primary min-h-[38px] text-xs"
                     >

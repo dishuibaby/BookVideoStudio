@@ -401,13 +401,26 @@ export default function App() {
     }
   };
 
+  const isTauriApp = typeof window !== 'undefined' && typeof window.__TAURI_INTERNALS__?.invoke === 'function';
+
   const handleRestartWorkbench = async () => {
     if (restartingWorkbench) return;
     if (!await mayLeaveStudio()) return;
-    const ok = await confirm('确认重启工作台后端服务并重载界面？如有正在运行的后台任务请先等待完成。');
+    const ok = await confirm(
+      isTauriApp
+        ? '确认关闭工作台应用程序并重新打开？如有正在运行的后台任务请先等待完成。'
+        : '确认重启工作台后端服务并重载界面？如有正在运行的后台任务请先等待完成。',
+    );
     if (!ok) return;
     setRestartingWorkbench(true);
     try {
+      if (isTauriApp) {
+        await api.post('/api/system/restart', { check_only: true });
+        notify('正在关闭并重新打开工作台应用程序…', 'info');
+        await new Promise((r) => setTimeout(r, 250));
+        await window.__TAURI_INTERNALS__.invoke('restart_app');
+        return;
+      }
       await api.post('/api/system/restart');
       notify('正在重启工作台，请稍候…', 'info');
       await new Promise((r) => setTimeout(r, 800));
@@ -635,6 +648,9 @@ export default function App() {
                 onClick={async () => {
                   if (item.id === nav || !await mayLeaveStudio()) return;
                   projectNavigation.current += 1;
+                  if (item.id === 'copy') {
+                    setCopyLocation((prev) => ({ documentId: prev.documentId, returnProjectId: '' }));
+                  }
                   setNav(item.id);
                 }}
                 title={item.label}
@@ -716,7 +732,7 @@ export default function App() {
             type="button"
             disabled={restartingWorkbench}
             onClick={handleRestartWorkbench}
-            title="重启工作台后端服务并重载界面"
+            title={isTauriApp ? '关闭并重新打开工作台应用程序' : '重启工作台后端服务并重载界面'}
             className="flex w-full items-center justify-center gap-1.5 rounded-lg py-1.5 text-xs text-slate-500 hover:bg-rose-50 hover:text-rose-600 disabled:opacity-50"
           >
             {restartingWorkbench ? (
@@ -1140,6 +1156,7 @@ export default function App() {
           <SubtitleToolPage
             key={`subtitle:${pageRefreshKey}`}
             activeProject={activeProject}
+            settings={settings}
             llmModels={llmModels}
             onMatchProject={handleMatchSubtitlesToProject}
             onCreateProjectFromSubtitles={handleCreateProjectFromSubtitles}

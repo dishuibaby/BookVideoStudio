@@ -1,10 +1,12 @@
 import React, { useEffect, useState } from 'react';
 import { api } from '../api';
+import { useConfirm } from './ConfirmDialog';
 import CopyVersionPicker, { versionLabel } from './CopyVersionPicker';
 
 export default function ProjectCopyPanel({
-  project, savedProject, saveProject, onSend, onOpenLibrary, onAdopted, notify, returnedCopy, onDismissReturnedCopy, inline = false, cardMode = false,
+  linkRevision, onUnlinked, project, savedProject, saveProject, onSend, onOpenLibrary, onAdopted, notify, returnedCopy, onDismissReturnedCopy, inline = false, cardMode = false,
 }) {
+  const confirm = useConfirm();
   const [library, setLibrary] = useState(null);
   const [picker, setPicker] = useState(null);
   const [busy, setBusy] = useState(false);
@@ -17,7 +19,7 @@ export default function ProjectCopyPanel({
       .then((value) => { if (!request.signal.aborted) setLibrary(value); })
       .catch((err) => { if (!request.signal.aborted) setError(err.message); });
     return () => request.abort();
-  }, [id, updated]);
+  }, [id, updated, linkRevision]);
 
   const relation = library?.relation;
   const active = relation?.active;
@@ -49,18 +51,70 @@ export default function ProjectCopyPanel({
     }
   }
 
-  async function send(newDocument = false) {
+  async function resolveAndSend(options = {}) {
+    const { newDocument = false, documentId = '' } = options;
     setBusy(true);
     setError('');
     try {
       const saved = await saveProject(null, true);
       if (!saved) return;
-      const result = await api.post('/api/projects/' + id + '/copy-library/send', {
-        updated: saved.updated, new_document: newDocument,
+      let result = await api.post('/api/projects/' + id + '/copy-library/send', {
+        updated: saved.updated,
+        new_document: newDocument,
+        ...(documentId ? { document_id: documentId } : {}),
       });
+      if (!newDocument && result?.source_diff) {
+        const diff = result.source_diff;
+        const choice = await confirm(
+          `视频制作中的对标原文（${diff.project_chars} 字）与二创文档「${diff.document_title || '关联文案'}」当前原文（${diff.document_chars} 字）不一致。\n\n是否用最新识别/修改的原文替换二创页面中的原文？（已保存的二创历史版本与工作稿不会丢失）`,
+          {
+            title: '检测到对标原文已更新',
+            confirmLabel: '替换为最新原文',
+            alternateLabel: '保留二创旧原文',
+          },
+        );
+        if (choice === false) return;
+        if (choice === true) {
+          result = await api.post('/api/projects/' + id + '/copy-library/send', {
+            updated: result.project?.updated || saved.updated,
+            document_id: result.document_id,
+            replace_source: true,
+          });
+          notify?.('已将最新对标原文同步到二创页面', 'success');
+        }
+      }
       onSend(result.document_id, result.project);
     } catch (err) {
       setError(err.message || '送稿失败');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function send(newDocument = false) {
+    return resolveAndSend({ newDocument });
+  }
+
+  function openLinkedDocument(docId) {
+    return resolveAndSend({ newDocument: false, documentId: docId });
+  }
+
+  async function unlinkDocument(docId, docTitle) {
+    if (busy) return;
+    const confirmed = await confirm(
+      `确定解除与文案「${docTitle}」的关联？不会删除项目已有文稿或素材。`,
+      { title: '解除文案关联', confirmLabel: '确认解除' },
+    );
+    if (!confirmed) return;
+    setBusy(true);
+    setError('');
+    try {
+      const res = await api.del(`/api/projects/${id}/copy-library/link/${docId}`);
+      setLibrary((prev) => (prev ? { ...prev, relation: res?.relation || prev.relation } : prev));
+      onUnlinked?.();
+      notify?.('已解除文案关联', 'success');
+    } catch (err) {
+      setError(err.message || '解除关联失败');
     } finally {
       setBusy(false);
     }
@@ -96,10 +150,17 @@ export default function ProjectCopyPanel({
             {!!relation?.documents?.length && relation.documents.map((docId) => {
               const doc = library.documents.find((item) => item.id === docId);
               return doc && (
-                <button key={docId} type="button" className="wb-btn-secondary py-1 px-2 text-[11px]" disabled={busy}
-                  onClick={() => onOpenLibrary(docId)}>
-                  {doc.title}
-                </button>
+                <span key={docId} className="inline-flex items-center rounded-lg border border-slate-200 bg-slate-50 text-[11px]">
+                  <button type="button" className="px-2 py-1 font-medium text-slate-700 hover:bg-slate-100 rounded-l-lg" disabled={busy}
+                    onClick={() => openLinkedDocument(docId)}>
+                    {doc.title}
+                  </button>
+                  <button type="button" className="border-l border-slate-200 px-1.5 py-1 text-slate-400 hover:bg-rose-50 hover:text-rose-600 rounded-r-lg"
+                    disabled={busy} title={`解除与「${doc.title}」的关联`} aria-label={`解除关联文案 ${doc.title}`}
+                    onClick={() => unlinkDocument(docId, doc.title)}>
+                    ×
+                  </button>
+                </span>
               );
             })}
             {!!relation?.documents?.length && (
@@ -130,7 +191,7 @@ export default function ProjectCopyPanel({
             {currentDocument ? (
               <button type="button" disabled={busy}
                 className="min-w-0 max-w-full truncate text-left font-medium text-indigo-700 hover:underline"
-                title={currentDocument.title} onClick={() => onOpenLibrary(currentDocument.id)}>
+                title={currentDocument.title} onClick={() => openLinkedDocument(currentDocument.id)}>
                 {currentDocument.title}
               </button>
             ) : (
@@ -166,10 +227,17 @@ export default function ProjectCopyPanel({
           {relation?.documents?.filter((docId) => docId !== currentDocument?.id).map((docId) => {
             const doc = library.documents.find((item) => item.id === docId);
             return doc && (
-              <button key={docId} type="button" className="wb-btn-secondary py-1 px-2 text-[11px]" disabled={busy}
-                onClick={() => onOpenLibrary(docId)}>
-                {doc.title}
-              </button>
+              <span key={docId} className="inline-flex items-center rounded-lg border border-slate-200 bg-slate-50 text-[11px]">
+                <button type="button" className="px-2 py-1 font-medium text-slate-700 hover:bg-slate-100 rounded-l-lg" disabled={busy}
+                  onClick={() => openLinkedDocument(docId)}>
+                  {doc.title}
+                </button>
+                <button type="button" className="border-l border-slate-200 px-1.5 py-1 text-slate-400 hover:bg-rose-50 hover:text-rose-600 rounded-r-lg"
+                  disabled={busy} title={`解除与「${doc.title}」的关联`} aria-label={`解除关联文案 ${doc.title}`}
+                  onClick={() => unlinkDocument(docId, doc.title)}>
+                  ×
+                </button>
+              </span>
             );
           })}
           {error && <span role="alert" className="text-[11px] text-red-700">{error}</span>}
@@ -212,8 +280,19 @@ export default function ProjectCopyPanel({
           关联文案
           {relation.documents.map((docId) => {
             const doc = library.documents.find((item) => item.id === docId);
-            return doc && <button key={docId} type="button" className="wb-btn-secondary py-1 text-xs" disabled={busy}
-              onClick={() => onOpenLibrary(docId)}>{doc.title}</button>;
+            return doc && (
+              <span key={docId} className="inline-flex items-center rounded-lg border border-slate-200 bg-slate-50 text-xs">
+                <button type="button" className="px-2 py-1 font-medium text-slate-700 hover:bg-slate-100 rounded-l-lg" disabled={busy}
+                  onClick={() => openLinkedDocument(docId)}>
+                  {doc.title}
+                </button>
+                <button type="button" className="border-l border-slate-200 px-1.5 py-1 text-slate-400 hover:bg-rose-50 hover:text-rose-600 rounded-r-lg"
+                  disabled={busy} title={`解除与「${doc.title}」的关联`} aria-label={`解除关联文案 ${doc.title}`}
+                  onClick={() => unlinkDocument(docId, doc.title)}>
+                  ×
+                </button>
+              </span>
+            );
           })}
           <button type="button" className="px-2 py-1 text-xs font-medium text-indigo-700 hover:underline" disabled={busy}
             onClick={() => send(true)}>另存到文案库</button>

@@ -114,6 +114,10 @@ def run_tests():
         amount(doc["cost"]["recreation"], "21.4", count=3)
         listing = client.get("/api/copy-library").raise_for_status().json()["documents"]
         assert listing[0]["cost"] == doc["cost"], (listing[0]["cost"], doc["cost"])
+        endpoint = "/api/copy-library/association"
+        choices = client.get(endpoint, params={"anchor": doc_id}).raise_for_status().json()
+        client.put(endpoint, json={"anchor": doc_id, "target": other.id,
+                                   "revision": choices["revision"]}).raise_for_status()
         adopted = client.post(f"/api/projects/{other.id}/copy-library/adopt", json={
             "updated": other.updated, "document_id": doc_id, "document_updated": doc["updated"],
             "use_working_draft": True,

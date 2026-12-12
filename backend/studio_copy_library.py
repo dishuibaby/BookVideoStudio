@@ -16,6 +16,7 @@ META = "studio_copy_meta"
 PLAIN_STATUS_LABELS = {
     "idle": "待开始",
     "running": "生成中…",
+    "draft": "待复查",
     "blocked": "有风险待改",
     "ready": "已完成",
 }
@@ -134,7 +135,9 @@ def materialize_progress(
                 steps["5"] = "done"
                 steps["6"] = "done"
                 overall = "ready"
-        elif has_draft or has_outline or has_source_review or has_analysis:
+        elif has_draft:
+            overall = "draft"
+        elif has_outline or has_source_review or has_analysis or report.get("iteration_diagnosis"):
             if report.get("mode") in ("diagnose", "iterate") and (report.get("analysis") or report.get("iteration_diagnosis")):
                 overall = "ready"
             else:
@@ -164,11 +167,11 @@ def materialize_progress(
 def group_documents(
     documents: list[dict[str, Any]],
 ) -> dict[str, Any]:
-    """Group copy documents by origin_project_id while keeping standalone docs separate."""
+    """Use current associations for display without changing cost attribution to the origin."""
     project_groups_map: dict[str, dict[str, Any]] = {}
     standalone: list[dict[str, Any]] = []
     for doc in documents:
-        origin_id = str(doc.get("origin_project_id") or "").strip()
+        origin_id = str(doc.get("linked_project_id", doc.get("origin_project_id")) or "").strip()
         if not origin_id:
             standalone.append(doc)
             continue
@@ -176,7 +179,7 @@ def group_documents(
         if not group:
             group = {
                 "project_id": origin_id,
-                "project_title": str(doc.get("origin_project_title") or "关联项目"),
+                "project_title": str(doc.get("linked_project_title") or doc.get("origin_project_title") or "关联项目"),
                 "documents": [],
                 "overall_status": "idle",
                 "overall_label": PLAIN_STATUS_LABELS["idle"],

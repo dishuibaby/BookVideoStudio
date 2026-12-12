@@ -147,9 +147,53 @@ fn spawn_backend_if_needed() -> Option<Child> {
     Some(child)
 }
 
+#[tauri::command]
+fn restart_app(app_handle: tauri::AppHandle) -> Result<(), String> {
+    let exe_path = std::env::current_exe().map_err(|e| format!("获取应用路径失败: {e}"))?;
+    let exe_str = exe_path.to_string_lossy().to_string();
+
+    let state = app_handle.state::<BackendProcess>();
+    state.terminate();
+
+    #[cfg(windows)]
+    {
+        let escaped = exe_str.replace('\'', "''");
+        let ps_script = format!(
+            "Start-Sleep -Milliseconds 900; Start-Process -FilePath '{escaped}'"
+        );
+        let mut cmd = Command::new("powershell");
+        cmd.args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &ps_script])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW);
+        cmd.spawn().map_err(|e| format!("重新启动应用失败: {e}"))?;
+    }
+
+    #[cfg(not(windows))]
+    {
+        Command::new("sh")
+            .args([
+                "-c",
+                "sleep 1; \"$1\" >/dev/null 2>&1 &",
+                "sh",
+                &exe_str,
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("重新启动应用失败: {e}"))?;
+    }
+
+    app_handle.exit(0);
+    Ok(())
+}
+
 fn main() {
     let app = tauri::Builder::default()
         .manage(BackendProcess(Mutex::new(None)))
+        .invoke_handler(tauri::generate_handler![restart_app])
         .setup(|app| {
             if let Some(window) = app.get_webview_window("main") {
                 if let Ok(Some(monitor)) = window.primary_monitor() {

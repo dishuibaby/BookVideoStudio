@@ -84,6 +84,14 @@ async def model(api, _system, user, scope):
             assert data["analysis_card"]["hook"] == "孩子为何轮流借住"
         return json.dumps({"angle": "从孩子借住切入", "beats": ["说清借住的原因", "讲老朋友接力帮助"], "closing": "回到老伙伴的情谊"})
     if stage == "write_draft":
+        if "ending" in data:
+            assert len(data["ending"]) <= 3 and "source" not in data
+            return json.dumps({"ending": "想读更多知青故事，可以在主页橱窗看看《年轮》。"})
+        if "quick_tune" in data:
+            assert not {"analysis_card", "source", "source_review", "outline", "previous_draft", "reference_video"} & data.keys()
+            if "只修改三个开头" in data["quick_tune"]:
+                return json.dumps({"hooks": ["第一个开头", "第二个开头", "第三个开头"]})
+            return json.dumps({"paragraphs": [*data["paragraphs"], "保留此次调整。"], "titles": ["不应覆盖"]})
         assert data["product_complete"] is (data["brief"].get("content_goal") == "pure_content")
         if scenario in {"length", "length_failed"}:
             target = data["length_target"]["target_chars"]
@@ -327,8 +335,61 @@ with TestClient(server.app, base_url="http://127.0.0.1") as client, \
     tuned = result(client, client.post(f"/api/projects/{auto_pid}/copy/recreate", json={
         "stage": "auto", "previous_task_id": auto_res["id"], "quick_tune": "more_spoken",
     }))
-    assert calls == ["write_draft", "draft_review"], f"Expected DAG reuse of source_review/analyze/outline, got {calls}"
+    assert calls == ["write_draft"], calls
+    assert "draft_review" not in tuned["result"]["book_recreation"]
+    assert "copy_candidate" not in tuned["result"]
+    tuned_report = tuned["result"]["book_recreation"]
+    assert tuned_report["draft"]["titles"] == draft["titles"]
+    assert tuned_report["draft"]["paragraphs"][-1] == "保留此次调整。"
+    assert client.get(f"/api/copy-library/{auto_pid}").json()["progress"]["overall_status"] == "draft"
+    calls.clear()
+    hook_tune = result(client, client.post(f"/api/projects/{auto_pid}/copy/recreate", json={
+        "stage": "auto", "previous_task_id": tuned["id"], "quick_tune": "stronger_hook",
+    }))
+    assert calls == ["write_draft"]
+    edited = hook_tune["result"]["book_recreation"]["draft"]
+    assert edited["hooks"][1] == "第二个开头" and edited["paragraphs"] == tuned_report["draft"]["paragraphs"]
+    calls.clear()
+    local_change = result(client, client.post(f"/api/projects/{auto_pid}/copy/recreate", json={
+        "stage": "auto", "previous_task_id": hook_tune["id"], "quick_tune": "调整结尾",
+        "patch_mode": "targeted_fixes",
+        "fix_items": [{"id": "f-0", "quote": "保留此次调整", "instruction": "改为「局部修改」"}],
+    }))
+    assert calls == [] and local_change["result"]["book_recreation"]["draft"]["paragraphs"][-1] == "局部修改。"
+    assert client.post(f"/api/projects/{auto_pid}/copy/recreate", json={
+        "stage": "auto", "previous_task_id": "missing", "quick_tune": "更自然",
+    }).status_code == 409
+    assert calls == []
+    calls.clear()
+    result(client, client.post(f"/api/projects/{auto_pid}/copy/recreate", json={
+        "stage": "draft_review", "previous_task_id": tuned["id"], "regenerate": True,
+    }))
+    assert calls == ["draft_review"], calls
+    calls.clear()
+    result(client, client.post(f"/api/projects/{auto_pid}/copy/recreate", json={
+        "stage": "auto", "previous_task_id": auto_res["id"], "reuse_outline": True, "regenerate": True,
+    }))
+    assert calls == ["write_draft"], calls
     assert tuned["result"]["book_recreation"]["quick_tune"] == "more_spoken"
+
+    calls.clear()
+    result(client, client.post(f"/api/projects/{auto_pid}/copy/recreate", json={
+        "stage": "auto", "previous_task_id": auto_res["id"], "regenerate": True,
+    }))
+    assert calls == ["outline", "write_draft", "draft_review"], calls
+
+    supplement = {"stage": "complete_product", "previous_task_id": auto_res["id"]}
+    assert client.post(f"/api/projects/{auto_pid}/copy/recreate", json=supplement).status_code == 400
+    client.put(f"/api/projects/{auto_pid}", json={
+        "book_recreation_brief": {"selling_points": "知青故事", "purchase_entry": "主页橱窗"},
+    }).raise_for_status()
+    calls.clear()
+    extended = result(client, client.post(f"/api/projects/{auto_pid}/copy/recreate", json=supplement))
+    assert calls == ["write_draft", "draft_review"], calls
+    assert extended["result"]["book_recreation"]["draft"]["paragraphs"][:-1] == draft["paragraphs"]
+    client.put(f"/api/projects/{auto_pid}", json={
+        "book_recreation_brief": {"track": "biography_history"},
+    }).raise_for_status()
 
     # Test remaining Skill v1.2.2 modes: variants, series, self_retest, transfer, diagnose, iterate
     var_res = result(client, client.post(f"/api/projects/{auto_pid}/copy/recreate", json={"mode": "variants", "stage": "auto"}))

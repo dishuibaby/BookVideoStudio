@@ -52,7 +52,17 @@ export function useCopyDocument(initialProject, onProjectUpdated, notify) {
   const updateField = useCallback((patch) => {
     setState((prev) => {
       if (!prev.local) return prev;
-      const nextPatch = typeof patch === 'function' ? patch(prev.local) : patch;
+      const nextPatch = { ...(typeof patch === 'function' ? patch(prev.local) : patch) };
+      if ('draft_text' in nextPatch && !('working_text' in nextPatch)) {
+        nextPatch.working_text = nextPatch.draft_text;
+      } else if ('working_text' in nextPatch && !('draft_text' in nextPatch)) {
+        nextPatch.draft_text = nextPatch.working_text;
+      }
+      const nextWorking = 'working_text' in nextPatch ? nextPatch.working_text : prev.local.working_text;
+      const textChanged = nextWorking !== prev.local.working_text;
+      if (textChanged && !('voice_script' in nextPatch)) {
+        nextPatch.voice_script = '';
+      }
       return { ...prev, local: { ...prev.local, ...nextPatch } };
     });
   }, []);

@@ -329,11 +329,13 @@ class CopyLibraryStore:
                 rows = conn.execute(
                     f"""
                     WITH visible_versions AS ({visible_versions})
-                    SELECT d.id, d.title, d.book_name, d.origin_project_id, d.origin_project_title,
+                    SELECT d.id, d.title, d.book_name, d.origin_project_id,
+                           COALESCE(NULLIF(p.title, ''), d.origin_project_title) AS origin_project_title,
                            d.updated, COALESCE(live.value, d.progress_json) AS progress_json,
                            COUNT(v.id) AS version_count
                     FROM copy_documents_fts AS f
                     JOIN copy_documents AS d ON d.id = f.doc_id
+                    LEFT JOIN projects AS p ON p.id = d.origin_project_id
                     LEFT JOIN settings AS live ON live.key = 'studio_copy_progress:' || d.id
                     LEFT JOIN visible_versions AS v ON v.document_id = d.id
                     WHERE copy_documents_fts MATCH ?
@@ -348,27 +350,31 @@ class CopyLibraryStore:
                 rows = conn.execute(
                     f"""
                     WITH visible_versions AS ({visible_versions})
-                    SELECT d.id, d.title, d.book_name, d.origin_project_id, d.origin_project_title,
+                    SELECT d.id, d.title, d.book_name, d.origin_project_id,
+                           COALESCE(NULLIF(p.title, ''), d.origin_project_title) AS origin_project_title,
                            d.updated, COALESCE(live.value, d.progress_json) AS progress_json,
                            COUNT(v.id) AS version_count
                     FROM copy_documents AS d
+                    LEFT JOIN projects AS p ON p.id = d.origin_project_id
                     LEFT JOIN settings AS live ON live.key = 'studio_copy_progress:' || d.id
                     LEFT JOIN visible_versions AS v ON v.document_id = d.id
-                    WHERE d.title LIKE ? OR d.book_name LIKE ? OR d.origin_project_title LIKE ?
+                    WHERE d.title LIKE ? OR d.book_name LIKE ? OR d.origin_project_title LIKE ? OR p.title LIKE ?
                     GROUP BY d.id
                     ORDER BY d.updated DESC, d.id DESC
                     LIMIT ?
                     """,
-                    (like, like, like, limit),
+                    (like, like, like, like, limit),
                 ).fetchall()
             else:
                 rows = conn.execute(
                     f"""
                     WITH visible_versions AS ({visible_versions})
-                    SELECT d.id, d.title, d.book_name, d.origin_project_id, d.origin_project_title,
+                    SELECT d.id, d.title, d.book_name, d.origin_project_id,
+                           COALESCE(NULLIF(p.title, ''), d.origin_project_title) AS origin_project_title,
                            d.updated, COALESCE(live.value, d.progress_json) AS progress_json,
                            COUNT(v.id) AS version_count
                     FROM copy_documents AS d
+                    LEFT JOIN projects AS p ON p.id = d.origin_project_id
                     LEFT JOIN settings AS live ON live.key = 'studio_copy_progress:' || d.id
                     LEFT JOIN visible_versions AS v ON v.document_id = d.id
                     GROUP BY d.id

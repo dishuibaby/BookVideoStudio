@@ -170,6 +170,12 @@ _UNVERIFIED_OFFER = re.compile(
     r"(?:称|买).{0,5}几斤肉|(?:左下角|购物车|橱窗|商品卡).{0,12}(?:链接|下单|购买|点开|带回家)|"
     r"(?:去|到|点开)(?:视频)?(?:左下角|橱窗|商品卡)"
 )
+_LEFT_BOTTOM_LINK_RE = re.compile(
+    r"(?:视频|屏幕)?左下角|左下方(?:的)?(?:链接|入口|商品|小黄车|购物车)|小黄车"
+)
+_LEFT_BOTTOM_CTA_PHRASE_RE = re.compile(
+    r"(?:可以|直接)?(?:点开|点击|戳|去|到|看看)?(?:视频|屏幕)?左下角(?:的)?(?:小黄车|购物车|商品页|商品卡|购买链接|商品链接|链接)?"
+)
 _LIKE_REQUEST = re.compile(
     r"(?:点亮|点个|点赞|红心|转发).{0,10}(?:保平安|发财|转运|好运|免灾|消灾|发大财)|"
     r"(?:评论|留言).{0,12}(?:666|领(?:取|资料)|送(?:书|资料))"
@@ -449,11 +455,44 @@ def _detected_profile(data: dict, source: str) -> dict:
     }
 
 
-def _hook_suggestions(data: dict) -> dict[str, str]:
+def is_showcase_entry(entry: str) -> bool:
+    text = str(entry or "").strip()
+    return "橱窗" in text and not any(k in text for k in ("左下角", "小黄车", "购物车"))
+
+
+def purchase_entry_guidance(brief: dict | None) -> str:
+    if (brief or {}).get("content_goal") == "pure_content":
+        return ""
+    entry = str((brief or {}).get("purchase_entry") or "").strip()
+    if is_showcase_entry(entry):
+        return (
+            f"\n\n【购买入口强约束：主页橱窗带货（非挂车）】当前选择的购买入口为「{entry}」（作品未挂视频左下角链接/小黄车）。"
+            "\n- 无论是原稿检查建议的结尾评论/入口引导（closing_hook）、提纲、正文结尾带货段、多版本/系列稿还是发布简介，"
+            "只能自然引导观众点击作者头像进入主页橱窗/商品橱窗查看或搜索书名；"
+            "\n- 严禁出现“点击视频左下角”“点开左下角”“左下角链接”“左下角核对商品页”“小黄车”等挂车话术。"
+        )
+    if any(k in entry for k in ("左下角", "小黄车", "购物车")):
+        return f"\n\n【购买入口说明】当前购买入口为「{entry}」（视频挂车链接），请按视频左下角/购物车入口自然承接，不要误导去主页橱窗。"
+    if entry:
+        return f"\n\n【购买入口说明】当前购买入口为「{entry}」，请按该实际入口自然承接，不要虚构未选的其他入口。"
+    return ""
+
+
+def _sanitize_closing_hook_for_entry(hook: str, entry: str) -> str:
+    text = _clamp_str(hook, 200)
+    if not text or not is_showcase_entry(entry):
+        return text
+    if _LEFT_BOTTOM_LINK_RE.search(text):
+        text = _LEFT_BOTTOM_CTA_PHRASE_RE.sub("点击头像进入主页橱窗", text)
+        text = re.sub(r"(点击头像进入主页橱窗){2,}", "点击头像进入主页橱窗", text)
+    return text[:200]
+
+
+def _hook_suggestions(data: dict, entry: str = "") -> dict[str, str]:
     raw = data.get("hook_suggestions") if isinstance(data.get("hook_suggestions"), dict) else {}
     return {
         "opening_like_hook": _clamp_str(raw.get("opening_like_hook"), 160),
-        "closing_hook": _clamp_str(raw.get("closing_hook"), 200),
+        "closing_hook": _sanitize_closing_hook_for_entry(raw.get("closing_hook"), entry),
     }
 
 
@@ -475,7 +514,7 @@ def parse_source_review(data, source, brief, *, for_recreation):
             "facts": _texts(data, "facts", 60, 360, int(for_recreation)),
             "mechanisms": _texts(data, "mechanisms", 16, 320, int(for_recreation)),
             "detected_profile": _detected_profile(data, source),
-            "hook_suggestions": _hook_suggestions(data)}
+            "hook_suggestions": _hook_suggestions(data, brief.get("purchase_entry", ""))}
 
 
 def resolve_quick_tune(quick_tune: str) -> str:
@@ -548,11 +587,16 @@ def build_write_prompt(
     else:
         entry = (brief or {}).get("purchase_entry", "").strip()
         if entry:
+            showcase_rule = (
+                "（当前为「主页橱窗」带货，作品未挂车：只能引导点击作者头像进主页橱窗/商品橱窗查找书名，严禁出现“视频左下角”“点开左下角”“小黄车”等词！）"
+                if is_showcase_entry(entry)
+                else ""
+            )
             parts.append(
-                f"\n【购买入口与卖点承接】实际购买入口为「{entry}」（注意：“橱窗”等仅是入口类型，不要干巴巴只说入口名称）。"
+                f"\n【购买入口与卖点承接】实际购买入口为「{entry}」{showcase_rule}（注意：“橱窗”等仅是入口类型，不要干巴巴只说入口名称）。"
                 "\n结尾按「故事收尾共鸣 → 自然引出书/商品介绍 → 真实购买入口引导 → 留 1 句评论区话题」顺滑承接："
                 f"先结合已提供的卖点或从原稿中提炼出的真实主题价值、情感共鸣与阅读收获，用诚恳口播话术讲清这本书值得读的理由，"
-                f"再顺势引导去「{entry}」查看，最后留 1 句与故事或读书感受相关的评论互动引导；"
+                f"再顺势按「{entry}」的真实路径引导查看，最后留 1 句与故事或读书感受相关的评论互动引导；"
                 "严禁虚构原稿和资料里未提及的价格、优惠、库存或功效承诺。"
             )
         else:
@@ -600,6 +644,37 @@ def normalize_video_tags(value, *, limit=6):
     return tags
 
 
+COMPLETE_PRODUCT = """根据现有结尾 ending，在其后自然补一小段图书推荐。只使用给定书名、卖点和购买入口，
+不重复原文，不新增价格、折扣、承诺或虚构细节。只返回 JSON，字段 ending 为新增的单段口播，最多220字。"""
+
+
+def append_product_ending(data, base):
+    ending = data.get("ending")
+    if not isinstance(ending, str) or not 0 < len(ending.strip()) <= 220 or ending.strip() in base["paragraphs"]:
+        raise ValueError("没有生成有效的带货结尾，请重试")
+    updated = {**base, "paragraphs": [*base["paragraphs"], ending.strip()], "product_bridge": ending.strip()}
+    parse_draft(updated)
+    return updated
+
+
+TUNE_HOOKS = """只调整图书口播稿的开头，不虚构人物、事实、承诺。只输出 JSON，hooks 为三个不同开头，
+按原顺序排列，每个不超过220字，不含换行。不要输出正文或其他字段。"""
+
+
+TUNE_DRAFT = """微调已有图书口播稿。只按 quick_tune 修改，保留原稿人物、事实、因果、叙述视角、段落顺序和未涉及的句子。
+不虚构书中细节、价格或承诺，不额外增加营销。只输出 JSON，paragraphs 是修改后的完整正文段落数组，
+每段不含换行且不超过600字，不含开头。仅当要求修改开头时才返回 hooks（按原顺序的三个不同开头，每个不超过220字）。
+不输出封面、简介、标签、分析或复查意见。"""
+
+
+def parse_tuned_draft(data, base, *, hooks_only=False):
+    merged = {**base, "hooks": data.get("hooks")} if hooks_only else {
+        **base, "paragraphs": data.get("paragraphs"), "hooks": data.get("hooks", base["hooks"]),
+    }
+    parsed = parse_draft(merged)
+    return {**base, "hooks": parsed["hooks"], "paragraphs": parsed["paragraphs"]}
+
+
 def parse_draft(data, *, require_subtitles=False):
     hooks = _texts(data, "hooks", 3, 220, 3)
     if len(set(hooks)) != 3:
@@ -640,7 +715,7 @@ def parse_cover_titles(data):
 PATCH_DRAFT_FIXES = """你是中文图书短视频口播稿的定点局部修订助手。
 你会收到一份已编号的成稿 `draft`（含 `hooks`、`paragraphs`、`titles`、`cover_subtitles`、`video_description`）以及 `fix_items`（用户勾选的合规/事实/表达修改项）。
 请严格只输出一个 JSON 对象，作为最小补丁：
-1. 仅针对 `fix_items` 明确点出的句子、事实、段落或标题做精准最小修改，严禁无故重写未涉及的段落、开头或标题。
+1. 仅针对 `fix_items` 明确点出的句子、事实、段落或标题做精准最小修改，严禁无故重写未涉及的段落、开头或标题；若修改涉及核心故事、书名、人物或核心看点变化，请同步更新 `video_description`（1～3 句、120 字内）。
 2. 未修改的字段和编号一律省略，不要重复输出原文。
 3. 输出格式示例（所有编号键均为字符串索引）：
 {
@@ -939,6 +1014,8 @@ def local_review_after_patch(draft: dict, previous_review: dict | None, brief: d
         (_LIKE_REQUEST, "候选仍含固定互动口令。"),
         (_UNVERIFIED_OFFER if not (brief or {}).get("purchase_entry") else None,
          "尚未选择购买入口，候选仍含商品承诺或购买入口。"),
+        (_LEFT_BOTTOM_LINK_RE if (brief or {}).get("content_goal") != "pure_content" and is_showcase_entry((brief or {}).get("purchase_entry", "")) else None,
+         "当前带货方式为「主页橱窗」，严禁出现“视频左下角 / 小黄车”等挂车话术。"),
     ):
         match = pattern.search(text) if pattern else None
         if match and match.group() not in existing_quotes:
@@ -973,6 +1050,8 @@ def parse_draft_review(data, draft, brief):
         (_LIKE_REQUEST, "候选仍含固定互动口令。"),
         (_UNVERIFIED_OFFER if not brief["purchase_entry"] else None,
          "尚未选择购买入口，候选仍含商品承诺或购买入口。"),
+        (_LEFT_BOTTOM_LINK_RE if brief.get("content_goal") != "pure_content" and is_showcase_entry(brief.get("purchase_entry", "")) else None,
+         "当前带货方式为「主页橱窗」，严禁出现“视频左下角 / 小黄车”等挂车话术。"),
     ):
         match = pattern.search(text) if pattern else None
         if match:
